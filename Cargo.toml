@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/core",
+  "crates/control",
+  "crates/strategy",
+  "crates/nautilus",
+  "crates/backtest",
+  "crates/trading",
+  "crates/worker",
+  "crates/cli",
+]
+default-members = ["crates/cli", "crates/worker"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.86"
+version = "0.1.0"
+license = "LGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"

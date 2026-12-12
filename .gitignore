@@ -1,0 +1,11 @@
+/target/
+.env
+.env.*
+!.env.example
+/ops/local/
+/data/
+/logs/
+*.pem
+*.key
+.idea/
+.DS_Store
