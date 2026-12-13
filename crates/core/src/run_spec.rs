@@ -1,6 +1,7 @@
 use crate::{RunId, StrategyRef, TradingProfile};
 use serde::{Deserialize, Serialize};
 
+/// Execution intent category. A kind/profile can be represented before its runtime is enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunKind {
@@ -8,12 +9,14 @@ pub enum RunKind {
     Trading,
 }
 
+/// Venue and product are separate so validation can reject unsupported combinations explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Venue {
     Binance,
 }
 
+/// Market used by both data and execution clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Product {
@@ -47,12 +50,15 @@ pub enum ExecutionMode {
     Sandbox,
 }
 
+/// Stable runtime registration name. It is not an account identifier or an instrument identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientId(pub String);
 
+/// Logical account mapping used by execution setup; it must not contain account credentials.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AccountBinding(pub String);
 
+/// Provider's canonical instrument identifier, kept independent from client and account IDs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InstrumentId(pub String);
 
@@ -60,6 +66,7 @@ pub struct InstrumentId(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SecretRef(pub String);
 
+/// Typed market-data client intent. `credential_ref` is an opaque reference, never resolved here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataClientSpec {
     pub id: ClientId,
@@ -72,6 +79,7 @@ pub struct DataClientSpec {
     pub credential_ref: Option<SecretRef>,
 }
 
+/// Execution intent is separate from market-data credentials and routing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub id: ClientId,
@@ -82,6 +90,7 @@ pub struct ExecutionSpec {
 }
 
 /// Versioned, serializable user intent. It never stores resolved secret material or Nautilus types.
+/// This domain type is distinct from both local TOML input and API/worker wire DTOs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSpec {
     pub schema_version: u32,
@@ -95,5 +104,6 @@ pub struct RunSpec {
 }
 
 /// Stable SHA-256 digest of canonical JSON for the owned domain RunSpec.
+/// References may affect this digest; the secret values behind them must never do so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpecHash(pub [u8; 32]);

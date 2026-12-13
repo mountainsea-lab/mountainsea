@@ -2,8 +2,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{DataClientSpec, DataSubscription, RunSpec, SpecHash};
 
-/// 计算领域 RunSpec 的稳定摘要：列表按稳定键排序，订阅按 enum 顺序规范化。
-/// 只哈希 opaque secret reference，不解析、不读取 secret material。
+/// Computes a stable digest for a domain spec without mutating the caller's value.
+/// Client, instrument, and subscription vectors are order-insensitive here and are sorted;
+/// repeated instrument/subscription values are collapsed. Scalar fields remain significant.
+/// Opaque secret references are included as identifiers, but never resolved or dereferenced.
 pub fn canonical_spec_hash(spec: &RunSpec) -> SpecHash {
     let mut normalized = spec.clone();
     normalized

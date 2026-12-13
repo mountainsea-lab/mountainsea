@@ -10,6 +10,7 @@ use crate::{
 
 use super::migration::canonical_spec_hash;
 
+/// Errors from parsing and pure static validation. This layer performs no secret lookup or I/O.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error("unsupported input schema version: {0}")]
@@ -24,6 +25,7 @@ pub enum ConfigError {
     Toml(String),
 }
 
+/// Strict local-operator TOML schema. Keep this separate from API and worker wire contracts.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalRunFileV1 {
@@ -89,6 +91,7 @@ pub fn parse_local_run_file(text: &str) -> Result<RunSpec, ConfigError> {
     if input.schema_version != 1 {
         return Err(ConfigError::UnsupportedSchemaVersion(input.schema_version));
     }
+    // Dispatch the input version before mapping; domain schema versions evolve independently.
     map_v1_to_runspec(input)
 }
 
@@ -107,6 +110,8 @@ fn map_v1_to_runspec(input: LocalRunFileV1) -> Result<RunSpec, ConfigError> {
         .map(|(index, item)| map_data_client(item, index))
         .collect::<Result<Vec<_>, _>>()?;
     let execution = map_execution(input.clients.execution)?;
+    // V1's local file only describes trading runs. Backtest and Live remain representable in
+    // the domain model but are rejected by validation until their runtime paths are implemented.
     let spec = RunSpec {
         schema_version: 1,
         run_id: RunId(input.run_id),
@@ -214,6 +219,7 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             reason: "at least one data client is required".to_owned(),
         });
     }
+    // Client IDs share one registration namespace, including the execution client.
     let mut ids = HashSet::new();
     for id in spec
         .data_clients
@@ -231,6 +237,8 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             reason: "V1 supports exactly one data client".to_owned(),
         });
     }
+    // V1 intentionally narrows the currently implemented vertical slice to one Binance USD-M
+    // data route paired with Sandbox execution. These checks do not resolve credentials.
     for data in &spec.data_clients {
         if data.product != Product::UsdM || spec.execution.product != Product::UsdM {
             return Err(ConfigError::UnsupportedProfileCombination {

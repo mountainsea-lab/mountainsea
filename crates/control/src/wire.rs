@@ -1,9 +1,11 @@
 //! Versioned wire contracts. These types intentionally do not reuse local TOML DTOs.
+//! Convert between these DTOs and domain `RunSpec` through explicit, validated mappings.
 use mountainsea_core::{SpecHash, TradingProfile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Public submission payload. It accepts identifiers/references only, never secret values or URLs.
 pub struct ApiSubmitRunRequestV1 {
     pub api_schema_version: u32,
     pub idempotency_key: String,
@@ -12,6 +14,7 @@ pub struct ApiSubmitRunRequestV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Run fields accepted by API v1 before authorization and domain validation.
 pub struct ApiRunInputV1 {
     pub run_id: String,
     pub trading_profile: TradingProfile,
@@ -51,6 +54,7 @@ pub struct ApiPaperExecutionInputV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Control-to-worker envelope. Generation fences stale commands; hash binds the command to a spec.
 pub struct WorkerCommandEnvelopeV1 {
     pub protocol_version: u32,
     pub command_id: String,
@@ -64,6 +68,7 @@ pub struct WorkerCommandEnvelopeV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+/// Commands available in protocol v1. Live execution is intentionally not an executable variant.
 pub enum WorkerCommandV1 {
     StartPaperRun {
         run_spec: WorkerRunSpecV1,
@@ -76,6 +81,8 @@ pub enum WorkerCommandV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Minimal worker-owned run payload. Authorization references are resolved through worker ports;
+/// credentials and Nautilus config are not part of this wire representation.
 pub struct WorkerRunSpecV1 {
     pub spec_schema_version: u32,
     pub trading_profile: TradingProfile,
