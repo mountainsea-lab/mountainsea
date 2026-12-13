@@ -113,3 +113,8 @@ Stop with `Ctrl-C` and wait for the node to report shutdown/disconnection comple
 - Production readiness coordinator and reusable bounded worker shutdown API: not implemented.
 - Public Binance data acceptance and deployment egress inspection: not run, blocked as stated above.
 - TASK8 Live execution: not started.
+
+## test 
+cargo run -p mountainsea-worker --features paper-live-node \
+--bin mountainsea-trading-worker -- \
+paper-run examples/binance-usdm-btc-paper.toml

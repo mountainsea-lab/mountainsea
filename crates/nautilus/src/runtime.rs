@@ -28,8 +28,9 @@ pub async fn run_paper_node(registrations: PaperNodeRegistrations) -> anyhow::Re
 
 #[cfg(test)]
 mod tests {
-    use super::run_lifecycle;
+    use super::{run_lifecycle, run_bounded};
     use std::cell::RefCell;
+    use std::time::Duration;
 
     #[test]
     fn lifecycle_registers_strategy_only_after_successful_build() {
@@ -64,5 +65,33 @@ mod tests {
         );
         assert_eq!(result, Err("failed"));
         assert_eq!(*events.borrow(), ["build"]);
+    }
+
+    #[tokio::test]
+    async fn bounded_run_disposes_after_deadline_and_reports_incomplete() {
+        let disposed = std::cell::Cell::new(false);
+        let result = run_bounded(
+            async { std::future::pending::<anyhow::Result<()>>().await },
+            Duration::from_millis(1),
+            || disposed.set(true),
+        )
+        .await;
+
+        assert!(matches!(result, Err(super::RunError::StopIncomplete)));
+        assert!(disposed.get());
+    }
+
+    #[tokio::test]
+    async fn bounded_run_disposes_after_runtime_error() {
+        let disposed = std::cell::Cell::new(false);
+        let result = run_bounded(
+            async { Err::<(), _>(anyhow::anyhow!("runtime failure")) },
+            Duration::from_secs(1),
+            || disposed.set(true),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(disposed.get());
     }
 }
