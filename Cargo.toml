@@ -25,6 +25,13 @@ serde_json = "1"
 sha2 = "0.10"
 toml = "0.8"
 thiserror = "2"
+nautilus-common = { path = "../nautilus_trader/crates/common", default-features = false }
+nautilus-model = { path = "../nautilus_trader/crates/model", default-features = false }
+nautilus-binance = { path = "../nautilus_trader/crates/adapters/binance", default-features = false }
+nautilus-sandbox = { path = "../nautilus_trader/crates/adapters/sandbox", default-features = false }
+nautilus-live = { path = "../nautilus_trader/crates/live", default-features = false }
+nautilus-execution = { path = "../nautilus_trader/crates/execution", default-features = false }
+rust_decimal = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

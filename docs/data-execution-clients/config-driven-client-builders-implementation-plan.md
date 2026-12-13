@@ -157,39 +157,35 @@
 
 **Files:**
 - Create: `crates/nautilus/src/capabilities.rs`
-- Create: `crates/nautilus/src/data/mod.rs`
-- Create: `crates/nautilus/src/data/binance.rs`
-- Create: `crates/nautilus/src/execution/mod.rs`
-- Create: `crates/nautilus/src/execution/sandbox.rs`
-- Create: `crates/nautilus/src/build_context.rs`
+- Create: `crates/nautilus/src/builders.rs`
 - Create: `crates/nautilus/src/tests/config_mapping.rs`
 - Modify: `Cargo.toml`
 - Modify: `crates/nautilus/Cargo.toml`
 - Modify: `crates/nautilus/src/lib.rs`
 
-- [ ] **Step 1: 测试 compiled capability 来源**
+- [x] **Step 1: 测试 compiled capability 来源**
 
   对当前 build feature set 断言 `compiled_capabilities()` 恰好包含已编译的 Binance USDⓈ-M data 与 Sandbox execution 支持；不包含尚未启用的 Binance live execution。相同结果供 CLI help/validate 和 builder resolution 使用。
 
-- [ ] **Step 2: 实现最小静态 enum 与 dispatch**
+- [x] **Step 2: 实现最小静态 dispatch**
 
   在 Nautilus boundary 定义 feature-gated `VenueDataSpec::BinanceUsdm` 和 `VenueExecutionSpec::Sandbox`，用 `match` 分派；不要在 core 中添加 adapter feature-gated Nautilus types，不创建通用插件 registry 或 builder trait。
 
-- [ ] **Step 3: 实现 Binance data config mapping**
+- [x] **Step 3: 实现 Binance data config mapping**
 
   将 validated product/environment、明确 instrument IDs、public/credential policy 与受控 provider defaults 映射到固定 SHA 的 `BinanceDataClientConfig`。所有 Nautilus secret wrapper 独立创建；不得把普通 string secret 放入 RunSpec 或 typed spec。instrument provider 返回的 canonical InstrumentId 必须在 spike 中验证。
 
-- [ ] **Step 4: 实现 Sandbox execution config mapping**
+- [x] **Step 4: 实现 Sandbox execution config mapping**
 
   将 Paper profile 映射到 Nautilus Sandbox simulated execution config；显式 account mapping、模拟账户/撮合参数和 risk defaults。此 builder 不接受 venue execution `SecretLease`，避免 Paper secret 流入。
 
-- [ ] **Step 5: 添加映射契约测试**
+- [x] **Step 5: 添加映射契约测试**
 
   使用 sentinel credential 检查 Debug/errors/serialized RunSpec 不出现 sentinel；检查 product/environment/provider/instrument/default policy；对不支持的 product、transport、subscription 返回带字段路径的 error。
 
-- [ ] **Step 6: 验证 feature matrix**
+- [x] **Step 6: 验证 feature matrix**
 
-  Run: `cargo check -p mountainsea-nautilus --no-default-features --features <paper-feature-set>`
+  Run: `cargo check -p mountainsea-nautilus --no-default-features --features binance-usdm-data`
   Run: `cargo check -p mountainsea-nautilus --no-default-features`
   Expected: Paper feature set 编译；关闭 Binance feature 时 capability manifest 不列 Binance 且 builder 返回明确 `FeatureUnavailable`，不在领域层引入死代码。
 

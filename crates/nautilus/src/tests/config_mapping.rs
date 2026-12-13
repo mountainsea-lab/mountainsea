@@ -1,0 +1,178 @@
+use crate::{
+    BuilderError, Capability, build_data_client, build_paper_execution_client,
+    compiled_capabilities,
+};
+use mountainsea_core::{
+    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
+    ExecutionSpec, InstrumentId, MarketDataProfile, Product, SecretRef, Venue,
+};
+
+fn data_spec() -> DataClientSpec {
+    DataClientSpec {
+        id: ClientId("binance-md".into()),
+        venue: Venue::Binance,
+        product: Product::UsdM,
+        environment: DataEnvironment::Live,
+        market_data_profile: MarketDataProfile::PublicStream,
+        instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
+        subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
+        credential_ref: None,
+    }
+}
+
+fn execution_spec() -> ExecutionSpec {
+    ExecutionSpec {
+        id: ClientId("binance-paper".into()),
+        mode: ExecutionMode::Sandbox,
+        venue: Venue::Binance,
+        product: Product::UsdM,
+        account_binding: AccountBinding("paper:btc".into()),
+    }
+}
+
+#[test]
+fn capabilities_match_compiled_builders_without_claiming_live_execution_support() {
+    let capabilities = compiled_capabilities();
+    #[cfg(feature = "binance-usdm-data")]
+    assert!(capabilities.contains(Capability::BinanceUsdmPublicData));
+    #[cfg(not(feature = "binance-usdm-data"))]
+    assert!(!capabilities.contains(Capability::BinanceUsdmPublicData));
+    assert!(capabilities.contains(Capability::SandboxExecution));
+    assert!(!capabilities.contains(Capability::BinanceVenueExecution));
+}
+
+#[cfg(feature = "binance-usdm-data")]
+#[test]
+fn public_binance_data_config_is_anonymous_and_loads_only_requested_instruments() {
+    let built = build_data_client(&data_spec()).unwrap();
+    let config = built
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert_eq!(
+        config.product_type,
+        nautilus_binance::common::enums::BinanceProductType::UsdM
+    );
+    assert_eq!(
+        config.environment,
+        nautilus_binance::common::enums::BinanceEnvironment::Live
+    );
+    assert!(config.api_key.is_none());
+    assert!(config.api_secret.is_none());
+    assert!(!config.instrument_provider.load_all);
+    assert_eq!(
+        config.instrument_provider.load_ids.as_deref(),
+        Some(["BTCUSDT-PERP.BINANCE".to_owned()].as_slice())
+    );
+}
+
+#[cfg(not(feature = "binance-usdm-data"))]
+#[test]
+fn data_builder_reports_missing_feature_when_not_compiled() {
+    assert!(matches!(
+        build_data_client(&data_spec()),
+        Err(BuilderError::FeatureUnavailable { .. })
+    ));
+    assert!(!compiled_capabilities().contains(Capability::BinanceUsdmPublicData));
+}
+
+#[cfg(not(feature = "binance-usdm-data"))]
+#[test]
+fn test_only_binance_dependency_does_not_advertise_or_enable_runtime_builder() {
+    assert!(!compiled_capabilities().contains(Capability::BinanceUsdmPublicData));
+}
+
+#[test]
+fn paper_execution_builds_only_sandbox_and_uses_explicit_account_defaults() {
+    let built = build_paper_execution_client(&execution_spec()).unwrap();
+    let config = built
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_sandbox::config::SandboxExecutionClientConfig>()
+        .unwrap();
+    assert_eq!(config.account_id.to_string(), "BINANCE-PAPER");
+    assert_eq!(config.venue.as_str(), "BINANCE");
+    assert_eq!(config.oms_type, nautilus_model::enums::OmsType::Netting);
+    assert_eq!(
+        config.account_type,
+        nautilus_model::enums::AccountType::Margin
+    );
+    assert_eq!(config.starting_balances.len(), 1);
+    assert!(config.fee_model.is_some());
+    assert!(!config.frozen_account);
+    assert!(config.trade_execution);
+    assert!(!config.use_random_ids);
+    assert!(config.use_reduce_only);
+}
+
+#[test]
+fn unsupported_paper_account_binding_is_rejected_instead_of_ignored() {
+    let mut spec = execution_spec();
+    spec.account_binding = AccountBinding("paper:other".into());
+    assert!(matches!(
+        build_paper_execution_client(&spec),
+        Err(BuilderError::Unsupported {
+            path: "account_binding",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn authenticated_data_is_rejected_until_worker_secret_lease_is_available() {
+    let mut spec = data_spec();
+    spec.market_data_profile = MarketDataProfile::AuthenticatedStream;
+    spec.credential_ref = Some(SecretRef("opaque:ref".into()));
+    let error = match build_data_client(&spec) {
+        Ok(_) => panic!("authenticated transport must be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, BuilderError::Unsupported { path, .. } if path == "market_data_profile")
+    );
+    assert!(!error.to_string().contains("opaque:ref"));
+}
+
+#[test]
+fn unsupported_routes_fail_with_safe_field_path() {
+    let mut spec = data_spec();
+    spec.product = Product::Spot;
+    let error = match build_data_client(&spec) {
+        Ok(_) => panic!("unsupported product must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, BuilderError::Unsupported { path, .. } if path == "product"));
+}
+
+#[test]
+fn duplicate_instrument_ids_are_rejected_before_adapter_config_creation() {
+    let mut spec = data_spec();
+    spec.instruments
+        .push(InstrumentId("BTCUSDT-PERP.BINANCE".into()));
+    let error = match build_data_client(&spec) {
+        Ok(_) => panic!("duplicate instruments must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        BuilderError::Unsupported {
+            path: "instruments",
+            ..
+        }
+    ));
+}
+
+#[cfg(feature = "binance-usdm-data")]
+#[test]
+fn noncanonical_instrument_is_rejected_without_guessing_provider_mapping() {
+    let mut spec = data_spec();
+    spec.instruments = vec![InstrumentId("BTCUSDT.BINANCE".into())];
+    assert!(matches!(
+        build_data_client(&spec),
+        Err(BuilderError::Unsupported {
+            path: "instruments",
+            ..
+        })
+    ));
+}

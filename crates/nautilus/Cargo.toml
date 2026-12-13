@@ -11,3 +11,22 @@ workspace = true
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+nautilus-common.workspace = true
+nautilus-model.workspace = true
+nautilus-sandbox.workspace = true
+nautilus-live = { workspace = true, default-features = false, optional = true }
+nautilus-execution.workspace = true
+nautilus-binance = { workspace = true, optional = true }
+rust_decimal.workspace = true
+thiserror.workspace = true
+
+[features]
+default = []
+# This controls MountainSea's Binance data builder. The upstream Binance adapter crate
+# currently includes both data and execution implementations and has no data-only feature.
+binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
+
+[dev-dependencies]
+nautilus-model.workspace = true
+nautilus-sandbox.workspace = true
+nautilus-binance = { workspace = true }
