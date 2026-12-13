@@ -10,6 +10,75 @@ The worker boundary test verifies anonymous public Paper/Sandbox preparation, cl
 
 The production strategy `smoke.exec-tester@1.0.0` remains order-free. The single order in the offline integration belongs to a strategy compiled only into that integration-test target and is routed to the Sandbox simulated execution client.
 
+## Commands by verification scenario
+
+Run these commands from the repository root. Automated commands below use Cargo offline mode and do not invoke `paper-run`.
+
+### 1. Default workspace regression suite
+
+```sh
+cargo test --workspace --offline
+```
+
+Runs the default-feature workspace tests. The Paper worker integration target is feature-gated, so this command does not run it or start a LiveNode.
+
+### 2. Real local Nautilus Sandbox order/fill integration
+
+```sh
+cargo test -p mountainsea-nautilus \
+  --features 'paper-live-node binance-usdm-data' \
+  --test paper_sandbox_acceptance --offline
+```
+
+Runs the test-only local `DataClient`, Hosted Nautilus node, and Sandbox simulated fill scenario. `binance-usdm-data` is enabled because the Nautilus crate's existing builder tests and feature graph require it; this integration test itself registers only its local fixture data factory and Sandbox execution factory. The feature enables adapter code in the build, so use this test only with `--offline`. It is not a Binance connection test.
+
+### 3. Worker Paper prepare and rejection boundary
+
+```sh
+cargo test -p mountainsea-worker \
+  --features paper-live-node \
+  --test paper_live_node --offline
+```
+
+Checks static public Paper/Sandbox preparation, returned client identities, and rejection of credential references, authenticated data profiles, and unsupported run profiles. It does not build or start the prepared Binance client.
+
+### 4. All Nautilus and worker tests with Paper features
+
+```sh
+cargo test -p mountainsea-nautilus \
+  --features 'paper-live-node binance-usdm-data' \
+  --lib --tests --offline
+
+cargo test -p mountainsea-worker \
+  --features paper-live-node --offline
+```
+
+The Nautilus command includes library tests and integration tests while excluding the `client_build_spike` example, which has separate example-only dependencies. The worker command runs its Paper feature unit, binary, and integration test targets. Neither command invokes the `paper-run` CLI path.
+
+### 5. Formatting, strict lint, and patch whitespace
+
+```sh
+cargo fmt --all -- --check
+
+cargo clippy -p mountainsea-nautilus -p mountainsea-worker \
+  --features 'paper-live-node binance-usdm-data' \
+  --lib --tests -- -D warnings
+
+git diff --check
+```
+
+The Clippy command checks the feature-on library and test targets. It excludes examples for the same example-only dependency reason described above.
+
+### 6. Manual public Binance data acceptance (not run)
+
+Only after local proxy routing works and the operator has confirmed the host egress policy, the separate manual command is:
+
+```text
+paper-run <run-spec.toml>
+```
+
+This command may connect to Binance public market-data endpoints and start the Paper runtime. It is not an automated test command. Follow the manual checklist below, keep execution set to Sandbox, and do not supply credentials. Current status remains `Not run / blocked: local proxy routing not working`.
+
 ## Manual public-data acceptance checklist
 
 Run this only when local proxy routing works and the operator has confirmed the host's egress policy. This command is intentionally not part of automated acceptance:
