@@ -1,4 +1,11 @@
+# Rust build artifacts
+**/target/
+target/
 /target/
+
+# Rust generated files
+**/*.rs.bk
+
 .env
 .env.*
 !.env.example
@@ -7,5 +14,8 @@
 /logs/
 *.pem
 *.key
+
+# IDE
 .idea/
+.vscode/
 .DS_Store
