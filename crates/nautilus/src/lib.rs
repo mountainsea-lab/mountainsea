@@ -7,6 +7,8 @@ mod capabilities;
 #[cfg(feature = "paper-live-node")]
 mod node;
 #[cfg(feature = "paper-live-node")]
+mod runtime;
+#[cfg(feature = "paper-live-node")]
 mod smoke;
 
 pub use builders::{
@@ -14,9 +16,13 @@ pub use builders::{
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
 #[cfg(feature = "paper-live-node")]
+pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
+#[cfg(feature = "paper-live-node")]
 pub use node::{
     PaperClientBuild, PaperNodeRegistrations, assemble_paper_node, build_paper_clients,
 };
+#[cfg(feature = "paper-live-node")]
+pub use runtime::run_paper_node;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {

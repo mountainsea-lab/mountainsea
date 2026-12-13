@@ -1,16 +1,17 @@
 # 数据客户端与执行客户端：配置驱动构建设计方案
 
-> 状态：架构基线已实施至 TASK5；TASK6 正在实现。本文保留目标设计与后续任务要求。
+> 状态：TASK1–TASK7 已实现；TASK7 自动化验证不启动节点或联网。本文保留后续目标设计与任务要求。
 > 项目：MountainSea。  
 > 参考：`catalog_capture` 配置驱动数据客户端和 Nautilus Trader sibling checkout 中的 Rust `LiveNode`/venue adapter API。  
 > 目标：以一个版本化、不可变的运行规格，在 worker 内构造匹配的 data/execution clients，供 backtest、paper 和 live 运行时装配。
 
-## TASK6 已实现范围
+## TASK6–TASK7 已实现范围
 
 - `mountainsea-nautilus` 的 `paper-live-node` feature 暴露静态 factory/config 校验与 `LiveNodeBuilder` 注册入口；注册只使用 public data factory 和 Sandbox simulated execution factory，不调用上游 `.build()`（上游 build 会立即调用 factory `create` 并初始化 client 对象）。
-- `smoke.exec-tester@1.0.0` 静态注册于 `mountainsea-strategy`，当前没有策略参数，因此 schema v1 接受空对象并拒绝其它参数。Nautilus 原生 adapter 不订阅行情、不创建或提交订单；固定 Nautilus public API 仅允许 node build 后调用 `add_strategy`，因此此静态注册阶段只验证并构造 adapter，后续运行阶段需将其挂载至 build 后仍处于 Idle 的 node。
-- `mountainsea-trading-worker validate-paper <path>` 只解析并静态验证文件。`prepare_paper_worker` 接受 fenced worker metadata 和 authorization，预留为运行时入口；没有 command transport 和配置化 secret provider 的 binary 不启动 node。
-- 无凭证示例为 `examples/binance-usdm-btc-paper.toml`。LiveNode 的完整构造会调用 factory `create`，因此测试只调用 assembler 时使用 fake factory/config，且从不启动 node或连接 provider。
+- `smoke.exec-tester@1.0.0` 静态注册于 `mountainsea-strategy`，schema v1 只接受空参数。原生 smoke adapter 不订阅行情、不创建或提交订单。
+- `mountainsea-trading-worker validate-paper <path>` 仍只解析并静态验证。显式 `paper-run <path>` 才会执行本地无凭证 Paper prepare、build LiveNode、在 Idle 状态挂载 smoke strategy 并运行节点；该命令会连接配置指定的 Binance 公共行情。
+- 本地 `paper-run` 只接受 Paper + Sandbox、PublicStream 且无 credential reference 的运行规格，不注册 Binance live execution client。错误不会回退到 live execution。
+- 自动化测试与普通构建均不运行 `paper-run`，不启动 node，不联网。公网 Paper smoke 尚需用户显式运行 `mountainsea-trading-worker paper-run examples/binance-usdm-btc-paper.toml` 才能做端到端验收。
 
 ## 1. 摘要与推荐方案
 
@@ -18,7 +19,7 @@
 
 编译期使用静态 registry 和 Cargo feature gates。每个 venue builder 只负责该 venue 的 Nautilus factory/config 映射；Live/Backtest assembler 负责 node 级的 client 注册、routing、strategy 与生命周期。控制面只校验/持久化声明与 secret reference，不创建 Nautilus 对象、不接触明文凭证，也不代理实时行情和订单事件。
 
-已确认的首版范围：先完成 Binance USDⓈ-M BTC 的 Paper vertical slice，使用真实 Binance 行情和 Nautilus Sandbox simulated execution；通过 API spike 与 Paper 安全验收后，再设计/启用 Live 下单路径。Paper 不挂载 live execution credentials，也不向交易所发送订单。具体 InstrumentId 仍须按选定 Nautilus revision 的 provider 定义核验。
+已确认的首版范围：Binance USDⓈ-M BTC 的 Paper vertical slice 使用 Binance 公共行情和 Nautilus Sandbox simulated execution。Paper 不读取 execution credentials，不注册交易所 execution adapter，也不向交易所发送订单。Live 下单路径不属于当前实现范围。
 
 ## 2. 设计目标与非目标
 

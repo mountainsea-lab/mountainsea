@@ -1,5 +1,7 @@
 # TASK7 Paper Run Design
 
+> 状态：已实现；自动化验证未启动 node 或联网，公网 smoke 需显式运行验收。
+
 ## Goal
 
 在 MountainSea 的显式 trading worker 命令中增加可运行的本地 Paper/Sandbox smoke vertical slice：按已校验配置组装 Binance 公共行情和 Nautilus Sandbox simulated execution，build Paper node，挂载 `smoke.exec-tester@1.0.0`，然后运行 node。

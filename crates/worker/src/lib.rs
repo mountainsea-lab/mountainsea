@@ -7,7 +7,10 @@ pub mod secrets;
 #[cfg(all(test, feature = "paper-live-node"))]
 mod task6_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "paper-live-node"))]
+mod task7_tests;
+
+#[cfg(all(test, feature = "paper-live-node"))]
 mod task5_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

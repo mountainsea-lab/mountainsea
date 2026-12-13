@@ -33,7 +33,7 @@
 - Modify: `crates/nautilus/src/lib.rs`
 - Test: `crates/nautilus/src/tests/runtime.rs`
 
-- [ ] **Step 1: 检查固定 checkout 的精确方法签名**
+- [x] **Step 1: 检查固定 checkout 的精确方法签名**
 
 运行：
 
@@ -63,9 +63,9 @@ rtk cargo test -p mountainsea-nautilus --features paper-live-node --lib runtime
 
 运行上述命令。预期 lifecycle sequence 测试通过；额外确认 runtime API 的 `build` 只在显式 runtime 函数内出现。
 
-- [ ] **Step 5: 检查 smoke adapter 不含订单或订阅副作用**
+- [x] **Step 5: 检查 smoke adapter 不含订单或订阅副作用**
 
-增加/更新测试或源码审查断言：strategy 不调用 subscribe、submit/place order，也不创建订单对象；adapter 只使用注册 key/version 与空参数配置。
+源码审查确认 `crates/nautilus/src/smoke.rs` 仅通过 `nautilus_strategy!` 声明 native adapter 和空 `DataActor` impl；没有 subscribe、submit/place order 或订单对象创建。adapter 只校验 registry key/version 与空参数配置。
 
 ## Task 2: 添加不依赖伪造 fencing 的本地匿名 Paper prepare
 
@@ -90,7 +90,7 @@ rtk cargo test -p mountainsea-worker --features paper-live-node --lib task7
 
 提供名称明确的 API，例如 `prepare_local_public_paper(spec)`。在创建 Nautilus factory/config 前检查 run kind/profile/execution mode、data public profile、无 credential refs、strategy key/version；然后复用 `build_paper_clients` 与 `assemble_paper_node`。不得调用 `prepare_paper_worker`，不得生成虚构 generation、hash fence、授权或 SecretProvider。
 
-- [ ] **Step 3: 验证 RED 转 GREEN**
+- [x] **Step 3: 验证 RED 转 GREEN**
 
 运行 Task 1 命令及：
 
@@ -123,11 +123,11 @@ rtk cargo test -p mountainsea-worker --features paper-live-node --bin mountainse
 
 `validate-paper` 路径继续仅 parse/validate/报告，不创建 builder。`paper-run` 路径读取文件，调用安全 TOML parser/static validation，调用 `prepare_local_public_paper`，在启动前打印固定提示“Paper/Sandbox; Binance public market data; no credentials; no live execution”，将 registrations 交给 Task 1 runtime consumer。错误返回非零并只输出安全错误。
 
-- [ ] **Step 3: 验证 parser 测试**
+- [x] **Step 3: 验证 parser 测试**
 
 运行上述命令，预期 parser cases 全通过。CLI 测试不得调用 paper-run runtime，也不得发出网络请求。
 
-- [ ] **Step 4: 验证无参数行为**
+- [x] **Step 4: 验证无参数行为**
 
 运行 `cargo run -p mountainsea-worker --features paper-live-node --bin mountainsea-trading-worker --`，预期只输出 usage 并非零退出；不得 build node。
 
@@ -148,9 +148,9 @@ rtk cargo check --workspace --all-targets --offline
 rtk cargo test -p mountainsea-worker --all-targets --offline
 ```
 
-预期默认 feature 不包含 TASK7 runtime/binary，不尝试网络或执行节点启动。
+预期默认 feature 不启用 TASK7 runtime/API 和 trading binary；显式启用 `paper-live-node` 可构建binary，但除显式 `paper-run` 分支外不执行节点启动。
 
-- [ ] **Step 2: Paper feature 测试**
+- [x] **Step 2: Paper feature 测试**
 
 运行：
 
@@ -172,7 +172,7 @@ rtk cargo test -p mountainsea-strategy --offline
 
 准确记录 `validate-paper` 仍静态且无副作用；`paper-run` 才 build/add_strategy/run 并连接公网行情。记录 Sandbox-only、无 credential refs、测试不联网；明确本实现不执行该命令，不宣称公网运行已验收。
 
-- [ ] **Step 2: 最终验证**
+- [x] **Step 2: 最终验证**
 
 运行：
 
@@ -184,7 +184,7 @@ rtk cargo clippy -p mountainsea-nautilus -p mountainsea-worker -p mountainsea-st
 
 并重跑 Task 4 的测试命令。Clippy 对固定 Nautilus sibling checkout 的已知 rustls deprecation warning 单独记录，不将外部 crate warning 误归为本任务告警。
 
-- [ ] **Step 3: 审查安全范围**
+- [x] **Step 3: 审查安全范围**
 
 检查 `git diff` 确认：无 `nautilus_strategy!` 以外订单提交、无 Binance live execution factory/config 注册、无真实凭证、无 TASK8/command transport、无测试联网或测试 node start；只有显式 CLI 分支调用 runtime consumer。
 

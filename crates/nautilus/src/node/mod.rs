@@ -21,6 +21,7 @@ pub struct PaperClientBuild {
 /// has no operation that creates or starts the node.
 pub struct PaperNodeRegistrations {
     builder: nautilus_live::node::LiveNodeBuilder,
+    pub(crate) spec: RunSpec,
     data_client_ids: Vec<String>,
     simulated_execution_client_ids: Vec<String>,
     strategy_key: String,
@@ -147,12 +148,15 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     let exec = build.execution_client;
     builder = builder.add_simulated_exec_client(Some(exec.client_id), exec.factory, exec.config)?;
     let spec = build.spec;
+    let strategy_key = spec.strategy.key.clone();
+    let strategy_version = spec.strategy.version.clone();
     let _strategy = crate::smoke::NautilusSmokeStrategy::new(StrategyId::from("SMOKE-001"), &spec)?;
     Ok(PaperNodeRegistrations {
         builder,
+        spec,
         data_client_ids,
         simulated_execution_client_ids,
-        strategy_key: spec.strategy.key,
-        strategy_version: spec.strategy.version,
+        strategy_key,
+        strategy_version,
     })
 }
