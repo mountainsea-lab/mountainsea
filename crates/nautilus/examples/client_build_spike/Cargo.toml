@@ -1,0 +1,23 @@
+[package]
+name = "mountainsea-nautilus-client-build-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+rust_decimal = "1"
+nautilus-common = { path = "/Volumes/wdata/trader/nautilus_trader/crates/common" }
+nautilus-live = { path = "/Volumes/wdata/trader/nautilus_trader/crates/live", default-features = false, features = ["node"] }
+nautilus-model = { path = "/Volumes/wdata/trader/nautilus_trader/crates/model" }
+nautilus-binance = { path = "/Volumes/wdata/trader/nautilus_trader/crates/adapters/binance", default-features = false }
+nautilus-sandbox = { path = "/Volumes/wdata/trader/nautilus_trader/crates/adapters/sandbox", default-features = false }
+nautilus-backtest = { path = "/Volumes/wdata/trader/nautilus_trader/crates/backtest", default-features = false, features = ["streaming"] }
+nautilus-persistence = { path = "/Volumes/wdata/trader/nautilus_trader/crates/persistence", default-features = false }
+ustr = "1.1"
+
+[[bin]]
+name = "client-build-spike"
+path = "../client_build_spike.rs"

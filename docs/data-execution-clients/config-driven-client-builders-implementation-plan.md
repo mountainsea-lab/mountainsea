@@ -13,8 +13,8 @@
 ## 执行规则与当前前置条件
 
 - 本计划来源于 `docs/data-execution-clients/config-driven-client-builders.md` 和 `docs/trading-platform-architecture.md`。
-- 已确认的决策必须保持：方案 A；本地 TOML 与独立版本化 API/worker DTO；首期 Paper vertical slice；公共行情可匿名且 data/execution credentials 隔离；首版 data 与 execution 同 venue/product；稳定显式 client ID 和独立 account binding；MountainSea 独立锁定 Nautilus URL/SHA/features。
-- 当前 `mountainsea-nautilus` 还没有接入 Nautilus crates。实施开始前，Task 1 必须通过 Nautilus API spike 锁定独立 URL、完整 SHA 与 feature set。不得因 sibling checkout 当前 revision 或 `catalog_capture` CI pin 自动决定。
+- 已确认的决策必须保持：方案 A；本地 TOML 与独立版本化 API/worker DTO；配置驱动支持 Backtest/Paper/Live 运行模式的 client/node 构建；公共行情可匿名且 data/execution credentials 隔离；同一规格的环境差异显式表达；稳定显式 client ID 和独立 account binding；Nautilus 源码复用项目同级当前 checkout，不复制第二份。
+- 用户确认 TASK1/后续集成版本先与当前 `nautilus_trader` checkout 保持一致（当前观测 full SHA: `c44835296360074146b048771897d9de09563926`）。`catalog_capture` CI 的 repository/ref (`graceyangfan/nautilus_trader` / `995d80b95bdee8cc133647f8ded08a5ba9a36a72`) 仅作为最初候选；用户随后明确选择当前同级 checkout，因此以 `c448…` 为准。Nautilus feature 仅使用 Rust API 所需的非 Python features，并在 spike 中用实际 feature tree 核验。
 - 若锁定的 revision 无法用 Rust public API 实现 Paper vertical slice，停止后续 client wiring，回到设计审查；不得静默引入 Python、Python bindings 或 live execution 作为替代。
 - 当前工作区的 MountainSea `crates/backtest/Cargo.toml` 是已存在文件；本计划不需要修改它。执行者不得覆盖、移动或删除任何计划清单外的用户/agent 文件。
 - 生产交易、真实账户订单及任何会产生资金风险的验收，不属于本计划自动执行范围。即使 Live 阶段代码完成，真实账户启用也需独立人工批准。
@@ -61,28 +61,32 @@
 - Modify: `Cargo.toml`（只有当 URL/SHA/features 决策通过 spike 后才接入依赖）
 - Modify: `crates/nautilus/Cargo.toml`（同上）
 
-- [ ] **Step 1: 记录候选源码与 feature 能力**
+- [x] **Step 1: 记录选定源码与 feature 能力**
 
-  检查当前 trader sibling checkout、`catalog_capture` CI pin、Nautilus Binance/Sandbox/LiveNode Cargo manifests 与 Rust examples。分别记录来源 URL、full SHA、Binance USDⓈ-M data/execution feature、sandbox feature、LiveNode API、license，不将 short SHA 当作固定 pin。
+  核对了当前 sibling checkout（用户选择）与 `catalog_capture` CI pin（仅作比较证据），检查 Nautilus Binance/Sandbox/Live/Backtest Cargo manifests 与 Rust examples。full SHA、数据/执行/回测 API、feature 和 license 元数据记录在 spike 文档。
 
-- [ ] **Step 2: 编写最小 Rust-only spike**
+- [x] **Step 2: 编写 Rust-only multi-profile API spike**
 
-  只构造并类型检查以下 public API：Binance USDⓈ-M data factory/config、Nautilus Sandbox simulated execution factory/config、`LiveNodeBuilder::add_data_client` 和 simulated execution registration。添加 smoke strategy 只作类型装配，不启动真实 live execution client。执行 `cargo check` 禁用 Python features。
+  只构造并类型检查 Binance USDⓈ-M data factory/config、Sandbox simulated execution factory/config、Binance live execution factory/config、`LiveNodeBuilder` 的 data/simulated/live registration APIs，以及 Backtest config 与 `BacktestNode` builder。所有 node/build/run 和网络调用均不执行。`cargo check` 禁用 Python features。
 
-- [ ] **Step 3: 检查 Paper 订单路径**
+- [x] **Step 3: 检查 Paper 订单路径（API 路径完成，部署级 egress 检验留到后续）**
 
-  静态追踪 Sandbox factory 注册后订单发往本地 matching engine，确认 Paper binary 不链接/注册 Binance execution factory，不读取 live execution secret，并记录任何无法证明的边界为阻塞项。
+  已静态追踪 Sandbox factory 注册后订单发往本地 matching engine。TASK1 只验证候选 API 和 factory registration surface，不声称完成部署级 egress/secret policy 验收；相关运行时要求在 Paper 实现任务中测试。
 
-- [ ] **Step 4: 固定 MountainSea dependency decision**
+- [x] **Step 4: 固定 MountainSea dependency decision**
 
-  只有 spike 成功且 license/source 通过审阅后，选定 MountainSea 自己的 upstream/fork URL、full SHA、features；记录到 `docs/data-execution-clients/nautilus-api-spike.md`，再配置 path dependency/lockfile。将 sibling branch drift 检查加入本地 bootstrap/CI 设计，不能把未固定路径 checkout 当可复现版本。
+  用户决定复用项目同级当前 Nautilus checkout，不额外复制仓库。候选 full SHA、路径与 feature set 记录在 `nautilus-api-spike.md`。这是项目当前开发 checkout 选择，不是部署/CI 对 sibling 分支漂移的解决方案；后者须由后续复现性工作处理。
 
-- [ ] **Step 5: 验证 spike 与 workspace**
+- [x] **Step 5a: 验证 compile-only API matrix 与 feature graph**
+
+  已在 `docs/data-execution-clients/nautilus-api-spike.md` 记录：使用项目同级当前 checkout 的精确 full SHA 执行独立 Rust-only `cargo check`，覆盖 data、Paper、Live execution registration 与 Backtest 配置/节点 builder API。检查实际 feature graph 未出现 Python 或 examples feature。该临时 manifest 的绝对 path 仅用于本机 spike。
+
+- [ ] **Step 5b: 后续实现时验证 workspace integration**
 
   Run: `cargo check --workspace --no-default-features --features <locked-paper-features>`
   Expected: Nautilus public builder/config API 编译成功，无 Python feature，无 Binance live execution feature；若 feature 命名不匹配，以固定 revision Cargo manifest 为准并将精确 feature 写进 spike 记录。
 
-- [ ] **Gate:** 如果 Rust-only Sandbox wiring 不成立、license 不可接受或 Paper 会意外获得 venue order path，停止后续任务并更新设计文档供用户重新审查。
+- [x] **Gate（API 可行性）:** Rust-only Binance data、Sandbox simulated execution、Binance live execution registration 和 Backtest config/node public APIs 均通过 compile-only spike。没有实现任何 production builder/runtime；Paper egress policy、secret handling 和 Live safety 属后续运行时任务验收。
 
 ## Task 2: RunSpec 与本地 TOML 输入 DTO
 
