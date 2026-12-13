@@ -32,9 +32,16 @@ binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live
 paper-live-node = ["dep:nautilus-live", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "nautilus-live/node"]
 
 [dev-dependencies]
-nautilus-model.workspace = true
+nautilus-model = { workspace = true, features = ["test-support"] }
 nautilus-sandbox.workspace = true
 nautilus-binance = { workspace = true }
+nautilus-common.workspace = true
+nautilus-core.workspace = true
+nautilus-live.workspace = true
+nautilus-trading.workspace = true
+nautilus-execution.workspace = true
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [[example]]
 name = "client_build_spike"

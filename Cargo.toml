@@ -27,6 +27,7 @@ toml = "0.8"
 thiserror = "2"
 anyhow = "1"
 nautilus-common = { path = "../nautilus_trader/crates/common", default-features = false }
+nautilus-core = { path = "../nautilus_trader/crates/core", default-features = false }
 nautilus-model = { path = "../nautilus_trader/crates/model", default-features = false }
 nautilus-binance = { path = "../nautilus_trader/crates/adapters/binance", default-features = false }
 nautilus-sandbox = { path = "../nautilus_trader/crates/adapters/sandbox", default-features = false }

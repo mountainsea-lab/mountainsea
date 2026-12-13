@@ -8,6 +8,8 @@
 
 **Tech Stack:** Rust workspace、Serde、TOML、Nautilus Trader Rust APIs、Cargo features、现有 MountainSea packages (`core`, `control`, `nautilus`, `strategy`, `trading`, `worker`, `cli`)。
 
+> TASK7 状态（2026-12-13）：离线 local Sandbox order/fill harness、readiness phase model 和 worker static prepare acceptance 已验证。生产 readiness coordinator / bounded worker stop 及公网 Binance data acceptance 仍未完成。详见 [`paper-acceptance.md`](paper-acceptance.md)。
+
 ---
 
 ## 执行规则与当前前置条件
@@ -269,26 +271,25 @@
 - Modify: `crates/trading/src/lib.rs`
 - Test: `crates/worker/tests/paper_live_node.rs`
 
-- [ ] **Step 1: 写可控集成验收 harness**
+- [x] **Step 1: 写可控集成验收 harness（离线 Sandbox fixture）**
 
-  测试配置将 Paper HTTP/WebSocket endpoints 指向本地 fake server 或 Nautilus deterministic test harness；运行时不得提供有效交易所 execution secret。验证连接、instrument readiness、策略启动、order 到 Sandbox、fill callback 回策略和审计投影。
+  `crates/nautilus/tests/paper_sandbox_acceptance.rs` 使用 test-only public `DataClient`/factory、Hosted `LiveNode` 和 Sandbox simulated execution，不注册 Binance data/execution factory。worker prepare rejection 由单独的 `crates/worker/tests/paper_live_node.rs` 覆盖；它不是驱动该 fixture node 的 production registration。
 
-- [ ] **Step 2: 实现明确 readiness 状态**
+- [x] **Step 2: 实现明确 readiness 状态模型**
 
-  分别记录 node constructed、data connected、instrument ready、strategy started、first market data。按 strategy data requirements 决定 READY；不能以 node 构造成功表示市场数据 ready。
+  `crates/nautilus/src/readiness.rs` 的独立状态转换模型单测覆盖顺序推进、跳阶段拒绝、重复 `FirstMarketData` 不会推进到 Ready、失败与 stop terminal 状态。当前它仍接受显式 caller observation，未绑定真实 fixture callbacks 或生产 worker runtime；真实 readiness acceptance 尚未完成。
 
-- [ ] **Step 3: 实现 shutdown contract**
+- [ ] **Step 3: 实现生产 shutdown contract**
 
-  先停止策略产生新 command，再 stop node、等待 bounded drain/disconnect、记录最终状态；超过 deadline 标为未完成/失败，不伪造成功。Paper stop 不触发 live cancel/flatten 路径。
+  离线 fixture 通过公开 node handle 请求停止，并以 2 秒 timeout 等待 Hosted `run_with_mode` 完成；超时不算通过。生产 worker reusable bounded-stop coordinator、策略停止新命令约束和 timeout 故障注入尚未实现。
 
-- [ ] **Step 4: 执行集成测试**
+- [x] **Step 4: 执行离线集成测试**
 
-  Run: `cargo test -p mountainsea-worker --test paper_live_node`
-  Expected: 本地 harness 完成连接—行情—Paper order/fill—stop 全链路；断线与 readiness timeout 有可定位错误；网络测试无需访问真实 exchange。
+  已通过 `cargo test -p mountainsea-nautilus --features paper-live-node --test paper_sandbox_acceptance --offline`，验证 test-only local data client callback、instrument event enqueue、test strategy quote callback、唯一订单、Sandbox fill callback，以及 stop 请求后 2 秒内 Hosted run future 正常完成的路径。worker prepare 另通过 `cargo test -p mountainsea-worker --features paper-live-node --test paper_live_node --offline`。当前 fixture 使用进程级 sender/counters 与固定短延迟，未证明同进程重复运行或超时后的安全teardown；这不验证 Binance wire protocol、公网连接或生产 Binance data client runtime。
 
 - [ ] **Step 5: 人工 Paper acceptance gate**
 
-  仅在独立受控账户和明确 egress/network policy 下运行真实公共行情 + 本地 Sandbox；抓取网络目的地/日志确认无交易所 order endpoint、无 live secret、无 Python runtime。记录结果到 `paper-acceptance.md`。若不能证明无真实下单路径，不得开放该 binary 的外部部署。
+  状态：`Not run / blocked: local proxy routing not working`。记录与待执行清单见 `paper-acceptance.md`。TASK8 保持未开始。
 
 ## Task 8: Live execution 准备与安全实现（独立批准门）
 

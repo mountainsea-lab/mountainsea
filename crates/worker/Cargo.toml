@@ -21,6 +21,11 @@ mountainsea-nautilus = { path = "../nautilus", default-features = false, optiona
 thiserror.workspace = true
 zeroize = "1"
 
+[[test]]
+name = "paper_live_node"
+path = "tests/paper_live_node.rs"
+required-features = ["paper-live-node"]
+
 [[bin]]
 name = "mountainsea-backtest-worker"
 path = "src/bin/backtest-worker.rs"

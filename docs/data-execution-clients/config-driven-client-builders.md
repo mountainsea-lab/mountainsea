@@ -1,6 +1,6 @@
 # 数据客户端与执行客户端：配置驱动构建设计方案
 
-> 状态：TASK1–TASK7 已实现；TASK7 自动化验证不启动节点或联网。本文保留后续目标设计与任务要求。
+> 状态：TASK1–TASK7 的 Paper vertical slice 已实现；TASK7 离线 Sandbox order/fill 与 worker prepare 边界自动化验证已通过。生产 readiness coordinator 和可复用 bounded worker shutdown 尚未实现；公网 Binance acceptance 未运行且受本地代理路由阻塞；TASK8 未开始。证据见 `paper-acceptance.md`。
 > 项目：MountainSea。  
 > 参考：`catalog_capture` 配置驱动数据客户端和 Nautilus Trader sibling checkout 中的 Rust `LiveNode`/venue adapter API。  
 > 目标：以一个版本化、不可变的运行规格，在 worker 内构造匹配的 data/execution clients，供 backtest、paper 和 live 运行时装配。
@@ -11,7 +11,9 @@
 - `smoke.exec-tester@1.0.0` 静态注册于 `mountainsea-strategy`，schema v1 只接受空参数。原生 smoke adapter 不订阅行情、不创建或提交订单。
 - `mountainsea-trading-worker validate-paper <path>` 仍只解析并静态验证。显式 `paper-run <path>` 才会执行本地无凭证 Paper prepare、build LiveNode、在 Idle 状态挂载 smoke strategy 并运行节点；该命令会连接配置指定的 Binance 公共行情。
 - 本地 `paper-run` 只接受 Paper + Sandbox、PublicStream 且无 credential reference 的运行规格，不注册 Binance live execution client。错误不会回退到 live execution。
-- 自动化测试与普通构建均不运行 `paper-run`，不启动 node，不联网。公网 Paper smoke 尚需用户显式运行 `mountainsea-trading-worker paper-run examples/binance-usdm-btc-paper.toml` 才能做端到端验收。
+- TASK7 readiness 状态转换模型的单测已覆盖有序推进、跳阶段拒绝、重复行情不能代替 Ready 和 stop terminal 状态；真实 Nautilus fixture 尚未使用该模型，生产 readiness coordinator 及其观测来源仍未实现。
+- worker prepare 生成的 production Binance registrations 没有在 local Sandbox fixture node 中运行；fixture 不注册 Binance data/execution factory。
+- 公网 Binance Paper acceptance：`Not run / blocked: local proxy routing not working`。没有运行 `paper-run`、读取凭证或访问外网。TASK8 未开始，详见 `paper-acceptance.md`。
 
 ## 1. 摘要与推荐方案
 
