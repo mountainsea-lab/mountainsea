@@ -86,13 +86,25 @@ fn default_public_stream() -> String {
 }
 
 pub fn parse_local_run_file(text: &str) -> Result<RunSpec, ConfigError> {
-    let input: LocalRunFileV1 =
-        toml::from_str(text).map_err(|error| ConfigError::Toml(error.to_string()))?;
+    let input = parse_local_run_file_input(text)?;
     if input.schema_version != 1 {
         return Err(ConfigError::UnsupportedSchemaVersion(input.schema_version));
     }
     // Dispatch the input version before mapping; domain schema versions evolve independently.
     map_v1_to_runspec(input)
+}
+
+/// Parses the strict local schema while discarding parser messages that can quote input values.
+pub fn parse_local_run_file_safe(text: &str) -> Result<RunSpec, ConfigError> {
+    let input = parse_local_run_file_input(text)?;
+    if input.schema_version != 1 {
+        return Err(ConfigError::UnsupportedSchemaVersion(input.schema_version));
+    }
+    map_v1_to_runspec(input)
+}
+
+fn parse_local_run_file_input(text: &str) -> Result<LocalRunFileV1, ConfigError> {
+    toml::from_str(text).map_err(|_| ConfigError::Toml(String::new()))
 }
 
 fn map_v1_to_runspec(input: LocalRunFileV1) -> Result<RunSpec, ConfigError> {

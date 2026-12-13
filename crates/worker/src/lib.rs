@@ -1,5 +1,10 @@
 //! Worker process role metadata. Runtime processes remain separate.
 
+pub mod secrets;
+
+#[cfg(test)]
+mod task5_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerRole {
     Backtest,

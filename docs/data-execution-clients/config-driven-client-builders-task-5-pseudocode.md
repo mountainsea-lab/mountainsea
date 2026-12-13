@@ -411,4 +411,4 @@ function cli_validate_rejects_unknown_schema_and_fields_without_secret_echo() {
 
 | 任务 | 用户状态 | 结论 |
 |---|---|---|
-| TASK5 worker SecretLease 与静态 CLI validate | 待审查 |  |
+| TASK5 worker SecretLease 与静态 CLI validate | 用户确认实施 | 已实现并验证；仅 Paper market-data lease planning/preflight 与静态 validate；authenticated data 仅存在 worker port，无 TASK4 Binance authenticated adapter wiring。 |

@@ -103,6 +103,13 @@ fn rejects_unknown_fields() {
 }
 
 #[test]
+fn syntax_error_does_not_include_untrusted_source_values() {
+    let malformed = format!("{PAPER_TOML}\ninvalid = \"CORE_SECRET_SENTINEL");
+    let error = parse_local_run_file(&malformed).unwrap_err();
+    assert!(!error.to_string().contains("CORE_SECRET_SENTINEL"));
+}
+
+#[test]
 fn canonical_hash_is_order_independent_but_sensitive_to_semantic_fields() {
     let mut first = parse_local_run_file(PAPER_TOML).unwrap();
     let mut second = first.clone();

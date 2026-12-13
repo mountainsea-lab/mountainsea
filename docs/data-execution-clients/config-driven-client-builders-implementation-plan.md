@@ -202,22 +202,25 @@
 - Modify: `crates/cli/src/main.rs`
 - Test: `crates/worker/tests/secret_boundary.rs`
 
-- [ ] **Step 1: 写 secret boundary tests**
+- [x] **Step 1: 写 secret boundary tests**
 
   建立 fake `SecretProvider`，只返回测试 sentinel bytes；验证 RunSpec/API DTO/worker command 不含 material，静态 CLI validate 不调用 provider，worker Paper bootstrap 不请求 live execution secret，secret failure 在 Nautilus node build 前返回。
 
-- [ ] **Step 2: 定义 secret reference 和 lease 生命周期**
+- [x] **Step 2: 定义 secret reference 和 lease 生命周期**
 
   `SecretRef` 是受控 opaque identifier；worker `SecretLease` 不实现通用 Serialize/Debug/Clone，不进入 event/log。Paper profile 类型不能持有 live execution credential；live-only provider capability 需待 Live 阶段单独添加。
 
-- [ ] **Step 3: 写纯静态 CLI validate**
+- [x] **Step 3: 写纯静态 CLI validate**
 
   实现 `mountainsea-cli validate <path>`：读取 TOML、迁移、typed parse、领域 validation、根据当前 binary `compiled_capabilities()` 检查 adapter/product 支持，报告字段路径和缺失 Cargo feature。命令不能读取 secrets、请求账户 API、连接 venue 或创建 node。
 
-- [ ] **Step 4: 执行 secret tests 与 CLI tests**
+- [x] **Step 4: 执行 secret tests 与 CLI tests**
 
   Run: `cargo test -p mountainsea-worker -p mountainsea-cli`
   Expected: fake provider call count、Paper secret deny、redaction、静态 validation 无 IO contracts pass。
+
+  Implementation: `crates/worker/src/secrets.rs`, `crates/worker/src/task5_tests.rs`, `crates/cli/src/lib.rs`, `crates/cli/src/main.rs`, and `crates/cli/tests/cli_validate.rs`.
+  CLI's `binance-usdm-data` feature is opt-in and defaults off; a binary without that compiled builder reports the missing feature instead of enabling it implicitly.
 
 ## Task 6: Paper LiveNode assembler 与 trading worker wiring
 
