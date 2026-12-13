@@ -4,7 +4,7 @@
 
 **Public Binance data acceptance: Not run / blocked: local proxy routing not working.** No `paper-run` command has been executed for this record. No real credentials were read and no external network acceptance was attempted.
 
-The offline Sandbox integration test passed with a test-only local Nautilus data client, a real Nautilus `LiveNode` Hosted event loop, and Nautilus Sandbox simulated execution. It proves that the fixture callback ran, an instrument event was enqueued, the strategy observed a quote, one test order was submitted and filled, and the Hosted run future completed after a stop request within the 2 second wait. It does not prove instrument readiness/registration before the quote, Binance endpoints, proxy routing, deployment egress, or the production Binance data client connection. The fixture currently uses process-global sender/counters and fixed short delays; same-process repetition and safe cleanup after timeout have not been validated. See [`paper_sandbox_acceptance.rs`](../../crates/nautilus/tests/paper_sandbox_acceptance.rs).
+The offline Sandbox integration test uses a test-only local Nautilus data client, a real Nautilus `LiveNode` Hosted event loop, and Nautilus Sandbox simulated execution. It proves that an instrument event was enqueued, the strategy's real `on_start` and quote callbacks ran, one test order was submitted and filled, and the Hosted run future completed after a stop request within the 2 second wait. Fixture sender/counters are now per-run, and `Notify` barriers replace the fixed startup/fill sleeps. The acceptance case runs two fixture instances sequentially in one process and both completed successfully. The test does not prove instrument readiness/registration before the quote, Binance endpoints, proxy routing, deployment egress, or the production Binance data client connection. See [`paper_sandbox_acceptance.rs`](../../crates/nautilus/tests/paper_sandbox_acceptance.rs).
 
 The worker boundary test verifies anonymous public Paper/Sandbox preparation, client identities, credential-reference rejection, authenticated-profile rejection, and rejection of non-trading/non-Paper profiles. Preparation builds static Binance data factory/config values but does not create or start a client. See [`paper_live_node.rs`](../../crates/worker/tests/paper_live_node.rs).
 
@@ -30,7 +30,7 @@ cargo test -p mountainsea-nautilus \
   --test paper_sandbox_acceptance --offline
 ```
 
-Runs the test-only local `DataClient`, Hosted Nautilus node, and Sandbox simulated fill scenario. `binance-usdm-data` is enabled because the Nautilus crate's existing builder tests and feature graph require it; this integration test itself registers only its local fixture data factory and Sandbox execution factory. The feature enables adapter code in the build, so use this test only with `--offline`. It is not a Binance connection test.
+`paper_sandbox_acceptance` serially runs the same local fixture twice in one test process. The fixture uses per-run sender/counters and callback barriers, so no fixed delay is used for startup or fill observation.
 
 ### 3. Worker Paper prepare and rejection boundary
 
@@ -53,7 +53,8 @@ cargo test -p mountainsea-worker \
   --features paper-live-node --offline
 ```
 
-The Nautilus command includes library tests and integration tests while excluding the `client_build_spike` example, which has separate example-only dependencies. The worker command runs its Paper feature unit, binary, and integration test targets. Neither command invokes the `paper-run` CLI path.
+- The fixture's strategy start, quote, fill, and sequential same-process repeatability are covered by `paper_sandbox_acceptance` using per-run state and callback barriers.
+- Production readiness wiring and bounded shutdown/timeout teardown are not implemented; see the boundaries section above.
 
 ### 5. Formatting, strict lint, and patch whitespace
 
@@ -108,13 +109,9 @@ Stop with `Ctrl-C` and wait for the node to report shutdown/disconnection comple
 
 ## Boundaries and remaining work
 
-- Offline Sandbox integration: one test-only order/fill and stop-request wait passed in the observed run; unconditional cleanup after early error/timeout and same-process repeatability remain unverified.
+- Offline Sandbox integration: test-only order/fill, observed strategy start callback, deterministic barriers, and sequential same-process repeatability passed. The test explicitly requests stop and waits for the Hosted run future; it does not inject a stop timeout or prove cleanup after an early failure while the run future remains pending.
+- Readiness model: ordered transition unit tests pass, but the production Paper runner does not publish a readiness state. The current public Nautilus APIs expose a run loop and strategy callbacks, but no downstream hook for all required client-connected/instrument-ready lifecycle observations. Do not claim production `Ready` or bind the model to synthetic events.
+- Bounded shutdown: not implemented for the production worker. Nautilus `run_with_mode` owns the event loop and performs `finalize_stop()` only as that loop exits. Timing out and dropping its future would cancel that teardown, so a timeout wrapper is not a safe substitute. A supported API/coordinator must request stop and keep servicing/awaiting finalization before it can report `Stopped`; deadline expiry must remain `StopIncomplete`.
 - Worker static prepare/rejection boundary: passed offline. It does not start the production Binance data client.
-- Production readiness coordinator and reusable bounded worker shutdown API: not implemented.
 - Public Binance data acceptance and deployment egress inspection: not run, blocked as stated above.
 - TASK8 Live execution: not started.
-
-## test 
-cargo run -p mountainsea-worker --features paper-live-node \
---bin mountainsea-trading-worker -- \
-paper-run examples/binance-usdm-btc-paper.toml

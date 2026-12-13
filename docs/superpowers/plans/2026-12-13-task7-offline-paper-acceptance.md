@@ -258,3 +258,10 @@ git commit -m "test: finalize offline Paper readiness acceptance"
 - Do not add Python, credentials, proxy features, Binance live execution, or TASK8 work.
 - Follow TDD: for each behavior, observe RED before implementation and GREEN after; if a seam cannot be tested with public APIs, document the blocker and narrow the claim instead of claiming full end-to-end integration.
 - Use the fixed sibling Nautilus checkout only as a dependency/source of public Rust APIs. Do not modify that checkout.
+
+## Current implementation status (2026-12-13)
+
+- Completed and verified: test-only Sandbox fixture per-run sender/counters; callback barriers for strategy `on_start` and Sandbox fill; two sequential fixture runs in one integration test. No fixed startup/fill sleeps remain.
+- Existing readiness transition model tests remain pure unit tests. Production lifecycle wiring is blocked because public downstream callbacks do not expose every required connection/instrument-ready phase.
+- Production bounded shutdown remains blocked: `LiveNode::run_with_mode` drives its event loop and calls `finalize_stop()` internally. Cancelling that future at a caller timeout can prevent Nautilus teardown, so no generic timeout/drop wrapper was added or claimed as safe.
+- Public Binance data acceptance remains unrun and blocked by local proxy routing. TASK8 remains unstarted.

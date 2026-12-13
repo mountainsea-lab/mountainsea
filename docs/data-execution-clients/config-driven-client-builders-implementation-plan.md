@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace、Serde、TOML、Nautilus Trader Rust APIs、Cargo features、现有 MountainSea packages (`core`, `control`, `nautilus`, `strategy`, `trading`, `worker`, `cli`)。
 
-> TASK7 状态（2026-12-13）：离线 local Sandbox order/fill harness、readiness phase model 和 worker static prepare acceptance 已验证。生产 readiness coordinator / bounded worker stop 及公网 Binance data acceptance 仍未完成。详见 [`paper-acceptance.md`](paper-acceptance.md)。
+> TASK7 状态（2026-12-13）：离线 local Sandbox order/fill harness、per-run fixture state/barrier、顺序重复调用及 worker static prepare acceptance 已验证。readiness phase model 仍只有 transition-model unit coverage，尚未接入真实 production lifecycle callbacks。生产 bounded worker stop 未实现：固定 Nautilus `run_with_mode` future 负责驱动 event loop 和 `finalize_stop()`，取消该 future 不能作为安全超时清理。公网 Binance data acceptance 仍为 `Not run / blocked: local proxy routing not working`。详见 [`paper-acceptance.md`](paper-acceptance.md)。
 
 ---
 

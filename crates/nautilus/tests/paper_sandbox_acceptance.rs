@@ -3,7 +3,10 @@
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -46,6 +49,8 @@ struct FixtureState {
     observed_fills: AtomicUsize,
     strategy_started: AtomicUsize,
     data_sender: OnceLock<EventSender<DataEvent>>,
+    strategy_started_notify: tokio::sync::Notify,
+    fill_notify: tokio::sync::Notify,
 }
 
 fn publish_fixture_market_data(state: &FixtureState) -> anyhow::Result<()> {
@@ -171,11 +176,13 @@ impl FillStrategy {
 nautilus_strategy!(FillStrategy, {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.state.strategy_started.fetch_add(1, Ordering::SeqCst);
+        self.state.strategy_started_notify.notify_one();
         self.subscribe_quotes(InstrumentId::from("ETHUSDT-PERP.BINANCE"), None, None);
         Ok(())
     }
     fn on_order_filled(&mut self, _event: &nautilus_model::events::OrderFilled) {
         self.state.observed_fills.fetch_add(1, Ordering::SeqCst);
+        self.state.fill_notify.notify_one();
     }
 });
 impl nautilus_common::actor::DataActor for FillStrategy {
@@ -241,18 +248,35 @@ async fn run_local_sandbox_fixture() -> anyhow::Result<AcceptanceResult> {
     node.add_strategy(FillStrategy::new(Arc::clone(&state)))?;
     let handle = node.handle();
     let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
-    tokio::select! {
-        result = &mut run => return Err(result.err().unwrap_or_else(|| anyhow::anyhow!("node exited before test shutdown"))),
-        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+    let started = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = &mut run => Err(result.err().unwrap_or_else(|| anyhow::anyhow!("node exited before startup barrier"))),
+            () = state.strategy_started_notify.notified() => Ok(()),
+        }
+    }).await;
+    if !matches!(started, Ok(Ok(()))) {
+        handle.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
+        drop(run);
+        node.dispose();
+        anyhow::bail!("strategy start callback timed out");
     }
     publish_fixture_market_data(&state)?;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let filled = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = &mut run => Err(result.err().unwrap_or_else(|| anyhow::anyhow!("node exited before fill barrier"))),
+            () = state.fill_notify.notified() => Ok(()),
+        }
+    }).await;
     handle.stop();
     let stop_result = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
     let stop_succeeded = stop_result.is_ok_and(|result| result.is_ok());
     drop(run);
     let node_stopped = stop_succeeded && !node.is_running();
     node.dispose();
+    if !matches!(filled, Ok(Ok(()))) {
+        anyhow::bail!("sandbox fill callback timed out");
+    }
     Ok(AcceptanceResult {
         local_data_events: state.published_events.load(Ordering::SeqCst),
         received_quotes: state.observed_quotes.load(Ordering::SeqCst),
@@ -266,22 +290,10 @@ async fn run_local_sandbox_fixture() -> anyhow::Result<AcceptanceResult> {
 
 #[tokio::test]
 async fn paper_acceptance_uses_local_data_and_sandbox_fill() {
-    let result = run_local_sandbox_fixture().await.unwrap();
-    assert_eq!(result.local_data_events, 2);
-    assert_eq!(result.submitted_orders, 1);
-    assert_eq!(result.received_quotes, 1);
-    assert_eq!(result.fills_delivered_to_strategy, 1);
-    assert_eq!(result.connected_clients, 1);
-    assert_eq!(result.strategy_started, 1);
-    assert!(result.node_stopped);
-}
-
-#[tokio::test]
-async fn paper_acceptance_fixture_uses_independent_state_per_run() {
-    let first = run_local_sandbox_fixture().await.unwrap();
-    let second = run_local_sandbox_fixture().await.unwrap();
-
-    for result in [first, second] {
+    for result in [
+        run_local_sandbox_fixture().await.unwrap(),
+        run_local_sandbox_fixture().await.unwrap(),
+    ] {
         assert_eq!(result.local_data_events, 2);
         assert_eq!(result.submitted_orders, 1);
         assert_eq!(result.received_quotes, 1);
