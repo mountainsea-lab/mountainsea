@@ -1,0 +1,102 @@
+use crate::{BuilderError, assemble_paper_node, build_paper_clients};
+use mountainsea_core::{
+    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
+    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, StrategyRef,
+    TradingProfile, Venue,
+};
+
+fn paper_spec() -> RunSpec {
+    RunSpec {
+        schema_version: 1,
+        run_id: RunId("paper-btc".into()),
+        kind: RunKind::Trading,
+        trading_profile: TradingProfile::Paper,
+        strategy: StrategyRef {
+            key: "smoke.exec-tester".into(),
+            version: "1.0.0".into(),
+        },
+        data_clients: vec![DataClientSpec {
+            id: ClientId("binance-md".into()),
+            venue: Venue::Binance,
+            product: Product::UsdM,
+            environment: DataEnvironment::Live,
+            market_data_profile: MarketDataProfile::PublicStream,
+            instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
+            subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
+            credential_ref: None,
+        }],
+        execution: ExecutionSpec {
+            id: ClientId("binance-paper".into()),
+            mode: ExecutionMode::Sandbox,
+            venue: Venue::Binance,
+            product: Product::UsdM,
+            account_binding: AccountBinding("paper:btc".into()),
+        },
+        risk_profile: "paper-conservative".into(),
+    }
+}
+
+#[test]
+fn paper_assembler_records_static_clients_without_creating_or_starting_them() {
+    let plan = build_paper_clients(&paper_spec()).unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.data_client_ids(), ["binance-md"]);
+    assert_eq!(
+        registrations.simulated_execution_client_ids(),
+        ["binance-paper"]
+    );
+    assert_eq!(registrations.strategy_key(), "smoke.exec-tester");
+    assert_eq!(registrations.strategy_version(), "1.0.0");
+    assert!(!registrations.is_built());
+}
+
+#[test]
+fn paper_assembler_rejects_duplicate_ids_before_registration() {
+    let mut spec = paper_spec();
+    spec.execution.id = spec.data_clients[0].id.clone();
+    assert!(matches!(
+        build_paper_clients(&spec),
+        Err(BuilderError::DuplicateClientId(_))
+    ));
+}
+
+#[test]
+fn paper_assembler_rejects_non_sandbox_execution() {
+    let mut spec = paper_spec();
+    spec.trading_profile = TradingProfile::Live;
+    assert!(matches!(
+        build_paper_clients(&spec),
+        Err(BuilderError::Unsupported {
+            path: "trading_profile",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn paper_assembler_rejects_ambiguous_multiple_data_routes_before_build() {
+    let mut spec = paper_spec();
+    let mut second = spec.data_clients[0].clone();
+    second.id = ClientId("binance-md-secondary".into());
+    spec.data_clients.push(second);
+    assert!(matches!(
+        build_paper_clients(&spec),
+        Err(BuilderError::Unsupported {
+            path: "run_spec",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn paper_assembler_rejects_unregistered_strategy_version() {
+    let mut spec = paper_spec();
+    spec.strategy.version = "2.0.0".into();
+    assert!(matches!(
+        build_paper_clients(&spec),
+        Err(BuilderError::Unsupported {
+            path: "strategy",
+            ..
+        })
+    ));
+}

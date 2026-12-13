@@ -1,9 +1,16 @@
 # 数据客户端与执行客户端：配置驱动构建设计方案
 
-> 状态：供用户审查，尚未批准实施。本文只定义设计，不包含运行时实现。  
+> 状态：架构基线已实施至 TASK5；TASK6 正在实现。本文保留目标设计与后续任务要求。
 > 项目：MountainSea。  
 > 参考：`catalog_capture` 配置驱动数据客户端和 Nautilus Trader sibling checkout 中的 Rust `LiveNode`/venue adapter API。  
 > 目标：以一个版本化、不可变的运行规格，在 worker 内构造匹配的 data/execution clients，供 backtest、paper 和 live 运行时装配。
+
+## TASK6 已实现范围
+
+- `mountainsea-nautilus` 的 `paper-live-node` feature 暴露静态 factory/config 校验与 `LiveNodeBuilder` 注册入口；注册只使用 public data factory 和 Sandbox simulated execution factory，不调用上游 `.build()`（上游 build 会立即调用 factory `create` 并初始化 client 对象）。
+- `smoke.exec-tester@1.0.0` 静态注册于 `mountainsea-strategy`，当前没有策略参数，因此 schema v1 接受空对象并拒绝其它参数。Nautilus 原生 adapter 不订阅行情、不创建或提交订单；固定 Nautilus public API 仅允许 node build 后调用 `add_strategy`，因此此静态注册阶段只验证并构造 adapter，后续运行阶段需将其挂载至 build 后仍处于 Idle 的 node。
+- `mountainsea-trading-worker validate-paper <path>` 只解析并静态验证文件。`prepare_paper_worker` 接受 fenced worker metadata 和 authorization，预留为运行时入口；没有 command transport 和配置化 secret provider 的 binary 不启动 node。
+- 无凭证示例为 `examples/binance-usdm-btc-paper.toml`。LiveNode 的完整构造会调用 factory `create`，因此测试只调用 assembler 时使用 fake factory/config，且从不启动 node或连接 provider。
 
 ## 1. 摘要与推荐方案
 

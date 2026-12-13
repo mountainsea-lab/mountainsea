@@ -9,8 +9,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+binance-usdm-data = ["dep:mountainsea-nautilus", "mountainsea-nautilus/binance-usdm-data"]
+paper-live-node = ["dep:mountainsea-nautilus", "binance-usdm-data", "mountainsea-nautilus/paper-live-node"]
+
 [dependencies]
 mountainsea-core = { path = "../core" }
+toml.workspace = true
+mountainsea-nautilus = { path = "../nautilus", default-features = false, optional = true, features = ["paper-live-node"] }
 thiserror.workspace = true
 zeroize = "1"
 
@@ -21,3 +28,4 @@ path = "src/bin/backtest-worker.rs"
 [[bin]]
 name = "mountainsea-trading-worker"
 path = "src/bin/trading-worker.rs"
+required-features = ["paper-live-node"]

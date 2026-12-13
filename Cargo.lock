@@ -1328,14 +1328,18 @@ dependencies = [
 name = "mountainsea-nautilus"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "mountainsea-core",
+ "mountainsea-strategy",
  "nautilus-binance",
  "nautilus-common",
  "nautilus-execution",
  "nautilus-live",
  "nautilus-model",
  "nautilus-sandbox",
+ "nautilus-trading",
  "rust_decimal",
+ "serde_json",
  "thiserror",
 ]
 
@@ -1360,7 +1364,9 @@ name = "mountainsea-worker"
 version = "0.1.0"
 dependencies = [
  "mountainsea-core",
+ "mountainsea-nautilus",
  "thiserror",
+ "toml 0.8.23",
  "zeroize",
 ]
 

@@ -1,6 +1,11 @@
 //! Worker process role metadata. Runtime processes remain separate.
 
+#[cfg(feature = "paper-live-node")]
+pub mod bootstrap;
 pub mod secrets;
+
+#[cfg(all(test, feature = "paper-live-node"))]
+mod task6_tests;
 
 #[cfg(test)]
 mod task5_tests;

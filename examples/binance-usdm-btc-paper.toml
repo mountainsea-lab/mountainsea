@@ -1,0 +1,26 @@
+schema_version = 1
+run_id = "example-btc-paper"
+trading_profile = "paper"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[clients]
+[[clients.data]]
+id = "binance-usdm-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "trades"]
+
+[clients.execution]
+id = "binance-paper-sim"
+mode = "sandbox"
+venue = "binance"
+product = "usd_m"
+account_binding = "paper:btc"
+
+[risk]
+profile = "paper-conservative"

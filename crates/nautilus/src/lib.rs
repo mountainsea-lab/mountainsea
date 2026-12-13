@@ -4,11 +4,19 @@ use mountainsea_core::TradingProfile;
 
 mod builders;
 mod capabilities;
+#[cfg(feature = "paper-live-node")]
+mod node;
+#[cfg(feature = "paper-live-node")]
+mod smoke;
 
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, build_data_client, build_paper_execution_client,
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
+#[cfg(feature = "paper-live-node")]
+pub use node::{
+    PaperClientBuild, PaperNodeRegistrations, assemble_paper_node, build_paper_clients,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {
@@ -29,6 +37,8 @@ pub enum BuilderError {
         client_id: String,
         adapter: &'static str,
     },
+    #[error("duplicate client ID in validated run: {0}")]
+    DuplicateClientId(String),
 }
 
 #[cfg(test)]
