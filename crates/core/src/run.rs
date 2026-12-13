@@ -14,14 +14,7 @@ pub struct StrategyRef {
 pub enum TradingProfile {
     Paper,
     Live,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunSpec {
-    pub schema_version: u32,
-    pub run_id: RunId,
-    pub strategy: StrategyRef,
-    pub trading_profile: TradingProfile,
+    Backtest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

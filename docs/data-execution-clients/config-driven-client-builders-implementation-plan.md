@@ -100,28 +100,28 @@
 - Modify: `crates/core/src/lib.rs`
 - Test: `crates/core/src/config/tests.rs`
 
-- [ ] **Step 1: 写 profile 兼容失败测试**
+- [x] **Step 1: 写 profile 兼容失败测试**
 
   测试 Backtest/Paper/Live run kind、显式 client ID、逻辑 account binding、venue/product/environment、data subscriptions 和 execution mode；至少覆盖 paper + venue execution 被拒绝、首版跨 venue/product 被拒绝、重复 client ID 被拒绝。测试使用最小 TOML fixtures，不访问外部服务。
 
-- [ ] **Step 2: 验证测试失败**
+- [x] **Step 2: 验证测试失败**
 
   Run: `cargo test -p mountainsea-core config::tests`
   Expected: 因 schema/types/parser 尚不存在而失败。
 
-- [ ] **Step 3: 实现纯领域 RunSpec**
+- [x] **Step 3: 实现纯领域 RunSpec**
 
   定义与 Nautilus 无关的 typed RunSpec：schema version、run kind/profile、StrategyRef、data client specs、execution profile、logical account binding、risk profile。ClientId 和 AccountBinding 采用不同 newtype；领域 crate 不依赖 Nautilus adapter crates。
 
-- [ ] **Step 4: 实现 input DTO 和显式解析映射**
+- [x] **Step 4: 实现 input DTO 和显式解析映射**
 
   为 TOML 文件定义 `deny_unknown_fields` 输入结构，显式 schema version dispatch；将 strings 映射到 typed domain values。不要把 TOML DTO 直接等同于 API/worker DTO 或 Nautilus config。
 
-- [ ] **Step 5: 实现纯静态 profile/route validation**
+- [x] **Step 5: 实现纯静态 profile/route validation**
 
   validator 验证 client IDs 唯一、首版同 venue/product、paper execution mode 为 sandbox、公共行情 credential optional、执行凭证 reference 类型正确。validator 不读取 secret、不联网、不创建 Nautilus node。
 
-- [ ] **Step 6: 运行测试并提交**
+- [x] **Step 6: 运行测试并提交**
 
   Run: `cargo test -p mountainsea-core`
   Expected: profile matrix、schema rejection、migration dispatch、unknown field 和 ID uniqueness tests pass。
@@ -136,19 +136,19 @@
 - Modify: `crates/control/src/lib.rs`
 - Test: `crates/control/src/dto/tests.rs`
 
-- [ ] **Step 1: 写 wire version/hash/generation tests**
+- [x] **Step 1: 写 wire version/hash/generation tests**
 
   覆盖：支持的 DTO version 转换到 RunSpec；未知 version 被拒绝；worker command 包含 `run_id`、generation/fencing token、spec hash 与最小 RunSpec payload；command 不包含 secret bytes、provider URI 或 Nautilus types。
 
-- [ ] **Step 2: 实现分离 DTO**
+- [x] **Step 2: 实现分离 DTO**
 
   API submission DTO 与 worker command DTO 分开定义，分别显式版本化。至少 worker command 包含 `protocol_version`、`run_id`、`generation`、规范化 RunSpec 或受控引用、`spec_hash`、审批/授权引用；不复用 TOML DTO。
 
-- [ ] **Step 3: 实现规范化 hash**
+- [x] **Step 3: 实现规范化 hash**
 
   在 core/control 的 owned serializable RunSpec 上使用确定性规范化编码，测试字段顺序无关并定义 secret reference ID/version 的 hash 规则。绝不 hash 或持久化 secret material。
 
-- [ ] **Step 4: 运行测试**
+- [x] **Step 4: 运行测试**
 
   Run: `cargo test -p mountainsea-control`
   Expected: version compatibility、hash stability、generation fencing fields 和 no-secret contract tests pass。

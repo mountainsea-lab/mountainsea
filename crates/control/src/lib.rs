@@ -3,6 +3,13 @@
 use mountainsea_core::{RunId, RunSpec};
 use serde::{Deserialize, Serialize};
 
+pub mod wire;
+pub use wire::{
+    ApiDataClientInputV1, ApiPaperExecutionInputV1, ApiRunInputV1, ApiStrategyRefV1,
+    ApiSubmitRunRequestV1, WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1,
+    WorkerStopPolicyV1,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartRunCommand {
     pub idempotency_key: String,

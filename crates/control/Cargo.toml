@@ -11,5 +11,6 @@ workspace = true
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true

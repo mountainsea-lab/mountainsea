@@ -1,0 +1,267 @@
+use std::collections::HashSet;
+
+use serde::Deserialize;
+
+use crate::{
+    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
+    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef,
+    StrategyRef, TradingProfile, Venue,
+};
+
+use super::migration::canonical_spec_hash;
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("unsupported input schema version: {0}")]
+    UnsupportedSchemaVersion(u32),
+    #[error("duplicate client ID: {0}")]
+    DuplicateClientId(String),
+    #[error("unsupported profile combination at {path}: {reason}")]
+    UnsupportedProfileCombination { path: String, reason: String },
+    #[error("unsupported value at {path}: {value}")]
+    InvalidValue { path: String, value: String },
+    #[error("invalid configuration: {0}")]
+    Toml(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRunFileV1 {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub trading_profile: String,
+    pub strategy: StrategyFileV1,
+    pub clients: ClientsFileV1,
+    pub risk: RiskFileV1,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrategyFileV1 {
+    pub key: String,
+    pub version: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientsFileV1 {
+    pub data: Vec<DataClientFileV1>,
+    pub execution: ExecutionClientFileV1,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataClientFileV1 {
+    pub id: String,
+    pub venue: String,
+    pub product: String,
+    pub environment: String,
+    #[serde(default = "default_public_stream")]
+    pub market_data_profile: String,
+    pub instruments: Vec<String>,
+    pub subscriptions: Vec<String>,
+    pub credential_ref: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionClientFileV1 {
+    pub id: String,
+    pub mode: String,
+    pub venue: String,
+    pub product: String,
+    pub account_binding: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskFileV1 {
+    pub profile: String,
+}
+
+fn default_public_stream() -> String {
+    "public_stream".to_owned()
+}
+
+pub fn parse_local_run_file(text: &str) -> Result<RunSpec, ConfigError> {
+    let input: LocalRunFileV1 =
+        toml::from_str(text).map_err(|error| ConfigError::Toml(error.to_string()))?;
+    if input.schema_version != 1 {
+        return Err(ConfigError::UnsupportedSchemaVersion(input.schema_version));
+    }
+    map_v1_to_runspec(input)
+}
+
+fn map_v1_to_runspec(input: LocalRunFileV1) -> Result<RunSpec, ConfigError> {
+    let profile = match input.trading_profile.as_str() {
+        "paper" => TradingProfile::Paper,
+        "live" => TradingProfile::Live,
+        "backtest" => TradingProfile::Backtest,
+        value => return Err(invalid("trading_profile", value)),
+    };
+    let data_clients = input
+        .clients
+        .data
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| map_data_client(item, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let execution = map_execution(input.clients.execution)?;
+    let spec = RunSpec {
+        schema_version: 1,
+        run_id: RunId(input.run_id),
+        kind: RunKind::Trading,
+        trading_profile: profile,
+        strategy: StrategyRef {
+            key: input.strategy.key,
+            version: input.strategy.version,
+        },
+        data_clients,
+        execution,
+        risk_profile: input.risk.profile,
+    };
+    validate_static(&spec)?;
+    Ok(spec)
+}
+
+fn map_data_client(item: DataClientFileV1, index: usize) -> Result<DataClientSpec, ConfigError> {
+    let path = format!("clients.data[{index}]");
+    let venue = parse_venue(&item.venue, &format!("{path}.venue"))?;
+    let product = parse_product(&item.product, &format!("{path}.product"))?;
+    let environment = match item.environment.as_str() {
+        "live" => DataEnvironment::Live,
+        value => return Err(invalid(&format!("{path}.environment"), value)),
+    };
+    let market_data_profile = match item.market_data_profile.as_str() {
+        "public_stream" => MarketDataProfile::PublicStream,
+        "authenticated_stream" => MarketDataProfile::AuthenticatedStream,
+        value => return Err(invalid(&format!("{path}.market_data_profile"), value)),
+    };
+    let instruments = item.instruments.into_iter().map(InstrumentId).collect();
+    let subscriptions = item
+        .subscriptions
+        .into_iter()
+        .map(|value| match value.as_str() {
+            "quotes" => Ok(DataSubscription::Quotes),
+            "trades" => Ok(DataSubscription::Trades),
+            _ => Err(invalid(&format!("{path}.subscriptions"), &value)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DataClientSpec {
+        id: ClientId(item.id),
+        venue,
+        product,
+        environment,
+        market_data_profile,
+        instruments,
+        subscriptions,
+        credential_ref: item.credential_ref.map(SecretRef),
+    })
+}
+
+fn map_execution(item: ExecutionClientFileV1) -> Result<ExecutionSpec, ConfigError> {
+    let mode = match item.mode.as_str() {
+        "sandbox" => ExecutionMode::Sandbox,
+        value => return Err(invalid("clients.execution.mode", value)),
+    };
+    Ok(ExecutionSpec {
+        id: ClientId(item.id),
+        mode,
+        venue: parse_venue(&item.venue, "clients.execution.venue")?,
+        product: parse_product(&item.product, "clients.execution.product")?,
+        account_binding: AccountBinding(item.account_binding),
+    })
+}
+
+fn parse_venue(value: &str, path: &str) -> Result<Venue, ConfigError> {
+    match value {
+        "binance" => Ok(Venue::Binance),
+        _ => Err(invalid(path, value)),
+    }
+}
+
+fn parse_product(value: &str, path: &str) -> Result<Product, ConfigError> {
+    match value {
+        "usd_m" => Ok(Product::UsdM),
+        "spot" => Ok(Product::Spot),
+        _ => Err(invalid(path, value)),
+    }
+}
+
+fn invalid(path: &str, value: &str) -> ConfigError {
+    ConfigError::InvalidValue {
+        path: path.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
+    if spec.kind != RunKind::Trading || spec.trading_profile != TradingProfile::Paper {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "trading_profile".to_owned(),
+            reason: "V1 currently accepts Paper only".to_owned(),
+        });
+    }
+    if spec.execution.mode != ExecutionMode::Sandbox {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "clients.execution.mode".to_owned(),
+            reason: "Paper requires Sandbox execution".to_owned(),
+        });
+    }
+    if spec.data_clients.is_empty() {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "clients.data".to_owned(),
+            reason: "at least one data client is required".to_owned(),
+        });
+    }
+    let mut ids = HashSet::new();
+    for id in spec
+        .data_clients
+        .iter()
+        .map(|client| &client.id)
+        .chain(std::iter::once(&spec.execution.id))
+    {
+        if !ids.insert(id.0.as_str()) {
+            return Err(ConfigError::DuplicateClientId(id.0.clone()));
+        }
+    }
+    if spec.data_clients.len() != 1 {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "clients.data".to_owned(),
+            reason: "V1 supports exactly one data client".to_owned(),
+        });
+    }
+    for data in &spec.data_clients {
+        if data.product != Product::UsdM || spec.execution.product != Product::UsdM {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients".to_owned(),
+                reason: "V1 supports Binance USD-M only".to_owned(),
+            });
+        }
+        if data.instruments.is_empty() || data.subscriptions.is_empty() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.data".to_owned(),
+                reason: "instruments and subscriptions must be non-empty".to_owned(),
+            });
+        }
+        if (data.market_data_profile == MarketDataProfile::PublicStream
+            && data.credential_ref.is_some())
+            || (data.market_data_profile == MarketDataProfile::AuthenticatedStream
+                && data.credential_ref.is_none())
+        {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.data.credential_ref".to_owned(),
+                reason: "credential reference does not match market_data_profile".to_owned(),
+            });
+        }
+        if data.venue != spec.execution.venue || data.product != spec.execution.product {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution".to_owned(),
+                reason: "data and execution must use the same venue and product".to_owned(),
+            });
+        }
+    }
+    // Hash computation is deterministic over sorted sets and stable client ordering.
+    let _ = canonical_spec_hash(spec);
+    Ok(())
+}
