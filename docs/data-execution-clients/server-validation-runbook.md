@@ -1,0 +1,267 @@
+# Paper Runtime Server Validation Runbook
+
+本手册供在目标服务器上逐项执行和记录 Paper 验证。每个步骤单独运行，保存完整 stdout/stderr、退出码、UTC 时间、主机/部署标识和配置 SHA-256。不要把“进程启动”当作行情 readiness，也不要把本地 Sandbox 集成测试当作 Binance 网络验收。
+
+## 当前状态与执行顺序
+
+| ID | 验证项 | 当前状态 | 执行要求 |
+|---|---|---|---|
+| V1 | Rust/Cargo、feature 与构建环境 | 待服务器记录 | 离线/构建检查 |
+| V2 | 示例 Paper spec 静态验证 | 已实现，待服务器复验 | 不联网，可先执行 |
+| V3 | worker Paper prepare/rejection | 已有离线自动化测试 | 在构建机或服务器离线执行 |
+| V4 | 本地 Nautilus Sandbox order/fill fixture | 已有离线自动化测试 | 只使用测试 fixture，不访问 Binance |
+| V5 | Binance public data + Sandbox runtime | 历史日志部分通过，完整验收未完成 | 仅在代理/出口已确认的服务器人工执行 |
+| V6 | readiness lifecycle wiring | 未实现 | 先实现并评审测试，再执行对应命令 |
+| V7 | bounded shutdown 与失败清理 | 未实现 | 先实现安全 coordinator；不能靠取消 `run_with_mode` future 充当超时清理 |
+| V8 | Live execution / TASK8 | 未开始 | 本手册范围之外，不执行 |
+
+推荐顺序：V1 → V2 → V3 → V4 → V5。V6/V7 是开发项，完成后再加入服务器验证；V8 保持禁止执行。
+
+## 通用准备
+
+在服务器仓库根目录执行：
+
+```sh
+git rev-parse HEAD
+git status --short
+rustc --version
+cargo --version
+sha256sum examples/binance-usdm-btc-paper.toml
+```
+
+记录 commit、工作树状态、工具链版本和 spec hash。部署应使用已审查的 commit；不要在包含未审查改动的工作树中执行联网步骤。
+
+构建 Paper worker：
+
+```sh
+cargo build -p mountainsea-worker \
+  --features paper-live-node \
+  --bin mountainsea-trading-worker --offline
+```
+
+若服务器没有所需依赖缓存，先在允许的构建环境准备依赖包；不要为了通过离线构建而静默去掉 `--offline`。记录完整构建命令和退出码。
+
+## V1. 编译 feature 与构建环境
+
+目的：确认 Paper worker binary 可由当前源码和锁文件构建。此步骤不会启动节点或连接 Binance。
+
+```sh
+cargo build -p mountainsea-worker \
+  --features paper-live-node \
+  --bin mountainsea-trading-worker --offline
+```
+
+通过条件：退出码为 0，产物为 `target/debug/mountainsea-trading-worker`（release 部署可按部署流程使用 release profile）。失败时保存首个编译错误和 toolchain 信息，不继续 V5。
+
+可选依赖边界记录：
+
+```sh
+cargo tree -p mountainsea-worker --features paper-live-node -e features
+```
+
+这只是依赖/feature 观察，不构成网络安全或 egress 证明。
+
+## V2. Paper spec 静态校验
+
+使用仓库示例文件 [binance-usdm-btc-paper.toml](../../examples/binance-usdm-btc-paper.toml)。该文件当前声明 Paper profile、Binance USD-M public data、`environment = "live"`，以及 `mode = "sandbox"` execution；文件不包含 credential reference。
+
+```sh
+./target/debug/mountainsea-trading-worker \
+  validate-paper examples/binance-usdm-btc-paper.toml
+```
+
+通过条件：退出码为 0，并输出 `static configuration validated ... (no network or runtime started)`。该命令只验证静态配置，不证明网络可达、行情到达或 instrument ready。
+
+同时检查配置内容和 hash：
+
+```sh
+sha256sum examples/binance-usdm-btc-paper.toml
+cat examples/binance-usdm-btc-paper.toml
+```
+
+联网运行前逐项确认：`trading_profile = "paper"`、数据 profile 为匿名 public stream、`credential_ref` 未配置、执行 `mode = "sandbox"`、没有 live execution client。不要在命令行或配置文件中传入真实交易凭证。
+
+### V2 负向配置拒绝检查
+
+负向测试由自动化测试覆盖，不要为了这项手工验证而编辑正式部署 spec。运行：
+
+```sh
+cargo test -p mountainsea-core --offline
+cargo test -p mountainsea-worker \
+  --features paper-live-node \
+  --test paper_live_node --offline
+```
+
+覆盖 credential reference、authenticated data profile、非 Paper/Sandbox 和不支持运行类型的拒绝。以每条测试成功和退出码 0 为通过。若需验证部署包中的拒绝行为，应使用临时副本，并在副本中一次只改一个字段；不要把负向副本传给 `paper-run`。
+
+## V3. Worker prepare 与拒绝边界自动化测试
+
+```sh
+cargo test -p mountainsea-worker \
+  --features paper-live-node \
+  --test paper_live_node --offline
+
+cargo test -p mountainsea-worker \
+  --features paper-live-node --offline
+```
+
+通过条件：两条命令退出码均为 0。测试只准备静态 Binance data factory/config 并检查 client identities 与拒绝边界，不创建或启动 Binance data client。
+
+## V4. 本地 Nautilus Sandbox order/fill fixture
+
+```sh
+cargo test -p mountainsea-nautilus \
+  --features 'paper-live-node binance-usdm-data' \
+  --test paper_sandbox_acceptance --offline
+```
+
+此测试使用 test-only local data client、Hosted `LiveNode` 和 Sandbox simulated execution。它在同一测试进程中串行运行 fixture 两次。每次预期：本地 instrument/quote event、strategy `on_start`、一笔 test-only order、一笔 Sandbox fill callback，以及 stop request 后 Hosted run future 完成。
+
+通过条件：测试退出码为 0；失败时保存 panic、timeout 和最后日志。`--offline` 必须保留。该步骤不连接 Binance，也不运行生产 `paper-run`。
+
+## V5. Binance 公共行情 + Sandbox Paper runtime（人工联网步骤）
+
+### 前置门
+
+只有满足以下所有条件才执行：
+
+1. 已确认本服务器的网络出口策略和代理路由允许访问所需 Binance **公共行情** WebSocket。
+2. 已检查待运行 spec 的 SHA-256 与内容，确定 Paper + anonymous public data + Sandbox execution。
+3. 没有向进程环境、命令行或配置注入交易凭证。
+4. 终端会话可持续观察日志，并且操作者能够发送 Ctrl-C、等待进程退出并记录退出码。
+5. 明确本命令会访问公网并启动 Paper runtime；本项不属于离线自动化测试。
+
+运行前重新记录：
+
+```sh
+date -u +%Y-%m-%dT%H:%M:%SZ
+sha256sum examples/binance-usdm-btc-paper.toml
+./target/debug/mountainsea-trading-worker \
+  validate-paper examples/binance-usdm-btc-paper.toml
+```
+
+只有静态校验通过且配置符合上述边界，才启动：
+
+```sh
+./target/debug/mountainsea-trading-worker \
+  paper-run examples/binance-usdm-btc-paper.toml
+```
+
+本命令会连接配置指定的 Binance public data 并运行 Nautilus node。不要加 `--offline` 来误以为它会限制 runtime 网络访问；Cargo 的 `--offline` 只控制 Cargo 依赖解析/下载。
+
+### 逐阶段观测与判定
+
+按顺序记录，不要跳过未观察到的阶段：
+
+| 阶段 | 需要保存的证据 | 判定 |
+|---|---|---|
+| A. client registration | data client ID `binance-usdm-md`；execution client ID `binance-paper-sim` | 必须同时与审查过的配置相符 |
+| B. public data connection | Binance Futures market/public WebSocket connected 与 data client connected 日志 | 只能证明连接建立，不能证明收到行情 |
+| C. Sandbox execution | `binance-paper-sim` / `BINANCE-PAPER` / Sandbox client connected | 必须确认是 Nautilus Sandbox；出现 Binance venue execution client 即停止并判失败 |
+| D. startup reconciliation | reconciliation 完成；记录 order/fill/position 数 | 记录实际数值，不推断未记录内容 |
+| E. instrument 可用 | 实际 instrument registration/availability 日志及 instrument ID | 没有可识别证据则记为“未观测”，不记通过 |
+| F. 首条行情 | 带时间戳的第一条 quote/trade 或订阅回调证据 | 没有首条 market data 则 public-data acceptance 不通过 |
+| G. strategy startup | 策略启动日志；确认生产 smoke strategy 不提交订单 | 启动不等于 Ready；当前 smoke strategy 的 `on_start` 是默认空实现 |
+| H. execution safety | Sandbox identity；没有真实 venue execution client；测试订单数量为零 | 不通过任何真实订单验证；不要提交真实订单 |
+| I. stop/shutdown | Ctrl-C 后 stop、client disconnect、node stopped/退出日志 | 只有看到完成证据并记录 exit code 才算停机通过 |
+
+如果在任一步骤失败，记录最后成功阶段、错误/日志尾部、UTC 时间和退出码；安全停止进程，不自动重试。不要把“进程仍运行”解释成行情正常或 readiness 成功。
+
+### 本次服务器运行记录（逐次复制填写）
+
+```text
+Run ID:
+UTC start:
+Server/deployment:
+Commit:
+Rust/Cargo versions:
+Spec path:
+Spec SHA-256:
+Proxy/egress evidence reference:
+Command:
+Exit code:
+Data client registered (ID/evidence):
+Public WebSocket connected (evidence):
+Sandbox client connected (ID/account/evidence):
+Reconciliation result:
+Instrument ready (evidence or Not observed):
+First market data (timestamp/instrument/evidence or Not observed):
+Strategy startup (evidence):
+Any order/fill/position observed:
+Stop requested at:
+Shutdown completed (evidence or Not observed):
+UTC end:
+Result: PASS / PARTIAL / FAIL / BLOCKED
+Failure stage and log reference:
+Operator notes:
+```
+
+## V6. Readiness lifecycle implementation and verification（当前未实现）
+
+当前只有 readiness transition model 的单元测试，没有接入生产 callback，也没有发布生产 `Ready` 状态。Nautilus 下游公开 API 尚未提供全部所需 client-connected/instrument-ready 观察点。实现前须确定并评审合法、可观测的 API seam；禁止用合成事件伪装生产 readiness。
+
+实现完成后，至少逐项运行：
+
+```sh
+cargo test -p mountainsea-nautilus \
+  --features 'paper-live-node binance-usdm-data' \
+  --lib --offline
+
+cargo test -p mountainsea-worker \
+  --features paper-live-node --offline
+```
+
+之后在不会访问公网的 local fixture 中验证实际 callback 到状态推进的对应关系，再更新本手册。上面命令当前不能证明生产 readiness 已接线。
+
+## V7. Bounded shutdown 与错误/超时清理（当前未实现）
+
+当前 fixture 证明正常 stop request 后 Hosted future 在 2 秒内完成，不覆盖 timeout 和 early-error 下的活动 runner 清理。生产 coordinator 尚未实现。Nautilus `run_with_mode` 驱动 event loop 并在内部完成 `finalize_stop()`；直接 timeout 并 drop future 不可作为安全 teardown。
+
+实现后须增加并运行 offline 故障注入用例，至少覆盖正常 stop、stop deadline 前完成、deadline 到期仍清理/报告 `StopIncomplete`、启动早期错误、运行中错误、反复 stop，以及确认没有遗留后台任务或节点。建议命令：
+
+```sh
+cargo test -p mountainsea-nautilus \
+  --features 'paper-live-node binance-usdm-data' \
+  --lib --tests --offline
+
+cargo test -p mountainsea-worker \
+  --features paper-live-node --offline
+```
+
+这些命令在相应故障注入测试实现前，只运行现有覆盖，不代表 bounded shutdown 已完成。
+
+## V8. 不执行项
+
+- 不切换到 Binance venue/live execution，不提交真实订单。
+- 不提供、读取或打印真实 credential。
+- 不将 `paper-run` 作为自动化测试或在无代理/出口批准时执行。
+- 不开始 TASK8 Live execution。
+
+## 完整离线回归（发布前）
+
+```sh
+cargo test --workspace --offline
+
+cargo test -p mountainsea-nautilus \
+  --features 'paper-live-node binance-usdm-data' \
+  --lib --tests --offline
+
+cargo test -p mountainsea-worker \
+  --features paper-live-node --offline
+
+cargo fmt --all -- --check
+
+cargo clippy -p mountainsea-nautilus -p mountainsea-worker \
+  --features 'paper-live-node binance-usdm-data' \
+  --lib --tests -- -D warnings
+```
+
+记录每条命令的完整参数、开始/结束时间和退出码。Clippy feature 集启用 Binance adapter 代码编译，但所有这些 Cargo test/clippy 命令都带 `--offline`，不会运行人工 `paper-run`。
+
+## 相关证据
+
+- 历史部分联网运行日志：[test001.txt](test001.txt)
+- 历史结果与当前证据矩阵：[paper-acceptance.md](paper-acceptance.md)
+- 当前 Paper 配置：[binance-usdm-btc-paper.toml](../../examples/binance-usdm-btc-paper.toml)
+- 本地 Sandbox integration：[paper_sandbox_acceptance.rs](../../crates/nautilus/tests/paper_sandbox_acceptance.rs)
+- Worker prepare/rejection integration：[paper_live_node.rs](../../crates/worker/tests/paper_live_node.rs)

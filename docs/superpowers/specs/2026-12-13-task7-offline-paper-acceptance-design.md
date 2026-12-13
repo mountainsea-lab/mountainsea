@@ -43,7 +43,7 @@ fixture 在收到公开 handle stop 后，以 Tokio 2 秒 timeout 等待 Hosted 
 
 ### 5. Human public-data acceptance remains separate
 
-`docs/data-execution-clients/paper-acceptance.md` 用 checklist 记录人工公网验收，状态为 `Not run / blocked: local proxy routing not working`。文档区分离线 Sandbox harness 和未完成的 Binance 公共行情验收；不运行 `paper-run`。
+`docs/data-execution-clients/paper-acceptance.md` 用 checklist 记录人工公网验收。后来识别出的 `test001.txt` 历史日志只证明 Binance 公共 WebSocket、Sandbox client 和策略/event loop 启动，不含首条行情、instrument readiness 或完整停机，因此公网验收仍未完成；当前复验受本地代理路由阻塞。离线 Sandbox harness 本身不运行 `paper-run`。
 
 ## Failure and security requirements
 

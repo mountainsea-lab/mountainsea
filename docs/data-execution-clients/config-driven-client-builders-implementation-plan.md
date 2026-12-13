@@ -8,7 +8,9 @@
 
 **Tech Stack:** Rust workspace、Serde、TOML、Nautilus Trader Rust APIs、Cargo features、现有 MountainSea packages (`core`, `control`, `nautilus`, `strategy`, `trading`, `worker`, `cli`)。
 
-> TASK7 状态（2026-12-13）：离线 local Sandbox order/fill harness、per-run fixture state/barrier、顺序重复调用及 worker static prepare acceptance 已验证。readiness phase model 仍只有 transition-model unit coverage，尚未接入真实 production lifecycle callbacks。生产 bounded worker stop 未实现：固定 Nautilus `run_with_mode` future 负责驱动 event loop 和 `finalize_stop()`，取消该 future 不能作为安全超时清理。公网 Binance data acceptance 仍为 `Not run / blocked: local proxy routing not working`。详见 [`paper-acceptance.md`](paper-acceptance.md)。
+> TASK7 状态（2026-12-13）：离线 local Sandbox order/fill harness、per-run fixture state/barrier、顺序重复调用及 worker static prepare acceptance 已验证。readiness phase model 仍只有 transition-model unit coverage，尚未接入真实 production lifecycle callbacks。生产 bounded worker stop 未实现：固定 Nautilus `run_with_mode` future 负责驱动 event loop 和 `finalize_stop()`，取消该 future 不能作为安全超时清理。历史 `paper-run` 部分证明 Binance 公共 WebSocket 与 Sandbox client 已连接，但未记录首条行情、instrument readiness 或完整停机，当前复验受本地代理路由阻塞。详见 [`paper-acceptance.md`](paper-acceptance.md)。
+
+服务器后续逐项验证请按 [`server-validation-runbook.md`](server-validation-runbook.md) 执行并记录。该手册将静态/离线测试、需人工批准的公网 Paper runtime，以及尚待实现的 readiness/shutdown 测试分开列出。
 
 ---
 
@@ -289,7 +291,7 @@
 
 - [ ] **Step 5: 人工 Paper acceptance gate**
 
-  状态：`Not run / blocked: local proxy routing not working`。记录与待执行清单见 `paper-acceptance.md`。TASK8 保持未开始。
+  状态：历史 `paper-run` 日志已补录为部分证据，连接与启动已观测，但首条行情、instrument readiness 和 shutdown 未观测；当前复验受本地代理路由阻塞。记录与待执行清单见 `paper-acceptance.md`。TASK8 保持未开始。
 
 ## Task 8: Live execution 准备与安全实现（独立批准门）
 

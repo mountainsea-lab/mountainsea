@@ -1,6 +1,6 @@
 # 数据客户端与执行客户端：配置驱动构建设计方案
 
-> 状态：TASK1–TASK7 的 Paper vertical slice 已实现；TASK7 离线 Sandbox order/fill 与 worker prepare 边界自动化验证已通过。生产 readiness coordinator 和可复用 bounded worker shutdown 尚未实现；公网 Binance acceptance 未运行且受本地代理路由阻塞；TASK8 未开始。证据见 `paper-acceptance.md`。
+> 状态：TASK1–TASK7 的 Paper vertical slice 已实现；TASK7 离线 Sandbox order/fill 与 worker prepare 边界自动化验证已通过。生产 readiness coordinator 和可复用 bounded worker shutdown 尚未实现；历史 `paper-run` 仅部分证明 Binance 公共 WebSocket 与 Sandbox client 已连接，未记录首条行情、instrument readiness 或完整停机，受本地代理路由阻塞而尚未复验；TASK8 未开始。证据见 `paper-acceptance.md`。
 > 项目：MountainSea。  
 > 参考：`catalog_capture` 配置驱动数据客户端和 Nautilus Trader sibling checkout 中的 Rust `LiveNode`/venue adapter API。  
 > 目标：以一个版本化、不可变的运行规格，在 worker 内构造匹配的 data/execution clients，供 backtest、paper 和 live 运行时装配。
@@ -13,7 +13,8 @@
 - 本地 `paper-run` 只接受 Paper + Sandbox、PublicStream 且无 credential reference 的运行规格，不注册 Binance live execution client。错误不会回退到 live execution。
 - TASK7 readiness 状态转换模型的单测已覆盖有序推进、跳阶段拒绝、重复行情不能代替 Ready 和 stop terminal 状态；真实 Nautilus fixture 尚未使用该模型，生产 readiness coordinator 及其观测来源仍未实现。
 - worker prepare 生成的 production Binance registrations 没有在 local Sandbox fixture node 中运行；fixture 不注册 Binance data/execution factory。
-- 公网 Binance Paper acceptance：`Not run / blocked: local proxy routing not working`。没有运行 `paper-run`、读取凭证或访问外网。TASK8 未开始，详见 `paper-acceptance.md`。
+- 公网 Binance Paper acceptance：[`test001.txt`](test001.txt) 记录了一次历史 `paper-run`，其中 Binance 两条公共 WebSocket 和 Sandbox execution client 已连接，但没有首条行情、instrument readiness、退出码或完整停机证据，因此只算部分观测，不算验收完成。当前复验受本地代理路由阻塞。TASK8 未开始，详见 `paper-acceptance.md`。
+- 服务器逐项复验命令、配置、预期证据与结果记录模板见 [`server-validation-runbook.md`](server-validation-runbook.md)。
 
 ## 1. 摘要与推荐方案
 
