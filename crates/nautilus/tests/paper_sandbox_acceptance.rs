@@ -3,7 +3,7 @@
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}},
     time::Duration,
 };
 
@@ -37,16 +37,20 @@ use nautilus_trading::{
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
 
-static CONNECTED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
-static PUBLISHED_EVENTS: AtomicUsize = AtomicUsize::new(0);
-static OBSERVED_QUOTES: AtomicUsize = AtomicUsize::new(0);
-static SUBMITTED_ORDERS: AtomicUsize = AtomicUsize::new(0);
-static OBSERVED_FILLS: AtomicUsize = AtomicUsize::new(0);
-static FIXTURE_DATA_SENDER: std::sync::OnceLock<EventSender<DataEvent>> =
-    std::sync::OnceLock::new();
+#[derive(Debug, Default)]
+struct FixtureState {
+    connected_clients: AtomicUsize,
+    published_events: AtomicUsize,
+    observed_quotes: AtomicUsize,
+    submitted_orders: AtomicUsize,
+    observed_fills: AtomicUsize,
+    strategy_started: AtomicUsize,
+    data_sender: OnceLock<EventSender<DataEvent>>,
+}
 
-fn publish_fixture_market_data() -> anyhow::Result<()> {
-    let sender = FIXTURE_DATA_SENDER
+fn publish_fixture_market_data(state: &FixtureState) -> anyhow::Result<()> {
+    let sender = state
+        .data_sender
         .get()
         .ok_or_else(|| anyhow::anyhow!("local data fixture is not connected"))?;
     let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
@@ -61,7 +65,7 @@ fn publish_fixture_market_data() -> anyhow::Result<()> {
     );
     sender.send(DataEvent::Data(Data::Instrument(Box::new(instrument))))?;
     sender.send(DataEvent::Data(Data::Quote(quote)))?;
-    PUBLISHED_EVENTS.fetch_add(2, Ordering::SeqCst);
+    state.published_events.fetch_add(2, Ordering::SeqCst);
     Ok(())
 }
 
@@ -74,7 +78,7 @@ impl ClientConfig for FixtureConfig {
 }
 
 #[derive(Debug)]
-struct FixtureFactory;
+struct FixtureFactory(Arc<FixtureState>);
 impl DataClientFactory for FixtureFactory {
     fn create(
         &self,
@@ -86,6 +90,7 @@ impl DataClientFactory for FixtureFactory {
         Ok(Box::new(FixtureDataClient {
             client_id: ClientId::from(name),
             sender: get_data_event_sender(),
+            state: Arc::clone(&self.0),
             connected: false,
         }))
     }
@@ -101,6 +106,7 @@ impl DataClientFactory for FixtureFactory {
 struct FixtureDataClient {
     client_id: ClientId,
     sender: EventSender<DataEvent>,
+    state: Arc<FixtureState>,
     connected: bool,
 }
 
@@ -133,8 +139,8 @@ impl DataClient for FixtureDataClient {
     }
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.connected = true;
-        CONNECTED_CLIENTS.fetch_add(1, Ordering::SeqCst);
-        FIXTURE_DATA_SENDER.get_or_init(|| self.sender.clone());
+        self.state.connected_clients.fetch_add(1, Ordering::SeqCst);
+        let _ = self.state.data_sender.set(self.sender.clone());
         Ok(())
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
@@ -149,10 +155,12 @@ impl DataClient for FixtureDataClient {
 #[derive(Debug)]
 struct FillStrategy {
     core: StrategyCore,
+    state: Arc<FixtureState>,
 }
 impl FillStrategy {
-    fn new() -> Self {
+    fn new(state: Arc<FixtureState>) -> Self {
         Self {
+            state,
             core: StrategyCore::new(StrategyConfig {
                 strategy_id: Some(StrategyId::from("OFFLINE-ACCEPTANCE-001")),
                 ..Default::default()
@@ -162,16 +170,17 @@ impl FillStrategy {
 }
 nautilus_strategy!(FillStrategy, {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        self.state.strategy_started.fetch_add(1, Ordering::SeqCst);
         self.subscribe_quotes(InstrumentId::from("ETHUSDT-PERP.BINANCE"), None, None);
         Ok(())
     }
     fn on_order_filled(&mut self, _event: &nautilus_model::events::OrderFilled) {
-        OBSERVED_FILLS.fetch_add(1, Ordering::SeqCst);
+        self.state.observed_fills.fetch_add(1, Ordering::SeqCst);
     }
 });
 impl nautilus_common::actor::DataActor for FillStrategy {
     fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-        if OBSERVED_QUOTES.fetch_add(1, Ordering::SeqCst) == 0 {
+        if self.state.observed_quotes.fetch_add(1, Ordering::SeqCst) == 0 {
             let order = self.order().market(
                 InstrumentId::from("ETHUSDT-PERP.BINANCE"),
                 OrderSide::Buy,
@@ -187,7 +196,7 @@ impl nautilus_common::actor::DataActor for FillStrategy {
                 )),
             );
             self.submit_order(order, None, None, None)?;
-            SUBMITTED_ORDERS.fetch_add(1, Ordering::SeqCst);
+            self.state.submitted_orders.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -199,15 +208,12 @@ struct AcceptanceResult {
     connected_clients: usize,
     submitted_orders: usize,
     fills_delivered_to_strategy: usize,
+    strategy_started: usize,
     node_stopped: bool,
 }
 
 async fn run_local_sandbox_fixture() -> anyhow::Result<AcceptanceResult> {
-    CONNECTED_CLIENTS.store(0, Ordering::SeqCst);
-    PUBLISHED_EVENTS.store(0, Ordering::SeqCst);
-    OBSERVED_QUOTES.store(0, Ordering::SeqCst);
-    SUBMITTED_ORDERS.store(0, Ordering::SeqCst);
-    OBSERVED_FILLS.store(0, Ordering::SeqCst);
+    let state = Arc::new(FixtureState::default());
 
     let mut builder =
         LiveNode::builder(TraderId::from("MOUNTAINSEA-ACCEPTANCE"), Environment::Live)?
@@ -216,7 +222,7 @@ async fn run_local_sandbox_fixture() -> anyhow::Result<AcceptanceResult> {
             .with_delay_post_stop_secs(0)
             .add_data_client(
                 Some("LOCAL-FIXTURE".into()),
-                Box::new(FixtureFactory),
+                Box::new(FixtureFactory(Arc::clone(&state))),
                 Box::new(FixtureConfig),
             )?;
     let sandbox_config = SandboxExecutionClientConfig {
@@ -232,14 +238,14 @@ async fn run_local_sandbox_fixture() -> anyhow::Result<AcceptanceResult> {
         Box::new(sandbox_config),
     )?;
     let mut node = builder.build()?;
-    node.add_strategy(FillStrategy::new())?;
+    node.add_strategy(FillStrategy::new(Arc::clone(&state)))?;
     let handle = node.handle();
     let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
     tokio::select! {
         result = &mut run => return Err(result.err().unwrap_or_else(|| anyhow::anyhow!("node exited before test shutdown"))),
         () = tokio::time::sleep(Duration::from_millis(20)) => {}
     }
-    publish_fixture_market_data()?;
+    publish_fixture_market_data(&state)?;
     tokio::time::sleep(Duration::from_millis(20)).await;
     handle.stop();
     let stop_result = tokio::time::timeout(Duration::from_secs(2), &mut run).await;
@@ -248,11 +254,12 @@ async fn run_local_sandbox_fixture() -> anyhow::Result<AcceptanceResult> {
     let node_stopped = stop_succeeded && !node.is_running();
     node.dispose();
     Ok(AcceptanceResult {
-        local_data_events: PUBLISHED_EVENTS.load(Ordering::SeqCst),
-        received_quotes: OBSERVED_QUOTES.load(Ordering::SeqCst),
-        connected_clients: CONNECTED_CLIENTS.load(Ordering::SeqCst),
-        submitted_orders: SUBMITTED_ORDERS.load(Ordering::SeqCst),
-        fills_delivered_to_strategy: OBSERVED_FILLS.load(Ordering::SeqCst),
+        local_data_events: state.published_events.load(Ordering::SeqCst),
+        received_quotes: state.observed_quotes.load(Ordering::SeqCst),
+        connected_clients: state.connected_clients.load(Ordering::SeqCst),
+        submitted_orders: state.submitted_orders.load(Ordering::SeqCst),
+        fills_delivered_to_strategy: state.observed_fills.load(Ordering::SeqCst),
+        strategy_started: state.strategy_started.load(Ordering::SeqCst),
         node_stopped,
     })
 }
@@ -265,5 +272,22 @@ async fn paper_acceptance_uses_local_data_and_sandbox_fill() {
     assert_eq!(result.received_quotes, 1);
     assert_eq!(result.fills_delivered_to_strategy, 1);
     assert_eq!(result.connected_clients, 1);
+    assert_eq!(result.strategy_started, 1);
     assert!(result.node_stopped);
+}
+
+#[tokio::test]
+async fn paper_acceptance_fixture_uses_independent_state_per_run() {
+    let first = run_local_sandbox_fixture().await.unwrap();
+    let second = run_local_sandbox_fixture().await.unwrap();
+
+    for result in [first, second] {
+        assert_eq!(result.local_data_events, 2);
+        assert_eq!(result.submitted_orders, 1);
+        assert_eq!(result.received_quotes, 1);
+        assert_eq!(result.fills_delivered_to_strategy, 1);
+        assert_eq!(result.connected_clients, 1);
+        assert_eq!(result.strategy_started, 1);
+        assert!(result.node_stopped);
+    }
 }
