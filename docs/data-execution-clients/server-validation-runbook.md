@@ -263,6 +263,31 @@ cargo test -p mountainsea-worker \
 ```
 
 之后在不会访问公网的 local fixture 中验证实际 callback 到状态推进的对应关系，再更新本手册。上面命令当前不能证明生产 readiness 已接线。
+测试输出：
+running 21 tests
+test readiness::tests::readiness_marks_fatal_failure_and_rejects_later_progress ... ok
+test readiness::tests::readiness_advances_only_through_ordered_observations ... ok
+test readiness::tests::readiness_rejects_skipped_or_repeated_phases ... ok
+test readiness::tests::repeated_market_data_is_not_a_ready_transition ... ok
+test readiness::tests::shutdown_timeout_never_reports_stopped ... ok
+test runtime::tests::failed_build_prevents_strategy_registration ... ok
+test runtime::tests::lifecycle_registers_strategy_only_after_successful_build ... ok
+test tests::config_mapping::authenticated_data_is_rejected_until_worker_secret_lease_is_available ... ok
+test tests::config_mapping::capabilities_match_compiled_builders_without_claiming_live_execution_support ... ok
+test tests::config_mapping::duplicate_instrument_ids_are_rejected_before_adapter_config_creation ... ok
+test tests::config_mapping::noncanonical_instrument_is_rejected_without_guessing_provider_mapping ... ok
+test tests::config_mapping::paper_execution_builds_only_sandbox_and_uses_explicit_account_defaults ... ok
+test tests::config_mapping::public_binance_data_config_is_anonymous_and_loads_only_requested_instruments ... ok
+test tests::config_mapping::unsupported_paper_account_binding_is_rejected_instead_of_ignored ... ok
+test tests::config_mapping::unsupported_routes_fail_with_safe_field_path ... ok
+test tests::live_assembler::paper_assembler_records_static_clients_without_creating_or_starting_them ... ok
+test tests::live_assembler::paper_assembler_rejects_ambiguous_multiple_data_routes_before_build ... ok
+test tests::live_assembler::paper_assembler_rejects_duplicate_ids_before_registration ... ok
+test tests::live_assembler::paper_assembler_rejects_non_sandbox_execution ... ok
+test tests::live_assembler::paper_assembler_rejects_unregistered_strategy_version ... ok
+test tests::profile_selection_does_not_change_the_platform_profile ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
 ## V7. Bounded shutdown 与错误/超时清理（当前未实现）
 
