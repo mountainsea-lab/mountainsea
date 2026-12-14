@@ -1,138 +1,107 @@
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5m 47s
-     Running `target/debug/mountainsea-trading-worker paper-run examples/binance-usdm-btc-paper.toml`
+root@VM-0-14-ubuntu:~/trader/mountainsea# ./target/debug/mountainsea-trading-worker \
+  paper-run examples/binance-usdm-btc-paper.toml
 Starting explicit Paper/Sandbox smoke run: Binance public market data only; no credentials; no live execution.
-2026-12-13T12:54:27.115140577Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115201835Z [INFO] MOUNTAINSEA-001.LiveNode:  NAUTILUS TRADER - Automated Algorithmic Trading Platform
-2026-12-13T12:54:27.115203976Z [INFO] MOUNTAINSEA-001.LiveNode:  by Nautech Systems Pty Ltd.
-2026-12-13T12:54:27.115205475Z [INFO] MOUNTAINSEA-001.LiveNode:  Copyright (C) 2015-2026. All rights reserved.
-2026-12-13T12:54:27.115206696Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115208146Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣀⡤⠤⠤⠤⠤⠤⠤⠤⢤⡀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115209766Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⠤⠖⠚⠉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣸⠁⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115210846Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⢀⣠⠖⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⡴⠚⠁⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115211936Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⢀⡴⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⡞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115213006Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⣠⠏⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⠤⠖⠒⠒⠒⠒⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115214126Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⡇⠀⠀⠀⠀⠀⠀⠀⢀⡖⠋⣠⢴⢪⠞⣩⢟⡭⠵⢤⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115215145Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⣦⡙⠦⣄⡀⠀⢀⣠⠴⠋⢠⡐⣇⢸⡘⢦⡇⣏⡴⣋⡭⠖⠮⢥⡀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115216145Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⢸⡉⠓⠦⠭⠭⠭⠴⣺⠃⠸⣷⢬⣓⣛⠒⠩⣌⢡⡷⢒⣫⠭⣝⡛⠆⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115217185Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠙⠦⢤⣀⣠⠤⠞⣡⠞⡆⠺⣭⣭⡷⢇⣷⡻⠡⠾⣛⣒⠦⢤⡙⡆⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115218195Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠈⠳⣖⠒⠒⠒⠋⠁⣠⠇⡼⢦⠀⣌⡉⢥⣄⣛⡻⢥⡈⠉⢳⡙⠇⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115219216Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠈⠙⣒⣒⣒⣋⡥⠞⠁⣸⠃⡇⠙⢦⢹⠀⠙⡆⢳⢀⡴⠃⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115220286Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠈⠙⠒⠦⠤⠴⣚⣡⠞⠁⣠⠏⡼⢀⣠⠇⠞⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115221395Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠉⠉⠉⠉⠑⠚⠋⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115222536Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115223795Z [INFO] MOUNTAINSEA-001.LiveNode:  SYSTEM SPECIFICATION
-2026-12-13T12:54:27.115224936Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115227385Z [INFO] MOUNTAINSEA-001.LiveNode: CPU architecture: AMD EPYC 9754 128-Core Processor
-2026-12-13T12:54:27.115230395Z [INFO] MOUNTAINSEA-001.LiveNode: CPU(s): 2 @ 2250 MHz
-2026-12-13T12:54:27.115232145Z [INFO] MOUNTAINSEA-001.LiveNode: OS: kernel-6.8.0-117-generic Linux (Ubuntu 24.04)
-2026-12-13T12:54:27.115378321Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115380582Z [INFO] MOUNTAINSEA-001.LiveNode:  MEMORY USAGE
-2026-12-13T12:54:27.115382351Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115386471Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Total: 1.89 GiB
-2026-12-13T12:54:27.115389201Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Used: 0.59 GiB (31.27%)
-2026-12-13T12:54:27.115391481Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Avail: 1.30 GiB (68.73%)
-2026-12-13T12:54:27.115393681Z [INFO] MOUNTAINSEA-001.LiveNode: Swap-Total: 1.94 GiB
-2026-12-13T12:54:27.115396191Z [INFO] MOUNTAINSEA-001.LiveNode: Swap-Used: 0.56 GiB (28.74%)
-2026-12-13T12:54:27.115398401Z [INFO] MOUNTAINSEA-001.LiveNode: Swap-Avail: 1.38 GiB (71.26%)
-2026-12-13T12:54:27.115400841Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115402681Z [INFO] MOUNTAINSEA-001.LiveNode:  IDENTIFIERS
-2026-12-13T12:54:27.115404101Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115406631Z [INFO] MOUNTAINSEA-001.LiveNode: trader_id: MOUNTAINSEA-001
-2026-12-13T12:54:27.115408951Z [INFO] MOUNTAINSEA-001.LiveNode: machine_id: VM-0-14-ubuntu
-2026-12-13T12:54:27.115412481Z [INFO] MOUNTAINSEA-001.LiveNode: instance_id: bddd9d09-189e-451f-a416-772756955f7e
-2026-12-13T12:54:27.115414671Z [INFO] MOUNTAINSEA-001.LiveNode: PID: 2683009
-2026-12-13T12:54:27.115416081Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115417551Z [INFO] MOUNTAINSEA-001.LiveNode:  VERSIONING
-2026-12-13T12:54:27.115418991Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115421381Z [INFO] MOUNTAINSEA-001.LiveNode: nautilus crates: 0.70.0
-2026-12-13T12:54:27.115460399Z [INFO] MOUNTAINSEA-001.LiveNode: rustc: 1.100.1 (20ddd0171 2026-11-25)
-2026-12-13T12:54:27.115462189Z [INFO] MOUNTAINSEA-001.LiveNode: target: x86_64-unknown-linux-gnu
-2026-12-13T12:54:27.115463929Z [INFO] MOUNTAINSEA-001.LiveNode: profile: debug
-2026-12-13T12:54:27.115465599Z [INFO] MOUNTAINSEA-001.LiveNode: precision: standard (64-bit, 9 dp)
-2026-12-13T12:54:27.115467119Z [INFO] MOUNTAINSEA-001.LiveNode: panic: unwind
-2026-12-13T12:54:27.115468709Z [INFO] MOUNTAINSEA-001.LiveNode: allocator: system
-2026-12-13T12:54:27.115470099Z [INFO] MOUNTAINSEA-001.LiveNode: libc_runtime: glibc 2.39
-2026-12-13T12:54:27.115471539Z [INFO] MOUNTAINSEA-001.LiveNode: cargo_lock: 64843952
-2026-12-13T12:54:27.115472959Z [INFO] MOUNTAINSEA-001.LiveNode: aws_lc_rs: 1.19.0
-2026-12-13T12:54:27.115474469Z [INFO] MOUNTAINSEA-001.LiveNode: libc_crate: 0.2.191
-2026-12-13T12:54:27.115475889Z [INFO] MOUNTAINSEA-001.LiveNode: rust_decimal: 1.43.0
-2026-12-13T12:54:27.115477359Z [INFO] MOUNTAINSEA-001.LiveNode: rustls: 0.23.48
-2026-12-13T12:54:27.115478879Z [INFO] MOUNTAINSEA-001.LiveNode: tokio: 1.54.1
-2026-12-13T12:54:27.115481909Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115484779Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Building system kernel
-2026-12-13T12:54:27.282074472Z [INFO] MOUNTAINSEA-001.nautilus_live::node::builder: Registered DataClient-binance-usdm-md
-2026-12-13T12:54:27.282294167Z [INFO] MOUNTAINSEA-001.nautilus_live::node::builder: Registered ExecutionClient-binance-paper-sim
-2026-12-13T12:54:27.282328375Z [INFO] MOUNTAINSEA-001.nautilus_execution::engine: Set client binance-paper-sim routing for BINANCE
-2026-12-13T12:54:27.282441173Z [INFO] MOUNTAINSEA-001.nautilus_live::node::builder: Built successfully
-2026-12-13T12:54:27.282585479Z [INFO] MOUNTAINSEA-001.SMOKE-001: Ready
-2026-12-13T12:54:27.282760324Z [INFO] MOUNTAINSEA-001.nautilus_system::trader: Registered strategy SMOKE-001 with trader MOUNTAINSEA-001
-2026-12-13T12:54:27.282907141Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Starting
-2026-12-13T12:54:27.282934440Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Started: client_id=binance-usdm-md, product_type=UsdM, environment=Live
-2026-12-13T12:54:27.283200904Z [INFO] MOUNTAINSEA-001.nautilus_sandbox::execution: Sandbox execution client started: venue=BINANCE, account_id=BINANCE-PAPER, oms_type=Netting, account_type=Margin
-2026-12-13T12:54:27.283217273Z [INFO] MOUNTAINSEA-001.nautilus_execution::engine: Started
-2026-12-13T12:54:27.283219953Z [INFO] MOUNTAINSEA-001.nautilus_risk::engine: Started
-2026-12-13T12:54:27.283223264Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Initializing trader
-2026-12-13T12:54:27.283225743Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Started
-2026-12-13T12:54:27.283250713Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Connecting data clients...
-2026-12-13T12:54:28.141643577Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Connecting to Binance Futures market WebSocket...
-2026-12-13T12:54:29.082456363Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Binance Futures market WebSocket connected
-2026-12-13T12:54:29.082495761Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Connecting to Binance Futures public WebSocket...
-2026-12-13T12:54:29.777061605Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Binance Futures public WebSocket connected
-2026-12-13T12:54:29.777217390Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Connected: client_id=binance-usdm-md
-2026-12-13T12:54:29.777504044Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Connecting execution clients...
-2026-12-13T12:54:29.777672530Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Updated AccountState(account_id=BINANCE-PAPER, account_type=MARGIN, base_currency=USD, is_reported=false, balances=[AccountBalance(total=10000.00 USD, locked=0.00 USD, free=10000.00 USD)], margins=[], event_id=3f455292-d358-48a9-831a-52e5d9e856cb)
-2026-12-13T12:54:29.778081399Z [INFO] MOUNTAINSEA-001.nautilus_sandbox::execution: Sandbox execution client connected: venue=BINANCE
-2026-12-13T12:54:29.778112999Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Awaiting engine connections (60s timeout)...
-2026-12-13T12:54:29.778352813Z [INFO] MOUNTAINSEA-001.nautilus_live::node: All engine clients connected
-2026-12-13T12:54:29.778406861Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Starting execution state reconciliation...
-2026-12-13T12:54:29.778424951Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Requesting mass status from binance-paper-sim...
-2026-12-13T12:54:29.778625636Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Reconciling ExecutionMassStatus for binance-paper-sim
-2026-12-13T12:54:29.778703634Z [INFO] MOUNTAINSEA-001.nautilus_live::execution::manager: Reconciling ExecutionMassStatus for BINANCE
-2026-12-13T12:54:29.778713703Z [INFO] MOUNTAINSEA-001.nautilus_live::execution::manager: Received 0 order(s), 0 fill(s), 0 position(s)
-2026-12-13T12:54:29.778881800Z [INFO] MOUNTAINSEA-001.nautilus_live::execution::manager: Reconciliation complete for BINANCE: reconciled=0, external=0, external_open=0, fills=0, positions=0, in_sync=0, filtered=0
-2026-12-13T12:54:29.778909139Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Reconciliation for binance-paper-sim succeeded
-2026-12-13T12:54:29.778982427Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Initialized 0 open orders
-2026-12-13T12:54:29.779001287Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Initialized 0 open positions
-2026-12-13T12:54:29.779014706Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Initialized 0 Wallet reservations
-2026-12-13T12:54:29.779049075Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Startup reconciliation completed in 0.00s
-2026-12-13T12:54:29.779055405Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Starting trader...
-2026-12-13T12:54:29.779070645Z [INFO] MOUNTAINSEA-001.nautilus_execution::order_emulator::emulator: Started
-2026-12-13T12:54:29.779078805Z [INFO] MOUNTAINSEA-001.nautilus_system::trader: Starting
-2026-12-13T12:54:29.779148033Z [INFO] MOUNTAINSEA-001.SMOKE-001: Starting
-2026-12-13T12:54:29.779156463Z [INFO] MOUNTAINSEA-001.nautilus_trading::strategy: Starting SMOKE-001
-2026-12-13T12:54:29.779161513Z [WARN] MOUNTAINSEA-001.nautilus_common::actor::data_actor: The `on_start` handler was called when not overridden, it's expected that any actions required when starting the actor occur here, such as subscribing/requesting data
-2026-12-13T12:54:29.779169433Z [INFO] MOUNTAINSEA-001.SMOKE-001: Running
-2026-12-13T12:54:29.779176592Z [INFO] MOUNTAINSEA-001.nautilus_system::trader: Running
-2026-12-13T12:54:29.779178931Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Trader started
-2026-12-13T12:54:29.779292539Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Event loop starting
-Starting explicit Paper/Sandbox smoke run: Binance public market data only; no credentials; no live execution.
-2026-12-13T12:54:27.115140577Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115201835Z [INFO] MOUNTAINSEA-001.LiveNode:  NAUTILUS TRADER - Automated Algorithmic Trading Platform
-2026-12-13T12:54:27.115203976Z [INFO] MOUNTAINSEA-001.LiveNode:  by Nautech Systems Pty Ltd.
-2026-12-13T12:54:27.115205475Z [INFO] MOUNTAINSEA-001.LiveNode:  Copyright (C) 2015-2026. All rights reserved.
-2026-12-13T12:54:27.115206696Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115208146Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣀⡤⠤⠤⠤⠤⠤⠤⠤⢤⡀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115209766Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⠤⠖⠚⠉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣸⠁⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115210846Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⢀⣠⠖⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⡴⠚⠁⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115211936Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⢀⡴⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⡞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115213006Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⣠⠏⠀⠀⠀⠀⠀⠀⠀⠀⢀⣠⠤⠖⠒⠒⠒⠒⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115214126Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⡇⠀⠀⠀⠀⠀⠀⠀⢀⡖⠋⣠⢴⢪⠞⣩⢟⡭⠵⢤⣤⣀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115215145Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⣦⡙⠦⣄⡀⠀⢀⣠⠴⠋⢠⡐⣇⢸⡘⢦⡇⣏⡴⣋⡭⠖⠮⢥⡀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115216145Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⢸⡉⠓⠦⠭⠭⠭⠴⣺⠃⠸⣷⢬⣓⣛⠒⠩⣌⢡⡷⢒⣫⠭⣝⡛⠆⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115217185Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠙⠦⢤⣀⣠⠤⠞⣡⠞⡆⠺⣭⣭⡷⢇⣷⡻⠡⠾⣛⣒⠦⢤⡙⡆⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115218195Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠈⠳⣖⠒⠒⠒⠋⠁⣠⠇⡼⢦⠀⣌⡉⢥⣄⣛⡻⢥⡈⠉⢳⡙⠇⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115219216Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠈⠙⣒⣒⣒⣋⡥⠞⠁⣸⠃⡇⠙⢦⢹⠀⠙⡆⢳⢀⡴⠃⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115220286Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠈⠙⠒⠦⠤⠴⣚⣡⠞⠁⣠⠏⡼⢀⣠⠇⠞⠋⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115221395Z [INFO] MOUNTAINSEA-001.LiveNode: ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠉⠉⠉⠉⠑⠚⠋⠉⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀
-2026-12-13T12:54:27.115222536Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115223795Z [INFO] MOUNTAINSEA-001.LiveNode:  SYSTEM SPECIFICATION
-2026-12-13T12:54:27.115224936Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115227385Z [INFO] MOUNTAINSEA-001.LiveNode: CPU architecture: AMD EPYC 9754 128-Core Processor
-2026-12-13T12:54:27.115230395Z [INFO] MOUNTAINSEA-001.LiveNode: CPU(s): 2 @ 2250 MHz
-2026-12-13T12:54:27.115232145Z [INFO] MOUNTAINSEA-001.LiveNode: OS: kernel-6.8.0-117-generic Linux (Ubuntu 24.04)
-2026-12-13T12:54:27.115378321Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115380582Z [INFO] MOUNTAINSEA-001.LiveNode:  MEMORY USAGE
-2026-12-13T12:54:27.115382351Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
-2026-12-13T12:54:27.115386471Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Total: 1.89 GiB
-2026-12-13T12:54:27.115389201Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Used: 0.59 GiB (31.27%)
-2026-12-13T12:54:27.115391481Z [INFO] MOUNTAINSEA-001
+2026-12-14T06:41:56.823730727Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827721158Z [INFO] MOUNTAINSEA-001.LiveNode:  NAUTILUS TRADER - Automated Algorithmic Trading Platform
+2026-12-14T06:41:56.827725998Z [INFO] MOUNTAINSEA-001.LiveNode:  by Nautech Systems Pty Ltd.
+2026-12-14T06:41:56.827726937Z [INFO] MOUNTAINSEA-001.LiveNode:  Copyright (C) 2015-2026. All rights reserved.
+2026-12-14T06:41:56.827727798Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827728868Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827730567Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827731398Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827732038Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827732758Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827733438Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827734087Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827734718Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827735407Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827736068Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827736718Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827737367Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827737988Z [INFO] MOUNTAINSEA-001.LiveNode: ??????????????????????????????????
+2026-12-14T06:41:56.827738678Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827739487Z [INFO] MOUNTAINSEA-001.LiveNode:  SYSTEM SPECIFICATION
+2026-12-14T06:41:56.827740297Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827749067Z [INFO] MOUNTAINSEA-001.LiveNode: CPU architecture: AMD EPYC 9754 128-Core Processor
+2026-12-14T06:41:56.827753697Z [INFO] MOUNTAINSEA-001.LiveNode: CPU(s): 2 @ 2250 MHz
+2026-12-14T06:41:56.827755857Z [INFO] MOUNTAINSEA-001.LiveNode: OS: kernel-6.8.0-117-generic Linux (Ubuntu 24.04)
+2026-12-14T06:41:56.827946693Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827961813Z [INFO] MOUNTAINSEA-001.LiveNode:  MEMORY USAGE
+2026-12-14T06:41:56.827963822Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827973061Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Total: 1.89 GiB
+2026-12-14T06:41:56.827975911Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Used: 0.75 GiB (39.86%)
+2026-12-14T06:41:56.827978261Z [INFO] MOUNTAINSEA-001.LiveNode: RAM-Avail: 1.14 GiB (60.14%)
+2026-12-14T06:41:56.827980191Z [INFO] MOUNTAINSEA-001.LiveNode: Swap-Total: 1.94 GiB
+2026-12-14T06:41:56.827982741Z [INFO] MOUNTAINSEA-001.LiveNode: Swap-Used: 0.55 GiB (28.44%)
+2026-12-14T06:41:56.827984951Z [INFO] MOUNTAINSEA-001.LiveNode: Swap-Avail: 1.39 GiB (71.56%)
+2026-12-14T06:41:56.827987821Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827989681Z [INFO] MOUNTAINSEA-001.LiveNode:  IDENTIFIERS
+2026-12-14T06:41:56.827991181Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.827995031Z [INFO] MOUNTAINSEA-001.LiveNode: trader_id: MOUNTAINSEA-001
+2026-12-14T06:41:56.827997331Z [INFO] MOUNTAINSEA-001.LiveNode: machine_id: VM-0-14-ubuntu
+2026-12-14T06:41:56.828001211Z [INFO] MOUNTAINSEA-001.LiveNode: instance_id: 2dd0b2dc-4e9e-49ea-b1f4-03aef8b7e986
+2026-12-14T06:41:56.828005371Z [INFO] MOUNTAINSEA-001.LiveNode: PID: 3358877
+2026-12-14T06:41:56.828006191Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.828007031Z [INFO] MOUNTAINSEA-001.LiveNode:  VERSIONING
+2026-12-14T06:41:56.828007801Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.828009531Z [INFO] MOUNTAINSEA-001.LiveNode: nautilus crates: 0.70.0
+2026-12-14T06:41:56.829727758Z [INFO] MOUNTAINSEA-001.LiveNode: rustc: 1.100.1 (20ddd0171 2026-11-25)
+2026-12-14T06:41:56.830567088Z [INFO] MOUNTAINSEA-001.LiveNode: target: x86_64-unknown-linux-gnu
+2026-12-14T06:41:56.830571808Z [INFO] MOUNTAINSEA-001.LiveNode: profile: debug
+2026-12-14T06:41:56.830573347Z [INFO] MOUNTAINSEA-001.LiveNode: precision: standard (64-bit, 9 dp)
+2026-12-14T06:41:56.830574728Z [INFO] MOUNTAINSEA-001.LiveNode: panic: unwind
+2026-12-14T06:41:56.830576107Z [INFO] MOUNTAINSEA-001.LiveNode: allocator: system
+2026-12-14T06:41:56.830577517Z [INFO] MOUNTAINSEA-001.LiveNode: libc_runtime: glibc 2.39
+2026-12-14T06:41:56.830578938Z [INFO] MOUNTAINSEA-001.LiveNode: cargo_lock: 64843952
+2026-12-14T06:41:56.830580338Z [INFO] MOUNTAINSEA-001.LiveNode: aws_lc_rs: 1.19.0
+2026-12-14T06:41:56.830581747Z [INFO] MOUNTAINSEA-001.LiveNode: libc_crate: 0.2.191
+2026-12-14T06:41:56.830583288Z [INFO] MOUNTAINSEA-001.LiveNode: rust_decimal: 1.43.0
+2026-12-14T06:41:56.830584827Z [INFO] MOUNTAINSEA-001.LiveNode: rustls: 0.23.48
+2026-12-14T06:41:56.830586387Z [INFO] MOUNTAINSEA-001.LiveNode: tokio: 1.54.1
+2026-12-14T06:41:56.830589997Z [INFO] MOUNTAINSEA-001.LiveNode: =================================================================
+2026-12-14T06:41:56.830596657Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Building system kernel
+2026-12-14T06:41:57.097110228Z [INFO] MOUNTAINSEA-001.nautilus_live::node::builder: Registered DataClient-binance-usdm-md
+2026-12-14T06:41:57.100916605Z [INFO] MOUNTAINSEA-001.nautilus_live::node::builder: Registered ExecutionClient-binance-paper-sim
+2026-12-14T06:41:57.101870122Z [INFO] MOUNTAINSEA-001.nautilus_execution::engine: Set client binance-paper-sim routing for BINANCE
+2026-12-14T06:41:57.104074556Z [INFO] MOUNTAINSEA-001.nautilus_live::node::builder: Built successfully
+2026-12-14T06:41:57.104246362Z [INFO] MOUNTAINSEA-001.SMOKE-001: Ready
+2026-12-14T06:41:57.106527116Z [INFO] MOUNTAINSEA-001.nautilus_system::trader: Registered strategy SMOKE-001 with trader MOUNTAINSEA-001
+2026-12-14T06:41:57.106711132Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Starting
+2026-12-14T06:41:57.106738880Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Started: client_id=binance-usdm-md, product_type=UsdM, environment=Live
+2026-12-14T06:41:57.107094531Z [INFO] MOUNTAINSEA-001.nautilus_sandbox::execution: Sandbox execution client started: venue=BINANCE, account_id=BINANCE-PAPER, oms_type=Netting, account_type=Margin
+2026-12-14T06:41:57.107114312Z [INFO] MOUNTAINSEA-001.nautilus_execution::engine: Started
+2026-12-14T06:41:57.107118072Z [INFO] MOUNTAINSEA-001.nautilus_risk::engine: Started
+2026-12-14T06:41:57.107122041Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Initializing trader
+2026-12-14T06:41:57.107125271Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Started
+2026-12-14T06:41:57.107165420Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Connecting data clients...
+2026-12-14T06:41:57.518238524Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Connecting to Binance Futures market WebSocket...
+2026-12-14T06:41:58.209941118Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Binance Futures market WebSocket connected
+2026-12-14T06:41:58.209998807Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Connecting to Binance Futures public WebSocket...
+2026-12-14T06:41:58.904444936Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Binance Futures public WebSocket connected
+2026-12-14T06:41:58.905466991Z [INFO] MOUNTAINSEA-001.nautilus_binance::futures::data: Connected: client_id=binance-usdm-md
+2026-12-14T06:41:58.908846087Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Connecting execution clients...
+2026-12-14T06:41:58.910936117Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Updated AccountState(account_id=BINANCE-PAPER, account_type=MARGIN, base_currency=USD, is_reported=false, balances=[AccountBalance(total=10000.00 USD, locked=0.00 USD, free=10000.00 USD)], margins=[], event_id=199ac326-033a-4976-bc81-18cedcee4c33)
+2026-12-14T06:41:58.912660033Z [INFO] MOUNTAINSEA-001.nautilus_sandbox::execution: Sandbox execution client connected: venue=BINANCE
+2026-12-14T06:41:58.912728591Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Awaiting engine connections (60s timeout)...
+2026-12-14T06:41:58.912765301Z [INFO] MOUNTAINSEA-001.nautilus_live::node: All engine clients connected
+2026-12-14T06:41:58.912826629Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Starting execution state reconciliation...
+2026-12-14T06:41:58.912864239Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Requesting mass status from binance-paper-sim...
+2026-12-14T06:41:58.912993835Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Reconciling ExecutionMassStatus for binance-paper-sim
+2026-12-14T06:41:58.913095553Z [INFO] MOUNTAINSEA-001.nautilus_live::execution::manager: Reconciling ExecutionMassStatus for BINANCE
+2026-12-14T06:41:58.913109523Z [INFO] MOUNTAINSEA-001.nautilus_live::execution::manager: Received 0 order(s), 0 fill(s), 0 position(s)
+2026-12-14T06:41:58.913225109Z [INFO] MOUNTAINSEA-001.nautilus_live::execution::manager: Reconciliation complete for BINANCE: reconciled=0, external=0, external_open=0, fills=0, positions=0, in_sync=0, filtered=0
+2026-12-14T06:41:58.913251948Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Reconciliation for binance-paper-sim succeeded
+2026-12-14T06:41:58.913284568Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Initialized 0 open orders
+2026-12-14T06:41:58.913302758Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Initialized 0 open positions
+2026-12-14T06:41:58.913322367Z [INFO] MOUNTAINSEA-001.nautilus_portfolio::portfolio: Initialized 0 Wallet reservations
+2026-12-14T06:41:58.913334386Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Startup reconciliation completed in 0.00s
+2026-12-14T06:41:58.913341436Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Starting trader...
+2026-12-14T06:41:58.913356956Z [INFO] MOUNTAINSEA-001.nautilus_execution::order_emulator::emulator: Started
+2026-12-14T06:41:58.913370606Z [INFO] MOUNTAINSEA-001.nautilus_system::trader: Starting
+2026-12-14T06:41:58.913410135Z [INFO] MOUNTAINSEA-001.SMOKE-001: Starting
+2026-12-14T06:41:58.913419864Z [INFO] MOUNTAINSEA-001.nautilus_trading::strategy: Starting SMOKE-001
+2026-12-14T06:41:58.913424064Z [WARN] MOUNTAINSEA-001.nautilus_common::actor::data_actor: The `on_start` handler was called when not overridden, it's expected that any actions required when starting the actor occur here, such as subscribing/requesting data
+2026-12-14T06:41:58.913432615Z [INFO] MOUNTAINSEA-001.SMOKE-001: Running
+2026-12-14T06:41:58.913440164Z [INFO] MOUNTAINSEA-001.nautilus_system::trader: Running
+2026-12-14T06:41:58.913442344Z [INFO] MOUNTAINSEA-001.nautilus_system::kernel: Trader started
+2026-12-14T06:41:58.913570392Z [INFO] MOUNTAINSEA-001.nautilus_live::node: Event loop starting

@@ -72,6 +72,11 @@ cargo tree -p mountainsea-worker --features paper-live-node -e features
 
 通过条件：退出码为 0，并输出 `static configuration validated ... (no network or runtime started)`。该命令只验证静态配置，不证明网络可达、行情到达或 instrument ready。
 
+测试输出：
+root@VM-0-14-ubuntu:~/trader/mountainsea# ./target/debug/mountainsea-trading-worker \
+validate-paper examples/binance-usdm-btc-paper.toml
+static configuration validated for run example-btc-paper (no network or runtime started)
+
 同时检查配置内容和 hash：
 
 ```sh
@@ -80,6 +85,36 @@ cat examples/binance-usdm-btc-paper.toml
 ```
 
 联网运行前逐项确认：`trading_profile = "paper"`、数据 profile 为匿名 public stream、`credential_ref` 未配置、执行 `mode = "sandbox"`、没有 live execution client。不要在命令行或配置文件中传入真实交易凭证。
+测试输出：
+root@VM-0-14-ubuntu:~/trader/mountainsea# sha256sum examples/binance-usdm-btc-paper.toml
+9a5e74fe057183446035424f5fd27e7c532496ce8df50ede63a54bb880346ab2  examples/binance-usdm-btc-paper.toml
+root@VM-0-14-ubuntu:~/trader/mountainsea# cat examples/binance-usdm-btc-paper.toml
+schema_version = 1
+run_id = "example-btc-paper"
+trading_profile = "paper"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[clients]
+[[clients.data]]
+id = "binance-usdm-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "trades"]
+
+[clients.execution]
+id = "binance-paper-sim"
+mode = "sandbox"
+venue = "binance"
+product = "usd_m"
+account_binding = "paper:btc"
+
+[risk]
+profile = "paper-conservative"
 
 ### V2 负向配置拒绝检查
 
@@ -106,6 +141,22 @@ cargo test -p mountainsea-worker \
 ```
 
 通过条件：两条命令退出码均为 0。测试只准备静态 Binance data factory/config 并检查 client identities 与拒绝边界，不创建或启动 Binance data client。
+
+测试输出：
+
+warning: `nautilus-network` (lib) generated 4 warnings
+Compiling mountainsea-worker v0.1.0 (/root/trader/mountainsea/crates/worker)
+Finished `test` profile [unoptimized + debuginfo] target(s) in 31.22s
+Running tests/paper_live_node.rs (target/debug/build/mountainsea-worker/7882edd9d6b790a2/out/paper_live_node-7882edd9d6b790a2)
+
+running 5 tests
+test rejects_authenticated_profile_before_building_registrations ... ok
+test rejects_credential_references_without_echoing_the_reference ... ok
+test rejects_non_paper_and_non_sandbox_profiles_before_node_construction ... ok
+test rejects_non_trading_runs_before_node_construction ... ok
+test prepare_exposes_only_public_data_and_simulated_execution_identities ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
 ## V4. 本地 Nautilus Sandbox order/fill fixture
 
