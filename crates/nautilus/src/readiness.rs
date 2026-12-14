@@ -41,6 +41,61 @@ pub struct PaperReadiness {
     phase: PaperPhase,
 }
 
+/// Caches independently arriving lifecycle observations and advances the strict phase model only
+/// when the next required observation is actually present.
+#[derive(Clone, Debug)]
+pub struct ReadinessTracker {
+    readiness: PaperReadiness,
+    observed: [bool; 5],
+    next_index: usize,
+}
+
+impl ReadinessTracker {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            readiness: PaperReadiness::new(),
+            observed: [false; 5],
+            next_index: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn phase(&self) -> PaperPhase {
+        self.readiness.phase()
+    }
+
+    pub fn observe(&mut self, observation: PaperObservation) -> Result<(), ReadinessError> {
+        let index = match observation {
+            PaperObservation::NodeConstructed => 0,
+            PaperObservation::DataConnected => 1,
+            PaperObservation::InstrumentReady => 2,
+            PaperObservation::StrategyStarted => 3,
+            PaperObservation::FirstMarketData => 4,
+            PaperObservation::Ready => return Err(ReadinessError),
+        };
+        if self.observed[index] {
+            return Ok(());
+        }
+        self.observed[index] = true;
+        let sequence = [
+            PaperObservation::NodeConstructed,
+            PaperObservation::DataConnected,
+            PaperObservation::InstrumentReady,
+            PaperObservation::StrategyStarted,
+            PaperObservation::FirstMarketData,
+        ];
+        while self.next_index < sequence.len() && self.observed[self.next_index] {
+            self.readiness.observe(sequence[self.next_index])?;
+            self.next_index += 1;
+        }
+        if self.next_index == sequence.len() {
+            self.readiness.observe(PaperObservation::Ready)?;
+        }
+        Ok(())
+    }
+}
+
 impl PaperReadiness {
     #[must_use]
     pub const fn new() -> Self {
@@ -120,6 +175,27 @@ impl Default for PaperReadiness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_events_can_arrive_out_of_order_without_skipping_readiness_gates() {
+        let mut readiness = ReadinessTracker::new();
+        readiness
+            .observe(PaperObservation::NodeConstructed)
+            .unwrap();
+        readiness
+            .observe(PaperObservation::InstrumentReady)
+            .unwrap();
+        readiness
+            .observe(PaperObservation::StrategyStarted)
+            .unwrap();
+        readiness
+            .observe(PaperObservation::FirstMarketData)
+            .unwrap();
+        assert_ne!(readiness.phase(), PaperPhase::Ready);
+
+        readiness.observe(PaperObservation::DataConnected).unwrap();
+        assert_eq!(readiness.phase(), PaperPhase::Ready);
+    }
 
     #[test]
     fn readiness_advances_only_through_ordered_observations() {
