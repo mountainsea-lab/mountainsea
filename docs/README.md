@@ -13,4 +13,7 @@
 ## 初始架构基线
 - [MountainSea 纯 Rust 交易应用平台：架构基线](trading-platform-architecture.md)
 
-本文档源自已审查的架构提案。当前项目已完成阶段 0 API spike 与 M1 Binance USDⓈ-M Paper 垂直切片收口（版本化配置与 `mountainsea-control` wire DTO 映射、静态客户端构建、`mountainsea-trading` 编排边界、worker secret preflight、零改上游的 V6 readiness 生命周期接线、V7 bounded shutdown coordinator 与离线 Sandbox 故障注入回归）；尚待补录交互式 Ctrl-C 停机证据与目标服务器复验，Backtest（M2）、控制面持久化/调度（M3）与 Live 执行（TASK8）待后续阶段推进。
+本文档源自已审查的架构提案。当前项目已完成：
+- **阶段 0 / M1（Binance USDⓈ-M Paper 垂直切片）**：版本化配置与 `mountainsea-control` wire DTO 映射、静态客户端构建、`mountainsea-trading` 编排边界、worker secret preflight、零改上游的 V6 readiness 生命周期接线、V7 bounded shutdown coordinator、本地 ConPTY 阶段 A–I 真实 `Ctrl-C` 停机验收与离线 Sandbox 故障注入回归（仅待将提交同步至目标 Linux 服务器 `VM-0-14-ubuntu` 复验）。
+- **M2 首期切片（离线确定性 Backtest + 共享策略闭环）**：`mountainsea-core` 版本化 `BacktestRunSpec`、`mountainsea-strategy` 零 Nautilus `SignalStrategy` 共享决策契约与 `trend.ema-cross@1.0.0`、`mountainsea-nautilus` 统一 `NautilusSharedStrategy` + `BacktestEngine` 封装与 Backtest/Paper Strategy Parity 集成测试、`mountainsea-backtest` 编排与版本化 `BacktestReportV1` 报告（含 BLAKE3 canonical digest），以及独立的 `mountainsea-backtest-worker` 二进制与可复现示例配置（`examples/binance-usdm-btc-backtest.toml`）。
+- **后续阶段**：Parquet catalog 流式回测（`BacktestNode`）、控制面持久化与调度（M3）以及 Live 执行（TASK8）。
