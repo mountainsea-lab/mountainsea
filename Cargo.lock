@@ -1336,6 +1336,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "log",
  "mountainsea-core",
  "mountainsea-strategy",
  "nautilus-binance",
@@ -1366,6 +1367,10 @@ name = "mountainsea-trading"
 version = "0.1.0"
 dependencies = [
  "mountainsea-core",
+ "mountainsea-nautilus",
+ "mountainsea-strategy",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1373,7 +1378,7 @@ name = "mountainsea-worker"
 version = "0.1.0"
 dependencies = [
  "mountainsea-core",
- "mountainsea-nautilus",
+ "mountainsea-trading",
  "thiserror",
  "toml 0.8.23",
  "zeroize",

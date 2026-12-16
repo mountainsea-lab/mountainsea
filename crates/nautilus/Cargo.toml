@@ -13,7 +13,10 @@ workspace = true
 mountainsea-core = { path = "../core" }
 mountainsea-strategy = { path = "../strategy", optional = true }
 anyhow = { workspace = true }
+async-trait = { version = "0.1", optional = true }
+log = { version = "0.4", optional = true }
 serde_json = { workspace = true, optional = true }
+tokio = { version = "1", default-features = false, features = ["sync", "time", "macros", "signal"], optional = true }
 nautilus-common.workspace = true
 nautilus-model.workspace = true
 nautilus-sandbox.workspace = true
@@ -29,7 +32,7 @@ default = []
 # This controls MountainSea's Binance data builder. The upstream Binance adapter crate
 # currently includes both data and execution implementations and has no data-only feature.
 binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
-paper-live-node = ["dep:nautilus-live", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "nautilus-live/node"]
+paper-live-node = ["dep:async-trait", "dep:nautilus-live", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]
 
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }

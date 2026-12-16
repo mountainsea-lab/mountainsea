@@ -1,5 +1,18 @@
-use crate::{PaperNodeRegistrations, smoke::NautilusSmokeStrategy};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use nautilus_live::node::{LiveNode, LiveNodeBuilder, NodeRunMode};
 use nautilus_model::identifiers::StrategyId;
+use tokio::sync::watch;
+
+use crate::{
+    PaperNodeRegistrations,
+    observed_client::{DataConnectionObserver, DataConnectionOutcome},
+    readiness::{
+        PaperPhase, PaperReadinessHandle, PaperReadinessSink, ReadinessFailure, ReadinessReport,
+        StrategyReadinessReporter,
+    },
+    smoke::NautilusSmokeStrategy,
+};
 
 fn run_lifecycle<T, E>(
     build: impl FnOnce() -> Result<T, E>,
@@ -8,28 +21,620 @@ fn run_lifecycle<T, E>(
     add_strategy(build()?)
 }
 
-/// Build the registered Paper node, attach the native smoke strategy while Idle, and run it.
+/// Time bounds governing Paper runtime shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShutdownConfig {
+    /// Deadline after stop is requested before latching `PaperPhase::StopIncomplete`.
+    pub stop_deadline: Duration,
+    /// Additional window after latching `StopIncomplete` to allow `LiveNode::run_with_mode` to
+    /// complete `finalize_stop()` instead of cancelling teardown immediately. Completing during
+    /// this grace window never promotes `StopIncomplete` to `Stopped`.
+    pub finalization_grace: Duration,
+}
+
+impl Default for ShutdownConfig {
+    fn default() -> Self {
+        Self {
+            stop_deadline: Duration::from_secs(15),
+            finalization_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Idempotent, thread-safe handle for requesting Paper runtime shutdown.
+#[derive(Clone, Debug)]
+pub struct PaperShutdownHandle {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl PaperShutdownHandle {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// Requests shutdown. Repeated calls are safe no-ops.
+    pub fn request_stop(&self) {
+        self.tx.send_if_modified(|stopped| {
+            if *stopped {
+                false
+            } else {
+                *stopped = true;
+                true
+            }
+        });
+    }
+
+    #[must_use]
+    pub fn is_stop_requested(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+/// Terminal outcome produced by [`PaperNodeCoordinator::run`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaperRunOutcome {
+    /// Node stopped cleanly before the stop deadline and completed disposal.
+    Stopped { report: ReadinessReport },
+    /// Stop deadline expired or Nautilus finalization failed; node disposal still ran.
+    StopIncomplete {
+        report: ReadinessReport,
+        finalization_completed: bool,
+    },
+    /// Startup or runtime exited with an error before stop; node disposal still ran.
+    Failed {
+        failure: ReadinessFailure,
+        report: ReadinessReport,
+    },
+}
+
+impl PaperRunOutcome {
+    #[must_use]
+    pub const fn report(&self) -> &ReadinessReport {
+        match self {
+            Self::Stopped { report }
+            | Self::StopIncomplete { report, .. }
+            | Self::Failed { report, .. } => report,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_clean_stop(&self) -> bool {
+        matches!(self, Self::Stopped { .. })
+    }
+}
+
+trait HostedLifecycle {
+    fn stop_fn(&self) -> Box<dyn Fn() + Send + Sync>;
+    fn data_connection_outcome(&self) -> DataConnectionOutcome;
+    fn wait_data_connection(&self) -> Pin<Box<dyn Future<Output = DataConnectionOutcome>>>;
+    fn mark_connection_aborted_if_pending(&self);
+    fn run_hosted(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>>;
+    fn is_running(&self) -> bool;
+    fn dispose(&mut self);
+}
+
+struct ObservedLiveNode {
+    node: LiveNode,
+    data_observer: DataConnectionObserver,
+}
+
+impl HostedLifecycle for ObservedLiveNode {
+    fn stop_fn(&self) -> Box<dyn Fn() + Send + Sync> {
+        let handle = self.node.handle();
+        Box::new(move || handle.stop())
+    }
+
+    fn data_connection_outcome(&self) -> DataConnectionOutcome {
+        self.data_observer.outcome()
+    }
+
+    fn wait_data_connection(&self) -> Pin<Box<dyn Future<Output = DataConnectionOutcome>>> {
+        let observer = self.data_observer.clone();
+        Box::pin(async move { observer.wait().await })
+    }
+
+    fn mark_connection_aborted_if_pending(&self) {
+        self.data_observer.record_aborted_if_pending();
+    }
+
+    fn run_hosted(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>> {
+        Box::pin(self.node.run_with_mode(NodeRunMode::Hosted))
+    }
+
+    fn is_running(&self) -> bool {
+        self.node.is_running()
+    }
+
+    fn dispose(&mut self) {
+        self.node.dispose();
+    }
+}
+
+/// Coordinates a Hosted Paper `LiveNode`, wiring real observed data-client connection and strategy
+/// readiness observations alongside bounded shutdown and guaranteed disposal.
+pub struct PaperNodeCoordinator {
+    node: ObservedLiveNode,
+    sink: PaperReadinessSink,
+    readiness: PaperReadinessHandle,
+    shutdown: PaperShutdownHandle,
+    shutdown_config: ShutdownConfig,
+}
+
+impl PaperNodeCoordinator {
+    /// Builds the registered Paper `LiveNode` and attaches the order-free smoke strategy with
+    /// runtime-owned readiness reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if node construction or strategy registration fails; no node is started.
+    pub fn prepare(
+        registrations: PaperNodeRegistrations,
+        shutdown_config: ShutdownConfig,
+    ) -> anyhow::Result<Self> {
+        let (builder, run_spec, data_client_ids, data_observer) = registrations.into_parts();
+        let expected_instruments = run_spec
+            .data_clients
+            .iter()
+            .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
+            .collect::<Vec<_>>();
+        Self::build_hosted(
+            builder,
+            data_observer,
+            data_client_ids,
+            expected_instruments,
+            shutdown_config,
+            move |node, reporter| {
+                let strategy = NautilusSmokeStrategy::new(
+                    StrategyId::from("SMOKE-001"),
+                    &run_spec,
+                    Some(reporter),
+                )?;
+                node.add_strategy(strategy)
+            },
+        )
+    }
+
+    /// Builds a Hosted `LiveNode` with runtime-owned readiness and bounded shutdown coordination.
+    ///
+    /// Callers must register data clients decorated with [`crate::ObservedDataClientFactory`]
+    /// bound to `data_observer`. The callback receives only a narrow [`StrategyReadinessReporter`]
+    /// that accepts typed strategy callbacks and cannot forge connection or `Ready` states.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if node construction or strategy attachment fails.
+    pub fn build_hosted(
+        builder: LiveNodeBuilder,
+        data_observer: DataConnectionObserver,
+        expected_data_clients: Vec<String>,
+        expected_instruments: Vec<String>,
+        shutdown_config: ShutdownConfig,
+        attach_strategy: impl FnOnce(&mut LiveNode, StrategyReadinessReporter) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let (sink, readiness) =
+            PaperReadinessSink::new(expected_data_clients, expected_instruments);
+        let reporter = sink.strategy_reporter();
+        let node = match run_lifecycle(
+            || builder.build(),
+            |mut node| {
+                attach_strategy(&mut node, reporter)?;
+                Ok(node)
+            },
+        ) {
+            Ok(node) => node,
+            Err(error) => {
+                sink.record_failure(ReadinessFailure::NodeConstruction);
+                return Err(error);
+            }
+        };
+        sink.record_node_constructed();
+        Ok(Self {
+            node: ObservedLiveNode {
+                node,
+                data_observer,
+            },
+            sink,
+            readiness,
+            shutdown: PaperShutdownHandle::new(),
+            shutdown_config,
+        })
+    }
+
+    #[must_use]
+    pub fn readiness(&self) -> PaperReadinessHandle {
+        self.readiness.clone()
+    }
+
+    #[must_use]
+    pub fn shutdown_handle(&self) -> PaperShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// Drives the Hosted node event loop until stop completes, deadline expires, or an error exits
+    /// startup/runtime, unconditionally disposing and dropping the node before returning.
+    pub async fn run(self) -> PaperRunOutcome {
+        let Self {
+            mut node,
+            sink,
+            readiness: _,
+            shutdown,
+            shutdown_config,
+        } = self;
+        drive_hosted_lifecycle(&mut node, &sink, &shutdown, shutdown_config).await
+    }
+}
+
+fn classify_early_error(current_phase: PaperPhase) -> ReadinessFailure {
+    match current_phase {
+        PaperPhase::Failed(failure) => failure,
+        PaperPhase::Prepared => ReadinessFailure::NodeConstruction,
+        PaperPhase::NodeConstructed => ReadinessFailure::DataConnection,
+        PaperPhase::DataConnected => ReadinessFailure::InstrumentAvailability,
+        PaperPhase::InstrumentReady => ReadinessFailure::StrategyStartup,
+        PaperPhase::StrategyStarted => ReadinessFailure::MarketData,
+        PaperPhase::FirstMarketData
+        | PaperPhase::Ready
+        | PaperPhase::Stopping
+        | PaperPhase::Stopped
+        | PaperPhase::StopIncomplete => ReadinessFailure::Shutdown,
+    }
+}
+
+async fn drive_hosted_lifecycle<N: HostedLifecycle>(
+    node: &mut N,
+    sink: &PaperReadinessSink,
+    shutdown: &PaperShutdownHandle,
+    shutdown_config: ShutdownConfig,
+) -> PaperRunOutcome {
+    if sink.phase() == PaperPhase::Prepared {
+        sink.record_node_constructed();
+    }
+
+    let stop_node = node.stop_fn();
+    let mut shutdown_rx = shutdown.subscribe();
+    let mut conn_fut = node.wait_data_connection();
+    let mut conn_observed = false;
+
+    let mut run_fut = node.run_hosted();
+    enum LoopExit {
+        StopRequested,
+        ExitedEarly(anyhow::Result<()>),
+    }
+
+    let exit = loop {
+        if *shutdown_rx.borrow() {
+            break LoopExit::StopRequested;
+        }
+        tokio::select! {
+            biased;
+
+            res = shutdown_rx.wait_for(|stopped| *stopped) => {
+                if res.is_ok() {
+                    break LoopExit::StopRequested;
+                }
+            }
+            conn_outcome = &mut conn_fut, if !conn_observed => {
+                conn_observed = true;
+                sink.record_data_connection_outcome(&conn_outcome);
+            }
+            run_result = &mut run_fut => {
+                break LoopExit::ExitedEarly(run_result);
+            }
+        }
+    };
+
+    match exit {
+        LoopExit::StopRequested => {
+            sink.begin_stop();
+            stop_node();
+
+            let deadline = tokio::time::Instant::now() + shutdown_config.stop_deadline;
+            match tokio::time::timeout_at(deadline, &mut run_fut).await {
+                Ok(run_result) => {
+                    drop(run_fut);
+                    let still_running = node.is_running();
+                    node.dispose();
+                    if run_result.is_ok() && !still_running {
+                        sink.stopped();
+                        PaperRunOutcome::Stopped {
+                            report: sink.snapshot(),
+                        }
+                    } else {
+                        sink.stop_incomplete();
+                        PaperRunOutcome::StopIncomplete {
+                            report: sink.snapshot(),
+                            finalization_completed: true,
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Deadline expired: latch StopIncomplete immediately so observers never
+                    // see Stopped, then allow a bounded finalization grace window so Nautilus
+                    // can still finish `finalize_stop()` cleanly when possible.
+                    sink.stop_incomplete();
+                    let finalization_completed = if shutdown_config.finalization_grace.is_zero() {
+                        false
+                    } else {
+                        tokio::time::timeout(shutdown_config.finalization_grace, &mut run_fut)
+                            .await
+                            .is_ok()
+                    };
+                    drop(run_fut);
+                    node.dispose();
+                    PaperRunOutcome::StopIncomplete {
+                        report: sink.snapshot(),
+                        finalization_completed,
+                    }
+                }
+            }
+        }
+        LoopExit::ExitedEarly(run_result) => {
+            drop(run_fut);
+            if !conn_observed {
+                if run_result.is_err() {
+                    node.mark_connection_aborted_if_pending();
+                }
+                let latest = node.data_connection_outcome();
+                if !matches!(latest, DataConnectionOutcome::Pending) {
+                    sink.record_data_connection_outcome(&latest);
+                }
+            }
+            node.dispose();
+            match run_result {
+                Ok(()) => {
+                    if !matches!(
+                        sink.phase(),
+                        PaperPhase::Failed(_) | PaperPhase::Stopped | PaperPhase::StopIncomplete
+                    ) {
+                        sink.begin_stop();
+                        sink.stopped();
+                    }
+                    match sink.phase() {
+                        PaperPhase::Failed(failure) => PaperRunOutcome::Failed {
+                            failure,
+                            report: sink.snapshot(),
+                        },
+                        PaperPhase::StopIncomplete => PaperRunOutcome::StopIncomplete {
+                            report: sink.snapshot(),
+                            finalization_completed: true,
+                        },
+                        _ => PaperRunOutcome::Stopped {
+                            report: sink.snapshot(),
+                        },
+                    }
+                }
+                Err(_) => {
+                    let failure = classify_early_error(sink.phase());
+                    sink.record_failure(failure);
+                    PaperRunOutcome::Failed {
+                        failure,
+                        report: sink.snapshot(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build the registered Paper node, attach the native smoke strategy while Idle, wire readiness
+/// and Ctrl-C bounded shutdown, and run it until stopped or failed.
 ///
 /// This is the only API that starts the Paper node or opens configured public market-data
 /// connections. Callers must expose it only behind an explicit runtime command.
-pub async fn run_paper_node(registrations: PaperNodeRegistrations) -> anyhow::Result<()> {
-    let strategy_id = StrategyId::from("SMOKE-001");
-    let run_spec = registrations.spec.clone();
-    let strategy = NautilusSmokeStrategy::new(strategy_id, &run_spec)?;
-    let mut node = run_lifecycle(
-        || registrations.into_builder().build(),
-        |mut node| {
-            node.add_strategy(strategy)?;
-            Ok(node)
-        },
-    )?;
-    node.run().await
+pub async fn run_paper_node(
+    registrations: PaperNodeRegistrations,
+) -> anyhow::Result<PaperRunOutcome> {
+    let coordinator = PaperNodeCoordinator::prepare(registrations, ShutdownConfig::default())?;
+    let readiness = coordinator.readiness();
+    let shutdown = coordinator.shutdown_handle();
+
+    let mut run_fut = Box::pin(coordinator.run());
+    let mut ready_logged = false;
+    let mut ready_fut = Box::pin(readiness.wait_for_ready_or_terminal());
+    let mut ctrl_c_fut = Box::pin(tokio::signal::ctrl_c());
+    let mut ctrl_c_armed = true;
+
+    let outcome = loop {
+        tokio::select! {
+            biased;
+
+            outcome = &mut run_fut => break outcome,
+            signal = &mut ctrl_c_fut, if ctrl_c_armed => {
+                ctrl_c_armed = false;
+                if signal.is_ok() {
+                    log::info!("Received Ctrl-C; requesting bounded Paper node shutdown...");
+                    shutdown.request_stop();
+                }
+            }
+            report = &mut ready_fut, if !ready_logged => {
+                ready_logged = true;
+                if report.is_ready() {
+                    log::info!(
+                        "Paper runtime reached Ready: data_clients={:?} instruments={:?}",
+                        report.connected_data_clients,
+                        report.ready_instruments
+                    );
+                }
+            }
+        }
+    };
+
+    Ok(outcome)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::run_lifecycle;
-    use std::cell::RefCell;
+    use std::{
+        cell::RefCell,
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use tokio::sync::watch;
+
+    use super::{
+        HostedLifecycle, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig,
+        drive_hosted_lifecycle, run_lifecycle,
+    };
+    use crate::{
+        observed_client::DataConnectionOutcome,
+        readiness::{PaperPhase, PaperReadinessSink, ReadinessFailure},
+    };
+
+    #[derive(Clone, Copy)]
+    enum FakeBehavior {
+        CleanStop { stop_delay: Duration },
+        StopFinalizeError { stop_delay: Duration },
+        HangForeverOnStop,
+        EarlyStartupError { fail_data_connect: bool },
+        MidRunError { delay: Duration },
+    }
+
+    struct FakeHostedNode {
+        behavior: FakeBehavior,
+        stop_tx: Arc<watch::Sender<bool>>,
+        conn_tx: Arc<watch::Sender<DataConnectionOutcome>>,
+        stop_calls: Arc<AtomicUsize>,
+        running: Arc<AtomicBool>,
+        disposed: Arc<AtomicUsize>,
+        finalized: Arc<AtomicBool>,
+    }
+
+    impl FakeHostedNode {
+        fn new(behavior: FakeBehavior) -> Self {
+            let (stop_tx, _stop_rx) = watch::channel(false);
+            let (conn_tx, _conn_rx) = watch::channel(DataConnectionOutcome::Pending);
+            Self {
+                behavior,
+                stop_tx: Arc::new(stop_tx),
+                conn_tx: Arc::new(conn_tx),
+                stop_calls: Arc::new(AtomicUsize::new(0)),
+                running: Arc::new(AtomicBool::new(false)),
+                disposed: Arc::new(AtomicUsize::new(0)),
+                finalized: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl HostedLifecycle for FakeHostedNode {
+        fn stop_fn(&self) -> Box<dyn Fn() + Send + Sync> {
+            let tx = Arc::clone(&self.stop_tx);
+            let calls = Arc::clone(&self.stop_calls);
+            Box::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send_replace(true);
+            })
+        }
+
+        fn data_connection_outcome(&self) -> DataConnectionOutcome {
+            self.conn_tx.borrow().clone()
+        }
+
+        fn wait_data_connection(&self) -> Pin<Box<dyn Future<Output = DataConnectionOutcome>>> {
+            let mut rx = self.conn_tx.subscribe();
+            Box::pin(async move {
+                if let Ok(outcome) = rx
+                    .wait_for(|v| !matches!(v, DataConnectionOutcome::Pending))
+                    .await
+                {
+                    return outcome.clone();
+                }
+                DataConnectionOutcome::Pending
+            })
+        }
+
+        fn mark_connection_aborted_if_pending(&self) {
+            self.conn_tx.send_if_modified(|state| {
+                if matches!(state, DataConnectionOutcome::Pending) {
+                    *state = DataConnectionOutcome::Failed {
+                        failed_client_ids: vec!["binance-usdm-md".into()],
+                    };
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
+        fn run_hosted(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>> {
+            let behavior = self.behavior;
+            let mut stop_rx = self.stop_tx.subscribe();
+            let conn_tx = Arc::clone(&self.conn_tx);
+            let running = Arc::clone(&self.running);
+            let finalized = Arc::clone(&self.finalized);
+
+            Box::pin(async move {
+                match behavior {
+                    FakeBehavior::CleanStop { stop_delay } => {
+                        running.store(true, Ordering::SeqCst);
+                        let _ = conn_tx.send_replace(DataConnectionOutcome::Connected {
+                            connected_client_ids: vec!["binance-usdm-md".into()],
+                        });
+                        let _ = stop_rx.wait_for(|&stopped| stopped).await;
+                        tokio::time::sleep(stop_delay).await;
+                        running.store(false, Ordering::SeqCst);
+                        finalized.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    FakeBehavior::StopFinalizeError { stop_delay } => {
+                        running.store(true, Ordering::SeqCst);
+                        let _ = conn_tx.send_replace(DataConnectionOutcome::Connected {
+                            connected_client_ids: vec!["binance-usdm-md".into()],
+                        });
+                        let _ = stop_rx.wait_for(|&stopped| stopped).await;
+                        tokio::time::sleep(stop_delay).await;
+                        running.store(false, Ordering::SeqCst);
+                        finalized.store(true, Ordering::SeqCst);
+                        anyhow::bail!("simulated finalize_stop disconnect error")
+                    }
+                    FakeBehavior::HangForeverOnStop => {
+                        running.store(true, Ordering::SeqCst);
+                        let _ = conn_tx.send_replace(DataConnectionOutcome::Connected {
+                            connected_client_ids: vec!["binance-usdm-md".into()],
+                        });
+                        let _ = stop_rx.wait_for(|&stopped| stopped).await;
+                        std::future::pending::<anyhow::Result<()>>().await
+                    }
+                    FakeBehavior::EarlyStartupError { fail_data_connect } => {
+                        if fail_data_connect {
+                            let _ = conn_tx.send_replace(DataConnectionOutcome::Failed {
+                                failed_client_ids: vec!["binance-usdm-md".into()],
+                            });
+                        }
+                        anyhow::bail!("simulated startup error")
+                    }
+                    FakeBehavior::MidRunError { delay } => {
+                        running.store(true, Ordering::SeqCst);
+                        let _ = conn_tx.send_replace(DataConnectionOutcome::Connected {
+                            connected_client_ids: vec!["binance-usdm-md".into()],
+                        });
+                        tokio::time::sleep(delay).await;
+                        running.store(false, Ordering::SeqCst);
+                        anyhow::bail!("simulated mid-run error")
+                    }
+                }
+            })
+        }
+
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+
+        fn dispose(&mut self) {
+            self.running.store(false, Ordering::SeqCst);
+            self.disposed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn lifecycle_registers_strategy_only_after_successful_build() {
@@ -64,5 +669,199 @@ mod tests {
         );
         assert_eq!(result, Err("failed"));
         assert_eq!(*events.borrow(), ["build"]);
+    }
+
+    #[tokio::test]
+    async fn bounded_stop_completing_before_deadline_reports_stopped_and_disposes() {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::CleanStop {
+            stop_delay: Duration::from_millis(20),
+        });
+        let disposed = Arc::clone(&node.disposed);
+        let stop_calls = Arc::clone(&node.stop_calls);
+
+        let shutdown_trigger = shutdown.clone();
+        let outcome = tokio::join!(
+            drive_hosted_lifecycle(
+                &mut node,
+                &sink,
+                &shutdown,
+                ShutdownConfig {
+                    stop_deadline: Duration::from_millis(300),
+                    finalization_grace: Duration::from_millis(100),
+                },
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                // Repeated stop requests are idempotent.
+                shutdown_trigger.request_stop();
+                shutdown_trigger.request_stop();
+            }
+        )
+        .0;
+
+        assert!(matches!(outcome, PaperRunOutcome::Stopped { .. }));
+        assert_eq!(handle.phase(), PaperPhase::Stopped);
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_stop_deadline_expiry_latches_stop_incomplete_while_allowing_grace_finalization()
+     {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::CleanStop {
+            stop_delay: Duration::from_millis(90),
+        });
+        let disposed = Arc::clone(&node.disposed);
+        let finalized = Arc::clone(&node.finalized);
+
+        shutdown.request_stop();
+        let outcome = drive_hosted_lifecycle(
+            &mut node,
+            &sink,
+            &shutdown,
+            ShutdownConfig {
+                stop_deadline: Duration::from_millis(25),
+                finalization_grace: Duration::from_millis(250),
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            PaperRunOutcome::StopIncomplete {
+                finalization_completed: true,
+                ..
+            }
+        ));
+        assert_eq!(handle.phase(), PaperPhase::StopIncomplete);
+        assert!(finalized.load(Ordering::SeqCst));
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_stop_hung_future_still_disposes_and_reports_stop_incomplete() {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::HangForeverOnStop);
+        let disposed = Arc::clone(&node.disposed);
+
+        shutdown.request_stop();
+        let outcome = drive_hosted_lifecycle(
+            &mut node,
+            &sink,
+            &shutdown,
+            ShutdownConfig {
+                stop_deadline: Duration::from_millis(20),
+                finalization_grace: Duration::from_millis(20),
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            PaperRunOutcome::StopIncomplete {
+                finalization_completed: false,
+                ..
+            }
+        ));
+        assert_eq!(handle.phase(), PaperPhase::StopIncomplete);
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_stop_error_before_deadline_reports_stop_incomplete_and_disposes() {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::StopFinalizeError {
+            stop_delay: Duration::from_millis(10),
+        });
+        let disposed = Arc::clone(&node.disposed);
+
+        shutdown.request_stop();
+        let outcome = drive_hosted_lifecycle(
+            &mut node,
+            &sink,
+            &shutdown,
+            ShutdownConfig {
+                stop_deadline: Duration::from_millis(300),
+                finalization_grace: Duration::from_millis(100),
+            },
+        )
+        .await;
+
+        assert!(matches!(
+            outcome,
+            PaperRunOutcome::StopIncomplete {
+                finalization_completed: true,
+                ..
+            }
+        ));
+        assert_eq!(handle.phase(), PaperPhase::StopIncomplete);
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn early_startup_error_marks_data_connection_failure_and_disposes() {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::EarlyStartupError {
+            fail_data_connect: true,
+        });
+        let disposed = Arc::clone(&node.disposed);
+
+        let outcome =
+            drive_hosted_lifecycle(&mut node, &sink, &shutdown, ShutdownConfig::default()).await;
+
+        assert!(matches!(
+            outcome,
+            PaperRunOutcome::Failed {
+                failure: ReadinessFailure::DataConnection,
+                ..
+            }
+        ));
+        assert_eq!(
+            handle.phase(),
+            PaperPhase::Failed(ReadinessFailure::DataConnection)
+        );
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mid_run_error_marks_failure_and_disposes_cleanly() {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::MidRunError {
+            delay: Duration::from_millis(20),
+        });
+        let disposed = Arc::clone(&node.disposed);
+
+        let outcome =
+            drive_hosted_lifecycle(&mut node, &sink, &shutdown, ShutdownConfig::default()).await;
+
+        assert!(matches!(outcome, PaperRunOutcome::Failed { .. }));
+        assert!(matches!(handle.phase(), PaperPhase::Failed(_)));
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
     }
 }

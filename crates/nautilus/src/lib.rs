@@ -7,6 +7,8 @@ mod capabilities;
 #[cfg(feature = "paper-live-node")]
 mod node;
 #[cfg(feature = "paper-live-node")]
+mod observed_client;
+#[cfg(feature = "paper-live-node")]
 mod readiness;
 #[cfg(feature = "paper-live-node")]
 mod runtime;
@@ -14,7 +16,8 @@ mod runtime;
 mod smoke;
 
 pub use builders::{
-    BuiltDataClient, BuiltSimulatedExecutionClient, build_data_client, build_paper_execution_client,
+    BuiltDataClient, BuiltSimulatedExecutionClient, DataProxyUrl, DataTransportOptions,
+    build_data_client, build_data_client_with_transport, build_paper_execution_client,
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
 #[cfg(feature = "paper-live-node")]
@@ -22,13 +25,21 @@ pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
 #[cfg(feature = "paper-live-node")]
 pub use node::{
     PaperClientBuild, PaperNodeRegistrations, assemble_paper_node, build_paper_clients,
+    build_paper_clients_with_transport,
+};
+#[cfg(feature = "paper-live-node")]
+pub use observed_client::{
+    DataConnectionObserver, DataConnectionOutcome, ObservedDataClientFactory,
 };
 #[cfg(feature = "paper-live-node")]
 pub use readiness::{
-    PaperObservation, PaperPhase, PaperReadiness, ReadinessError, ReadinessFailure,
+    PaperObservation, PaperPhase, PaperReadiness, PaperReadinessHandle, ReadinessError,
+    ReadinessFailure, ReadinessReport, ReadinessTracker, StrategyReadinessReporter,
 };
 #[cfg(feature = "paper-live-node")]
-pub use runtime::run_paper_node;
+pub use runtime::{
+    PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig, run_paper_node,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {
@@ -51,6 +62,8 @@ pub enum BuilderError {
     },
     #[error("duplicate client ID in validated run: {0}")]
     DuplicateClientId(String),
+    #[error("invalid data proxy URL (only http:// and https:// proxies are supported)")]
+    InvalidProxyUrl,
 }
 
 #[cfg(test)]

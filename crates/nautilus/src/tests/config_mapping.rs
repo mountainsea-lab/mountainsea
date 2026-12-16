@@ -1,6 +1,8 @@
+#[cfg(feature = "binance-usdm-data")]
+use crate::build_data_client_with_transport;
 use crate::{
-    BuilderError, Capability, build_data_client, build_paper_execution_client,
-    compiled_capabilities,
+    BuilderError, Capability, DataProxyUrl, DataTransportOptions, build_data_client,
+    build_paper_execution_client, compiled_capabilities,
 };
 use mountainsea_core::{
     AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
@@ -175,4 +177,55 @@ fn noncanonical_instrument_is_rejected_without_guessing_provider_mapping() {
             ..
         })
     ));
+}
+
+#[test]
+fn data_proxy_url_accepts_http_and_https_and_redacts_credentials() {
+    let sentinel = "PROXY_CREDENTIAL_SENTINEL";
+    let proxy = DataProxyUrl::parse(format!("http://user:{sentinel}@127.0.0.1:7897")).unwrap();
+    let options = DataTransportOptions::with_proxy(proxy.clone());
+    assert!(options.has_proxy());
+    assert!(!format!("{proxy:?}").contains(sentinel));
+    assert!(!format!("{options:?}").contains(sentinel));
+
+    assert!(DataProxyUrl::parse("https://proxy.example:8443").is_ok());
+    assert!(DataProxyUrl::parse("http://[::1]:7897").is_ok());
+}
+
+#[test]
+fn data_proxy_url_rejects_socks_and_malformed_values_without_echoing_input() {
+    let sentinel = "SOCKS_SECRET_SENTINEL";
+    for bad in [
+        format!("socks5://user:{sentinel}@127.0.0.1:7897"),
+        format!("socks5h://{sentinel}@127.0.0.1:1080"),
+        format!("http://{sentinel}@"),
+        format!("http://127.0.0.1:7897\r\nX-Injected: {sentinel}"),
+        String::new(),
+    ] {
+        let err = DataProxyUrl::parse(bad).unwrap_err();
+        assert_eq!(err, BuilderError::InvalidProxyUrl);
+        assert!(!err.to_string().contains(sentinel));
+        assert!(!format!("{err:?}").contains(sentinel));
+    }
+}
+
+#[cfg(feature = "binance-usdm-data")]
+#[test]
+fn data_builder_with_transport_wires_explicit_proxy_url_into_binance_config() {
+    let proxy = DataProxyUrl::parse("http://127.0.0.1:7897").unwrap();
+    let built =
+        build_data_client_with_transport(&data_spec(), &DataTransportOptions::with_proxy(proxy))
+            .unwrap();
+    let config = built
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert_eq!(
+        config
+            .proxy_url
+            .as_ref()
+            .map(|secret| secret.expose_secret()),
+        Some("http://127.0.0.1:7897")
+    );
 }

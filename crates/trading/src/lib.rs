@@ -1,9 +1,295 @@
 //! Paper/live trading runtime orchestration boundary.
 
-use mountainsea_core::{RunId, TradingProfile};
+use mountainsea_core::{
+    DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunId, RunKind, RunSpec,
+    TradingProfile, Venue, config::validate_static,
+};
+use mountainsea_strategy::static_strategy;
+use serde_json::json;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TradingRequest {
     pub run_id: RunId,
     pub profile: TradingProfile,
+}
+
+/// Pure Paper trading profile validation and orchestration errors.
+/// Variants intentionally never echo secret references or untrusted config values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PaperOrchestrationError {
+    #[error("Paper trading requires a Paper Sandbox trading profile")]
+    UnsupportedProfile,
+    #[error(
+        "local public Paper run does not accept credential references or authenticated streams"
+    )]
+    CredentialsNotAllowed,
+    #[error("strategy is not statically registered or incompatible with Paper profile")]
+    UnsupportedStrategy,
+    #[error("Paper run configuration failed static validation or node assembly")]
+    StaticValidationFailed,
+}
+
+/// Runtime startup error returned by Paper execution helpers.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("Paper runtime failed: {0}")]
+pub struct PaperRuntimeError(String);
+
+/// Validates that `spec` satisfies V1 Paper/Sandbox trading profile rules, static domain
+/// validation, and static strategy registration without reading secrets or opening connections.
+pub fn validate_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestrationError> {
+    if spec.kind != RunKind::Trading
+        || spec.trading_profile != TradingProfile::Paper
+        || spec.execution.mode != ExecutionMode::Sandbox
+    {
+        return Err(PaperOrchestrationError::UnsupportedProfile);
+    }
+    if spec.data_clients.iter().any(|client| {
+        client.venue != Venue::Binance
+            || client.product != Product::UsdM
+            || client.environment != DataEnvironment::Live
+    }) {
+        return Err(PaperOrchestrationError::UnsupportedProfile);
+    }
+    validate_static(spec).map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
+    let mut strategy = static_strategy(&spec.strategy.key, &spec.strategy.version)
+        .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
+    strategy
+        .configure(spec, json!({}))
+        .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
+    Ok(())
+}
+
+/// Validates a local anonymous public-data Paper profile. Rejects any credential reference or
+/// authenticated market-data profile before static validation or runtime preparation.
+pub fn validate_local_public_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestrationError> {
+    if spec.kind != RunKind::Trading
+        || spec.trading_profile != TradingProfile::Paper
+        || spec.execution.mode != ExecutionMode::Sandbox
+    {
+        return Err(PaperOrchestrationError::UnsupportedProfile);
+    }
+    if spec.data_clients.iter().any(|client| {
+        client.venue != Venue::Binance
+            || client.product != Product::UsdM
+            || client.environment != DataEnvironment::Live
+            || client.market_data_profile != MarketDataProfile::PublicStream
+            || client.credential_ref.is_some()
+    }) {
+        return Err(PaperOrchestrationError::CredentialsNotAllowed);
+    }
+    let mut strategy = static_strategy(&spec.strategy.key, &spec.strategy.version)
+        .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
+    strategy
+        .configure(spec, json!({}))
+        .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
+    validate_static(spec).map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
+    Ok(())
+}
+
+#[cfg(feature = "paper-live-node")]
+mod paper_runtime {
+    use mountainsea_core::RunSpec;
+    use mountainsea_nautilus::{
+        DataTransportOptions, PaperNodeCoordinator, PaperNodeRegistrations, PaperRunOutcome,
+        ShutdownConfig, assemble_paper_node, build_paper_clients_with_transport,
+        get_nautilus_runtime, run_paper_node,
+    };
+
+    use crate::{
+        PaperOrchestrationError, PaperRuntimeError, validate_local_public_paper_profile,
+        validate_paper_profile,
+    };
+
+    /// Prepared Paper trading run holding validated domain intent and static Nautilus
+    /// registrations. No network connection or runtime loop has started yet.
+    pub struct PreparedPaperRun {
+        spec: RunSpec,
+        registrations: PaperNodeRegistrations,
+    }
+
+    impl PreparedPaperRun {
+        #[must_use]
+        pub fn spec(&self) -> &RunSpec {
+            &self.spec
+        }
+
+        #[must_use]
+        pub fn registrations(&self) -> &PaperNodeRegistrations {
+            &self.registrations
+        }
+
+        #[must_use]
+        pub fn into_registrations(self) -> PaperNodeRegistrations {
+            self.registrations
+        }
+
+        /// Builds a bounded Paper node coordinator exposing readiness and shutdown handles without
+        /// starting the node yet.
+        pub fn into_coordinator(
+            self,
+            shutdown_config: ShutdownConfig,
+        ) -> Result<PaperNodeCoordinator, PaperOrchestrationError> {
+            PaperNodeCoordinator::prepare(self.registrations, shutdown_config)
+                .map_err(|_| PaperOrchestrationError::StaticValidationFailed)
+        }
+
+        /// Runs the prepared Paper node on Nautilus's live runtime until Ctrl-C bounded stop,
+        /// deadline expiration, or failure.
+        pub fn run_blocking(self) -> Result<PaperRunOutcome, PaperRuntimeError> {
+            let runtime = get_nautilus_runtime();
+            runtime
+                .block_on(run_paper_node(self.registrations))
+                .map_err(|error| PaperRuntimeError(error.to_string()))
+        }
+    }
+
+    /// Validates a local anonymous public-data Paper spec and prepares static Nautilus
+    /// registrations with optional deployment transport settings.
+    pub fn prepare_local_public_paper_run(
+        spec: RunSpec,
+        transport: &DataTransportOptions,
+    ) -> Result<PreparedPaperRun, PaperOrchestrationError> {
+        validate_local_public_paper_profile(&spec)?;
+        assemble_prepared_paper_run(spec, transport)
+    }
+
+    /// Validates a Paper spec (after worker-local preflight/authorization) and prepares static
+    /// Nautilus registrations with optional deployment transport settings.
+    pub fn prepare_paper_run(
+        spec: RunSpec,
+        transport: &DataTransportOptions,
+    ) -> Result<PreparedPaperRun, PaperOrchestrationError> {
+        validate_paper_profile(&spec)?;
+        assemble_prepared_paper_run(spec, transport)
+    }
+
+    fn assemble_prepared_paper_run(
+        spec: RunSpec,
+        transport: &DataTransportOptions,
+    ) -> Result<PreparedPaperRun, PaperOrchestrationError> {
+        let clients = build_paper_clients_with_transport(&spec, transport)
+            .map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
+        let registrations = assemble_paper_node(clients)
+            .map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
+        Ok(PreparedPaperRun {
+            spec,
+            registrations,
+        })
+    }
+}
+
+#[cfg(any(feature = "binance-usdm-data", feature = "paper-live-node"))]
+pub use mountainsea_nautilus::{
+    Capability, CapabilityInfo, CapabilitySet, DataProxyUrl, DataTransportOptions,
+    compiled_capabilities,
+};
+#[cfg(feature = "paper-live-node")]
+pub use mountainsea_nautilus::{
+    PaperNodeCoordinator, PaperNodeRegistrations, PaperPhase, PaperReadinessHandle,
+    PaperRunOutcome, PaperShutdownHandle, ReadinessFailure, ReadinessReport, ShutdownConfig,
+    get_nautilus_runtime, run_paper_node,
+};
+#[cfg(feature = "paper-live-node")]
+pub use paper_runtime::{PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mountainsea_core::{
+        AccountBinding, ClientId, DataClientSpec, DataSubscription, ExecutionSpec, InstrumentId,
+        SecretRef, StrategyRef,
+    };
+
+    fn paper_spec() -> RunSpec {
+        RunSpec {
+            schema_version: 1,
+            run_id: RunId("paper-btc-trading".into()),
+            kind: RunKind::Trading,
+            trading_profile: TradingProfile::Paper,
+            strategy: StrategyRef {
+                key: "smoke.exec-tester".into(),
+                version: "1.0.0".into(),
+            },
+            data_clients: vec![DataClientSpec {
+                id: ClientId("binance-md".into()),
+                venue: Venue::Binance,
+                product: Product::UsdM,
+                environment: DataEnvironment::Live,
+                market_data_profile: MarketDataProfile::PublicStream,
+                instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
+                subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
+                credential_ref: None,
+            }],
+            execution: ExecutionSpec {
+                id: ClientId("binance-paper".into()),
+                mode: ExecutionMode::Sandbox,
+                venue: Venue::Binance,
+                product: Product::UsdM,
+                account_binding: AccountBinding("paper:btc".into()),
+            },
+            risk_profile: "paper-conservative".into(),
+        }
+    }
+
+    #[test]
+    fn validates_paper_profile_and_rejects_non_paper_or_unregistered_strategy() {
+        let valid = paper_spec();
+        assert_eq!(validate_paper_profile(&valid), Ok(()));
+        assert_eq!(validate_local_public_paper_profile(&valid), Ok(()));
+
+        let mut live = paper_spec();
+        live.trading_profile = TradingProfile::Live;
+        assert_eq!(
+            validate_paper_profile(&live),
+            Err(PaperOrchestrationError::UnsupportedProfile)
+        );
+        assert_eq!(
+            validate_local_public_paper_profile(&live),
+            Err(PaperOrchestrationError::UnsupportedProfile)
+        );
+
+        let mut bad_strategy = paper_spec();
+        bad_strategy.strategy.key = "unknown.strategy".into();
+        assert_eq!(
+            validate_paper_profile(&bad_strategy),
+            Err(PaperOrchestrationError::UnsupportedStrategy)
+        );
+        assert_eq!(
+            validate_local_public_paper_profile(&bad_strategy),
+            Err(PaperOrchestrationError::UnsupportedStrategy)
+        );
+    }
+
+    #[test]
+    fn local_public_profile_rejects_credentials_without_echo() {
+        let sentinel = "TRADING_CRED_SENTINEL";
+        let mut with_cred = paper_spec();
+        with_cred.data_clients[0].credential_ref = Some(SecretRef(sentinel.into()));
+        let error = validate_local_public_paper_profile(&with_cred).unwrap_err();
+        assert_eq!(error, PaperOrchestrationError::CredentialsNotAllowed);
+        assert!(!error.to_string().contains(sentinel));
+        assert!(!format!("{error:?}").contains(sentinel));
+
+        let mut auth_stream = paper_spec();
+        auth_stream.data_clients[0].market_data_profile = MarketDataProfile::AuthenticatedStream;
+        assert_eq!(
+            validate_local_public_paper_profile(&auth_stream),
+            Err(PaperOrchestrationError::CredentialsNotAllowed)
+        );
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    #[test]
+    fn prepares_static_paper_registrations_without_starting_node() {
+        let proxy = DataProxyUrl::parse("http://127.0.0.1:7897").unwrap();
+        let prepared =
+            prepare_local_public_paper_run(paper_spec(), &DataTransportOptions::with_proxy(proxy))
+                .unwrap();
+        assert_eq!(prepared.registrations().data_client_ids(), ["binance-md"]);
+        assert_eq!(
+            prepared.registrations().simulated_execution_client_ids(),
+            ["binance-paper"]
+        );
+        assert!(!prepared.registrations().is_built());
+    }
 }

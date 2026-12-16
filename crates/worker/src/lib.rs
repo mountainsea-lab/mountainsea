@@ -4,6 +4,9 @@
 pub mod bootstrap;
 pub mod secrets;
 
+#[cfg(any(feature = "binance-usdm-data", feature = "paper-live-node"))]
+pub use mountainsea_trading::{Capability, CapabilitySet, compiled_capabilities};
+
 #[cfg(all(test, feature = "paper-live-node"))]
 mod task6_tests;
 

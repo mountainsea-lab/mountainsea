@@ -1,9 +1,10 @@
-use crate::bootstrap::prepare_local_public_paper;
+use crate::bootstrap::{prepare_local_public_paper, prepare_local_public_paper_with_transport};
 use mountainsea_core::{
     AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
     ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, StrategyRef,
     TradingProfile, Venue,
 };
+use mountainsea_trading::{DataProxyUrl, DataTransportOptions};
 
 fn paper_spec() -> RunSpec {
     RunSpec {
@@ -70,4 +71,16 @@ fn local_paper_prepare_rejects_non_paper_execution_before_registration() {
     spec.execution.mode = ExecutionMode::Sandbox;
     let result = prepare_local_public_paper(spec);
     assert!(result.is_err());
+}
+
+#[test]
+fn local_paper_prepare_accepts_explicit_http_deployment_proxy_without_starting_node() {
+    let proxy = DataProxyUrl::parse("http://127.0.0.1:7897").unwrap();
+    let prepared = prepare_local_public_paper_with_transport(
+        paper_spec(),
+        &DataTransportOptions::with_proxy(proxy),
+    )
+    .unwrap();
+    assert_eq!(prepared.registrations().data_client_ids(), ["binance-md"]);
+    assert!(!prepared.registrations().is_built());
 }

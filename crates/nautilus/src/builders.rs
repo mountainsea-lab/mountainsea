@@ -43,14 +43,141 @@ pub struct BuiltSimulatedExecutionClient {
     pub config: Box<dyn ClientConfig>,
 }
 
+/// Worker-deployment-only HTTP/HTTPS proxy URL for market-data clients.
+///
+/// Never part of `RunSpec`, never serializable, and always redacted in `Debug` output because
+/// proxy URLs may contain userinfo credentials. Only `http://` and `https://` proxies are
+/// accepted because Nautilus WebSocket tunneling rejects SOCKS proxies.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DataProxyUrl(String);
+
+impl DataProxyUrl {
+    /// Parses and validates an HTTP or HTTPS proxy URL without echoing it on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuilderError::InvalidProxyUrl`] if the URL is empty, uses an unsupported scheme
+    /// (including `socks*`), contains whitespace/control characters, or has no host.
+    pub fn parse(value: impl Into<String>) -> Result<Self, BuilderError> {
+        let raw = value.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() != raw.len()
+            || trimmed
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(BuilderError::InvalidProxyUrl);
+        }
+        let Some((scheme, rest)) = trimmed.split_once("://") else {
+            return Err(BuilderError::InvalidProxyUrl);
+        };
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(BuilderError::InvalidProxyUrl);
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host_port)| host_port);
+        if host_port.is_empty() {
+            return Err(BuilderError::InvalidProxyUrl);
+        }
+        let host_valid = if let Some(after_open) = host_port.strip_prefix('[') {
+            match after_open.split_once(']') {
+                Some((ipv6, suffix)) if !ipv6.is_empty() => {
+                    suffix.is_empty()
+                        || suffix
+                            .strip_prefix(':')
+                            .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
+                }
+                _ => false,
+            }
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((host, port)) => {
+                    !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok()
+                }
+                None => !host_port.is_empty(),
+            }
+        };
+        if !host_valid {
+            return Err(BuilderError::InvalidProxyUrl);
+        }
+        Ok(Self(raw))
+    }
+
+    #[cfg(feature = "binance-usdm-data")]
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DataProxyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataProxyUrl([REDACTED])")
+    }
+}
+
+/// Worker-deployment transport options applied outside `RunSpec`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DataTransportOptions {
+    proxy_url: Option<DataProxyUrl>,
+}
+
+impl DataTransportOptions {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { proxy_url: None }
+    }
+
+    #[must_use]
+    pub fn with_proxy(proxy_url: DataProxyUrl) -> Self {
+        Self {
+            proxy_url: Some(proxy_url),
+        }
+    }
+
+    #[must_use]
+    pub fn has_proxy(&self) -> bool {
+        self.proxy_url.is_some()
+    }
+
+    #[cfg(feature = "binance-usdm-data")]
+    pub(crate) fn proxy_url(&self) -> Option<&DataProxyUrl> {
+        self.proxy_url.as_ref()
+    }
+}
+
+impl std::fmt::Debug for DataTransportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataTransportOptions")
+            .field("has_proxy", &self.proxy_url.is_some())
+            .finish()
+    }
+}
+
 /// Constructs a Binance USD-M public data client config without starting a client or using a network.
 ///
 /// # Errors
 ///
 /// Returns an error if the requested route is unsupported, the canonical instrument is invalid,
 /// the required feature is absent, or the Nautilus config fails local validation.
-#[allow(clippy::needless_return)]
 pub fn build_data_client(spec: &DataClientSpec) -> Result<BuiltDataClient, BuilderError> {
+    build_data_client_with_transport(spec, &DataTransportOptions::new())
+}
+
+/// Constructs a Binance USD-M public data client config with explicit worker-deployment transport
+/// options (such as an HTTP/HTTPS `CONNECT` proxy) without starting a client or touching the network.
+///
+/// # Errors
+///
+/// Returns an error if the requested route is unsupported, the canonical instrument is invalid,
+/// the required feature is absent, or the Nautilus config fails local validation.
+#[allow(clippy::needless_return)]
+pub fn build_data_client_with_transport(
+    spec: &DataClientSpec,
+    #[allow(unused_variables)] transport: &DataTransportOptions,
+) -> Result<BuiltDataClient, BuilderError> {
     if spec.id.0.trim().is_empty() {
         return Err(BuilderError::Unsupported {
             path: "id",
@@ -151,6 +278,9 @@ pub fn build_data_client(spec: &DataClientSpec) -> Result<BuiltDataClient, Build
             environment: BinanceEnvironment::Live,
             api_key: None,
             api_secret: None,
+            proxy_url: transport
+                .proxy_url()
+                .map(|proxy| proxy.expose().to_owned().into()),
             instrument_provider: BinanceInstrumentProviderConfig {
                 load_all: false,
                 load_ids: Some(load_ids),

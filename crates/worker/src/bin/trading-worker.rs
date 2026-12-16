@@ -52,24 +52,67 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn parse_deployment_transport(
+    proxy_env: Option<String>,
+) -> Result<mountainsea_trading::DataTransportOptions, &'static str> {
+    match proxy_env {
+        None => Ok(mountainsea_trading::DataTransportOptions::new()),
+        Some(raw) if raw.trim().is_empty() => Ok(mountainsea_trading::DataTransportOptions::new()),
+        Some(raw) => {
+            let proxy = mountainsea_trading::DataProxyUrl::parse(raw).map_err(
+                |_| "invalid MOUNTAINSEA_DATA_PROXY_URL (expected http:// or https:// proxy URL)",
+            )?;
+            Ok(mountainsea_trading::DataTransportOptions::with_proxy(proxy))
+        }
+    }
+}
+
 fn run_paper(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
     let spec = mountainsea_core::config::parse_local_run_file_safe(&text)?;
     mountainsea_core::config::validate_static(&spec)?;
-    let prepared = mountainsea_worker::bootstrap::prepare_local_public_paper(spec)?;
+    let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
+    let prepared =
+        mountainsea_worker::bootstrap::prepare_local_public_paper_with_transport(spec, &transport)?;
+    if transport.has_proxy() {
+        eprintln!(
+            "Using explicit worker deployment data proxy from MOUNTAINSEA_DATA_PROXY_URL (value redacted)."
+        );
+    }
     eprintln!(
         "Starting explicit Paper/Sandbox smoke run: Binance public market data only; no credentials; no live execution."
     );
-    let runtime = mountainsea_nautilus::get_nautilus_runtime();
-    runtime.block_on(mountainsea_nautilus::run_paper_node(
-        prepared.into_registrations(),
-    ))?;
-    Ok(())
+    let outcome = prepared.into_prepared().run_blocking()?;
+    match outcome {
+        mountainsea_trading::PaperRunOutcome::Stopped { report } => {
+            eprintln!(
+                "Paper runtime stopped cleanly: phase={:?} data_clients={:?} ready_instruments={:?} first_market_data={}",
+                report.phase,
+                report.connected_data_clients,
+                report.ready_instruments,
+                report.first_market_data_observed
+            );
+            Ok(())
+        }
+        mountainsea_trading::PaperRunOutcome::StopIncomplete {
+            report,
+            finalization_completed,
+        } => Err(format!(
+            "Paper runtime shutdown incomplete: phase={:?} finalization_completed={finalization_completed}",
+            report.phase
+        )
+        .into()),
+        mountainsea_trading::PaperRunOutcome::Failed { failure, report } => Err(format!(
+            "Paper runtime failed: failure={failure:?} phase={:?}",
+            report.phase
+        )
+        .into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, parse_args};
+    use super::{Command, parse_args, parse_deployment_transport};
     use std::{ffi::OsString, path::PathBuf};
 
     fn args(values: &[&str]) -> Vec<OsString> {
@@ -97,5 +140,24 @@ mod tests {
         assert!(parse_args(args(&["live", "run.toml"])).is_err());
         assert!(parse_args(args(&["paper-run"])).is_err());
         assert!(parse_args(args(&["paper-run", "run.toml", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parses_optional_deployment_proxy_without_echoing_invalid_credentials() {
+        assert!(!parse_deployment_transport(None).unwrap().has_proxy());
+        assert!(
+            !parse_deployment_transport(Some("   ".into()))
+                .unwrap()
+                .has_proxy()
+        );
+        assert!(
+            parse_deployment_transport(Some("http://127.0.0.1:7897".into()))
+                .unwrap()
+                .has_proxy()
+        );
+        let err =
+            parse_deployment_transport(Some("socks5://user:TOP_SECRET@127.0.0.1:7897".into()))
+                .unwrap_err();
+        assert!(!err.contains("TOP_SECRET"));
     }
 }

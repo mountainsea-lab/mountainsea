@@ -11,13 +11,13 @@ workspace = true
 
 [features]
 default = []
-binance-usdm-data = ["dep:mountainsea-nautilus", "mountainsea-nautilus/binance-usdm-data"]
-paper-live-node = ["dep:mountainsea-nautilus", "binance-usdm-data", "mountainsea-nautilus/paper-live-node"]
+binance-usdm-data = ["dep:mountainsea-trading", "mountainsea-trading/binance-usdm-data"]
+paper-live-node = ["dep:mountainsea-trading", "binance-usdm-data", "mountainsea-trading/paper-live-node"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
 toml.workspace = true
-mountainsea-nautilus = { path = "../nautilus", default-features = false, optional = true, features = ["paper-live-node"] }
+mountainsea-trading = { path = "../trading", default-features = false, optional = true }
 thiserror.workspace = true
 zeroize = "1"
 

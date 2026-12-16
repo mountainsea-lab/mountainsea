@@ -10,7 +10,10 @@ use mountainsea_core::RunSpec;
 #[cfg(feature = "paper-live-node")]
 use mountainsea_core::SpecHash;
 #[cfg(feature = "paper-live-node")]
-use mountainsea_nautilus::{PaperNodeRegistrations, assemble_paper_node, build_paper_clients};
+use mountainsea_trading::{
+    DataTransportOptions, PaperNodeCoordinator, PaperNodeRegistrations, PaperOrchestrationError,
+    PreparedPaperRun, ShutdownConfig, prepare_local_public_paper_run, prepare_paper_run,
+};
 use std::time::Instant;
 
 #[cfg(feature = "paper-live-node")]
@@ -26,21 +29,49 @@ pub enum LocalPaperPrepareError {
 }
 
 #[cfg(feature = "paper-live-node")]
+impl From<PaperOrchestrationError> for LocalPaperPrepareError {
+    fn from(error: PaperOrchestrationError) -> Self {
+        match error {
+            PaperOrchestrationError::UnsupportedProfile => Self::UnsupportedProfile,
+            PaperOrchestrationError::CredentialsNotAllowed => Self::CredentialsNotAllowed,
+            PaperOrchestrationError::UnsupportedStrategy
+            | PaperOrchestrationError::StaticValidationFailed => Self::StaticValidationFailed,
+        }
+    }
+}
+
+#[cfg(feature = "paper-live-node")]
 pub struct LocalPaperBootstrap {
-    spec: RunSpec,
-    registrations: PaperNodeRegistrations,
+    prepared: PreparedPaperRun,
 }
 
 #[cfg(feature = "paper-live-node")]
 impl LocalPaperBootstrap {
     pub fn spec(&self) -> &RunSpec {
-        &self.spec
+        self.prepared.spec()
     }
     pub fn registrations(&self) -> &PaperNodeRegistrations {
-        &self.registrations
+        self.prepared.registrations()
     }
     pub fn into_registrations(self) -> PaperNodeRegistrations {
-        self.registrations
+        self.prepared.into_registrations()
+    }
+    pub fn into_prepared(self) -> PreparedPaperRun {
+        self.prepared
+    }
+    /// Builds a bounded Paper node coordinator exposing readiness and shutdown handles without
+    /// starting the node yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if LiveNode construction or smoke strategy registration fails.
+    pub fn into_coordinator(
+        self,
+        shutdown_config: ShutdownConfig,
+    ) -> Result<PaperNodeCoordinator, LocalPaperPrepareError> {
+        self.prepared
+            .into_coordinator(shutdown_config)
+            .map_err(LocalPaperPrepareError::from)
     }
 }
 
@@ -48,54 +79,40 @@ impl LocalPaperBootstrap {
 pub fn prepare_local_public_paper(
     spec: RunSpec,
 ) -> Result<LocalPaperBootstrap, LocalPaperPrepareError> {
-    if spec.kind != mountainsea_core::RunKind::Trading
-        || spec.trading_profile != mountainsea_core::TradingProfile::Paper
-        || spec.execution.mode != mountainsea_core::ExecutionMode::Sandbox
-    {
-        return Err(LocalPaperPrepareError::UnsupportedProfile);
-    }
-    if spec.data_clients.iter().any(|client| {
-        client.venue != mountainsea_core::Venue::Binance
-            || client.product != mountainsea_core::Product::UsdM
-            || client.environment != mountainsea_core::DataEnvironment::Live
-            || client.market_data_profile != mountainsea_core::MarketDataProfile::PublicStream
-            || client.credential_ref.is_some()
-    }) {
-        return Err(LocalPaperPrepareError::CredentialsNotAllowed);
-    }
-    if spec.strategy.key != "smoke.exec-tester" || spec.strategy.version != "1.0.0" {
-        return Err(LocalPaperPrepareError::StaticValidationFailed);
-    }
-    let clients =
-        build_paper_clients(&spec).map_err(|_| LocalPaperPrepareError::StaticValidationFailed)?;
-    let registrations =
-        assemble_paper_node(clients).map_err(|_| LocalPaperPrepareError::StaticValidationFailed)?;
-    Ok(LocalPaperBootstrap {
-        spec,
-        registrations,
-    })
+    prepare_local_public_paper_with_transport(spec, &DataTransportOptions::new())
+}
+
+#[cfg(feature = "paper-live-node")]
+pub fn prepare_local_public_paper_with_transport(
+    spec: RunSpec,
+    transport: &DataTransportOptions,
+) -> Result<LocalPaperBootstrap, LocalPaperPrepareError> {
+    let prepared = prepare_local_public_paper_run(spec, transport)?;
+    Ok(LocalPaperBootstrap { prepared })
 }
 
 #[cfg(feature = "paper-live-node")]
 pub struct PaperWorkerBootstrap {
-    spec: RunSpec,
+    prepared: PreparedPaperRun,
     generation: u64,
     spec_hash: mountainsea_core::SpecHash,
-    registrations: PaperNodeRegistrations,
     _preflight: crate::secrets::PaperPreflight,
 }
 
 #[cfg(feature = "paper-live-node")]
 impl PaperWorkerBootstrap {
     pub fn spec(&self) -> &RunSpec {
-        &self.spec
+        self.prepared.spec()
     }
     pub fn registrations(&self) -> &PaperNodeRegistrations {
-        &self.registrations
+        self.prepared.registrations()
     }
 
     pub fn into_registrations(self) -> PaperNodeRegistrations {
-        self.registrations
+        self.prepared.into_registrations()
+    }
+    pub fn into_prepared(self) -> PreparedPaperRun {
+        self.prepared
     }
     pub fn role(&self) -> WorkerRole {
         WorkerRole::Trading
@@ -133,14 +150,12 @@ pub fn prepare_paper_worker(
         provider,
     )?;
     let spec = preflight.spec().clone();
-    let clients = build_paper_clients(&spec).map_err(|_| SecretError::StaticValidationFailed)?;
-    let registrations =
-        assemble_paper_node(clients).map_err(|_| SecretError::StaticValidationFailed)?;
+    let prepared = prepare_paper_run(spec, &DataTransportOptions::new())
+        .map_err(|_| SecretError::StaticValidationFailed)?;
     Ok(PaperWorkerBootstrap {
-        spec,
+        prepared,
         generation,
         spec_hash,
-        registrations,
         _preflight: preflight,
     })
 }
