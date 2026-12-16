@@ -6,6 +6,7 @@ use mountainsea_backtest::{
     BacktestOrchestrationError, BacktestReportDiff, BacktestReportV1, diff_backtest_reports,
     format_spec_hash_hex, validate_backtest_spec,
 };
+use mountainsea_control::ControlError;
 use mountainsea_core::{
     DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunSpec, Venue,
     config::{
@@ -16,8 +17,17 @@ use mountainsea_core::{
 use mountainsea_nautilus::{Capability, CapabilitySet, compiled_capabilities};
 use thiserror::Error;
 
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+pub mod control;
+pub use control::{
+    DEFAULT_CONTROL_STATE_DIR, format_audit_text, format_outbox_text, format_run_list_text,
+    format_run_record_text, format_stop_result_text, format_submit_result_text, get_run_status,
+    list_control_audit, list_control_outbox, list_control_runs, record_backtest_report_file,
+    record_worker_state_transition, request_stop_run, submit_backtest_run_file,
+    submit_paper_run_file,
+};
+
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationReport {
@@ -64,8 +74,10 @@ pub enum CliError {
     UnsupportedConfiguration,
     #[error("invalid backtest report artifact: {reason}")]
     InvalidReport { reason: String },
+    #[error("control plane error: {0}")]
+    Control(#[from] ControlError),
     #[error(
-        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|diff-reports> ..."
+        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|diff-reports|control> ..."
     )]
     InvalidArguments,
 }
@@ -181,7 +193,7 @@ pub fn diff_report_files(
     Ok((diff, markdown))
 }
 
-fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, CliError> {
+pub(crate) fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, CliError> {
     let metadata = fs::metadata(path).map_err(|error| CliError::ConfigRead {
         kind: classify_io_error(&error),
     })?;
@@ -283,7 +295,7 @@ fn report_for(spec: &RunSpec, capabilities: &CapabilitySet) -> ValidationReport 
     }
 }
 
-fn find_toml_syntax_location(text: &str) -> (usize, usize) {
+pub(crate) fn find_toml_syntax_location(text: &str) -> (usize, usize) {
     let offset = toml::from_str::<toml::Value>(text)
         .err()
         .and_then(|error| error.span())

@@ -1,8 +1,15 @@
-use std::process::ExitCode;
+use std::{path::PathBuf, process::ExitCode};
 
 use mountainsea_cli::{
-    CliError, diff_report_files, render_report_summary_file, validate_backtest_file, validate_file,
+    CliError, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text, format_outbox_text,
+    format_run_list_text, format_run_record_text, format_stop_result_text,
+    format_submit_result_text, get_run_status, list_control_audit, list_control_outbox,
+    list_control_runs, record_backtest_report_file, record_worker_state_transition,
+    render_report_summary_file, request_stop_run, submit_backtest_run_file, submit_paper_run_file,
+    validate_backtest_file, validate_file,
 };
+use mountainsea_control::WorkerStopPolicyV1;
+use mountainsea_core::RunState;
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -50,9 +57,394 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
             let (_diff, markdown) = diff_report_files(baseline.as_ref(), candidate.as_ref())?;
             Ok(markdown)
         }
-        [command] if command == "--help" || command == "-h" => Ok(
-            "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\nPerforms local offline validation and report inspection only.".into(),
-        ),
+        [command, rest @ ..] if command == "control" => run_control(rest),
+        [command] if command == "--help" || command == "-h" => Ok(main_help().into()),
         _ => Err(CliError::InvalidArguments),
     }
+}
+
+fn main_help() -> &'static str {
+    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli control <submit-paper|submit-backtest|stop|record-state|record-backtest-report|status|list|outbox|audit> ...\nPerforms local offline validation, report inspection, and local control-plane state management."
+}
+
+fn control_help() -> &'static str {
+    "Usage:\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control list [--state-dir <dir>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir>] [--json]"
+}
+
+fn run_control(args: &[String]) -> Result<String, CliError> {
+    let Some((subcommand, rest)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    match subcommand.as_str() {
+        "--help" | "-h" => Ok(control_help().into()),
+        "submit-paper" => run_submit(rest, false),
+        "submit-backtest" => run_submit(rest, true),
+        "stop" => run_stop(rest),
+        "record-state" => run_record_state(rest),
+        "record-backtest-report" => run_record_backtest_report(rest),
+        "status" => run_status(rest),
+        "list" => run_list(rest),
+        "outbox" => run_outbox(rest),
+        "audit" => run_audit(rest),
+        _ => Err(CliError::InvalidArguments),
+    }
+}
+
+fn run_submit(args: &[String], is_backtest: bool) -> Result<String, CliError> {
+    let Some((spec_path, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut idempotency_key: Option<String> = None;
+    let mut generation: u64 = 0;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+            }
+            "--idempotency-key" => {
+                idempotency_key = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--generation" => {
+                generation = next_flag_value(flags, &mut i)?
+                    .parse::<u64>()
+                    .map_err(|_| CliError::InvalidArguments)?;
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
+    let result = if is_backtest {
+        submit_backtest_run_file(&state_dir, spec_path.as_ref(), idempotency_key, generation)?
+    } else {
+        submit_paper_run_file(&state_dir, spec_path.as_ref(), idempotency_key, generation)?
+    };
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": result.accepted.run_id.0,
+            "generation": result.accepted.generation,
+            "replayed": result.replayed,
+            "command_id": result.command_id,
+            "spec_hash_hex": result.spec_hash_hex,
+            "record": result.record,
+            "outbox_entry": result.outbox_entry,
+        })))
+    } else {
+        Ok(format_submit_result_text(&result))
+    }
+}
+
+fn run_stop(args: &[String]) -> Result<String, CliError> {
+    let Some((run_id, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut idempotency_key: Option<String> = None;
+    let mut generation: Option<u64> = None;
+    let mut stop_policy = WorkerStopPolicyV1::Graceful;
+    let mut reason: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+            }
+            "--idempotency-key" => {
+                idempotency_key = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--generation" => {
+                generation = Some(
+                    next_flag_value(flags, &mut i)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments)?,
+                );
+            }
+            "--policy" => {
+                stop_policy = match next_flag_value(flags, &mut i)? {
+                    "graceful" => WorkerStopPolicyV1::Graceful,
+                    "immediate" => WorkerStopPolicyV1::Immediate,
+                    _ => return Err(CliError::InvalidArguments),
+                };
+            }
+            "--reason" => {
+                reason = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
+    let expected_generation = generation.ok_or(CliError::InvalidArguments)?;
+    let accepted = request_stop_run(
+        &state_dir,
+        run_id,
+        expected_generation,
+        idempotency_key,
+        stop_policy,
+        reason,
+    )?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": accepted.run_id.0,
+            "generation": accepted.generation,
+            "replayed": accepted.replayed,
+            "command_id": accepted.command_id,
+            "record": accepted.record,
+        })))
+    } else {
+        Ok(format_stop_result_text(&accepted))
+    }
+}
+
+fn run_record_state(args: &[String]) -> Result<String, CliError> {
+    let Some((run_id, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut generation: Option<u64> = None;
+    let mut state: Option<RunState> = None;
+    let mut spec_hash: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+            }
+            "--generation" => {
+                generation = Some(
+                    next_flag_value(flags, &mut i)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments)?,
+                );
+            }
+            "--state" => {
+                let raw = next_flag_value(flags, &mut i)?;
+                state = Some(RunState::parse_label(raw).ok_or(CliError::InvalidArguments)?);
+            }
+            "--spec-hash" => {
+                spec_hash = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--reason" => {
+                reason = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let generation = generation.ok_or(CliError::InvalidArguments)?;
+    let next_state = state.ok_or(CliError::InvalidArguments)?;
+    let record = record_worker_state_transition(
+        &state_dir,
+        run_id,
+        generation,
+        next_state,
+        spec_hash.as_deref(),
+        reason,
+    )?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&record))
+    } else {
+        Ok(format_run_record_text(&record))
+    }
+}
+
+fn run_record_backtest_report(args: &[String]) -> Result<String, CliError> {
+    let Some((report_path, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut generation: Option<u64> = None;
+    let mut fills_csv_path: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+            }
+            "--generation" => {
+                generation = Some(
+                    next_flag_value(flags, &mut i)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments)?,
+                );
+            }
+            "--fills-csv" => {
+                fills_csv_path = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let generation = generation.ok_or(CliError::InvalidArguments)?;
+    let record = record_backtest_report_file(
+        &state_dir,
+        report_path.as_ref(),
+        generation,
+        fills_csv_path.as_deref(),
+    )?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&record))
+    } else {
+        Ok(format_run_record_text(&record))
+    }
+}
+
+fn run_status(args: &[String]) -> Result<String, CliError> {
+    let Some((run_id, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut as_json = false;
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+    let record = get_run_status(&state_dir, run_id)?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&record))
+    } else {
+        Ok(format_run_record_text(&record))
+    }
+}
+
+fn run_list(args: &[String]) -> Result<String, CliError> {
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(args, &mut i)?);
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+    let runs = list_control_runs(&state_dir)?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&runs))
+    } else {
+        Ok(format_run_list_text(&runs))
+    }
+}
+
+fn run_outbox(args: &[String]) -> Result<String, CliError> {
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut run_id: Option<String> = None;
+    let mut pending_only = true;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(args, &mut i)?);
+            }
+            "--run-id" => {
+                run_id = Some(next_flag_value(args, &mut i)?.to_owned());
+            }
+            "--all" => {
+                pending_only = false;
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+    let entries = list_control_outbox(&state_dir, run_id.as_deref(), pending_only)?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&entries))
+    } else {
+        Ok(format_outbox_text(&entries))
+    }
+}
+
+fn run_audit(args: &[String]) -> Result<String, CliError> {
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut run_id: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(args, &mut i)?);
+            }
+            "--run-id" => {
+                run_id = Some(next_flag_value(args, &mut i)?.to_owned());
+            }
+            "--limit" => {
+                limit = Some(
+                    next_flag_value(args, &mut i)?
+                        .parse::<usize>()
+                        .map_err(|_| CliError::InvalidArguments)?,
+                );
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+    let events = list_control_audit(&state_dir, run_id.as_deref(), limit)?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&events))
+    } else {
+        Ok(format_audit_text(&events))
+    }
+}
+
+fn next_flag_value<'a>(flags: &'a [String], index: &mut usize) -> Result<&'a str, CliError> {
+    *index += 1;
+    flags
+        .get(*index)
+        .map(String::as_str)
+        .ok_or(CliError::InvalidArguments)
+}
+
+fn render_json_result(result: Result<String, serde_json::Error>) -> Result<String, CliError> {
+    result.map_err(|_| CliError::InvalidReport {
+        reason: "failed to render JSON output".into(),
+    })
 }

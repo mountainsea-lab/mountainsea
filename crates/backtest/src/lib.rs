@@ -326,12 +326,7 @@ pub fn validate_backtest_spec(spec: &BacktestRunSpec) -> Result<(), BacktestOrch
 /// Formats a 32-byte [`SpecHash`] as lowercase 64-char hex.
 #[must_use]
 pub fn format_spec_hash_hex(hash: SpecHash) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in hash.0 {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    hash.to_hex()
 }
 
 #[cfg(feature = "backtest-engine")]

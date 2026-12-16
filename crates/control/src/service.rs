@@ -1,0 +1,1984 @@
+//! Local control-plane orchestrator implementing idempotent submission,
+//! generation fencing, worker command outbox dispatch, state projection, and audit logging.
+
+use std::{
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use mountainsea_core::{
+    BacktestRunSpec, RunId, RunKind, RunState, SpecHash, TradingProfile,
+    config::{
+        canonical_backtest_spec_hash, canonical_spec_hash, validate_backtest_static,
+        validate_static,
+    },
+};
+
+use crate::{
+    ControlError, RunControl, StartRunAccepted, StartRunCommand,
+    audit::{
+        AuditEventDraft, AuditEventKind, AuditEventV1, AuditLog, AuditQuery, InMemoryAuditLog,
+        JsonlAuditLog,
+    },
+    store::{
+        BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
+        CommandOutboxEntry, ControlStateSnapshot, DesiredRunState, IdempotencyEntry,
+        IdempotencyOperation, InMemoryRunStore, JsonFileRunStore, OutboxCommandStatus,
+        OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
+    },
+    wire::{
+        ApiSubmitRunRequestV1, WORKER_PROTOCOL_VERSION_V1, WorkerCommandEnvelopeV1,
+        WorkerCommandV1, WorkerRunSpecV1, WorkerStopPolicyV1, map_api_submit_request_v1,
+        map_worker_command_envelope_v1,
+    },
+};
+
+pub const DEFAULT_COMMAND_TTL_MS: u64 = 300_000;
+const MAX_DETAIL_CHARS: usize = 256;
+
+/// Monotonic wall-clock port for control-plane timestamps and command deadlines.
+pub trait Clock: Send + Sync {
+    fn now_unix_ms(&self) -> u64;
+}
+
+/// System wall-clock implementation backed by [`SystemTime::now`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+            })
+    }
+}
+
+/// Deterministic clock for tests.
+#[derive(Debug)]
+pub struct FixedClock {
+    now_ms: AtomicU64,
+}
+
+impl FixedClock {
+    #[must_use]
+    pub const fn new(now_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) -> u64 {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
+    }
+}
+
+impl Clock for FixedClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitBacktestCommand {
+    pub idempotency_key: String,
+    pub generation: u64,
+    pub spec: BacktestRunSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitRunResult {
+    pub accepted: StartRunAccepted,
+    pub replayed: bool,
+    pub spec_hash: SpecHash,
+    pub spec_hash_hex: String,
+    pub command_id: String,
+    pub record: RunRecord,
+    pub outbox_entry: CommandOutboxEntry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopRunCommand {
+    pub idempotency_key: String,
+    pub run_id: RunId,
+    pub expected_generation: u64,
+    pub stop_policy: WorkerStopPolicyV1,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopRunAccepted {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub replayed: bool,
+    pub command_id: Option<String>,
+    pub record: RunRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerStateProjection {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub next_state: RunState,
+    pub detail: Option<String>,
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BacktestOutcomeProjection {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub canonical_result_digest: String,
+    pub report_path: Option<String>,
+    pub fills_csv_path: Option<String>,
+    pub quotes_processed: usize,
+    pub total_orders: usize,
+    pub fills_observed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaperOutcomeProjection {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub final_state: RunState,
+    pub connected_data_clients: Vec<String>,
+    pub ready_instruments: Vec<String>,
+    pub first_market_data_observed: bool,
+    pub finalization_completed: Option<bool>,
+    pub failure_reason: Option<String>,
+}
+
+/// Local control-plane orchestrator coordinating durable run records, idempotency,
+/// generation fencing, worker command outbox dispatch, and append-only auditing.
+pub struct LocalRunControl<S, A, C = SystemClock> {
+    store: S,
+    audit: A,
+    clock: C,
+    command_ttl_ms: u64,
+    coordination_lock: Mutex<()>,
+}
+
+impl LocalRunControl<InMemoryRunStore, InMemoryAuditLog, SystemClock> {
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::new(
+            InMemoryRunStore::new(),
+            InMemoryAuditLog::new(),
+            SystemClock,
+        )
+    }
+}
+
+impl LocalRunControl<JsonFileRunStore, JsonlAuditLog, SystemClock> {
+    #[must_use]
+    pub fn in_state_dir(state_dir: impl AsRef<Path>) -> Self {
+        let dir = state_dir.as_ref();
+        Self::new(
+            JsonFileRunStore::in_state_dir(dir),
+            JsonlAuditLog::in_state_dir(dir),
+            SystemClock,
+        )
+    }
+}
+
+impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
+    #[must_use]
+    pub fn new(store: S, audit: A, clock: C) -> Self {
+        Self {
+            store,
+            audit,
+            clock,
+            command_ttl_ms: DEFAULT_COMMAND_TTL_MS,
+            coordination_lock: Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_command_ttl_ms(mut self, command_ttl_ms: u64) -> Self {
+        self.command_ttl_ms = command_ttl_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    #[must_use]
+    pub fn audit_log(&self) -> &A {
+        &self.audit
+    }
+
+    /// Validates an API v1 submission request and persists/dispatches it idempotently.
+    pub fn submit_api_request_v1(
+        &self,
+        request: ApiSubmitRunRequestV1,
+        authorization_refs: Vec<String>,
+    ) -> Result<SubmitRunResult, ControlError> {
+        let validated = map_api_submit_request_v1(request)?;
+        self.submit_paper_run(validated.into_start_command(0), authorization_refs)
+    }
+
+    /// Persists a Paper run submission, assigns or checks generation fencing,
+    /// enqueues a validated [`WorkerCommandEnvelopeV1`], and appends audit events.
+    pub fn submit_paper_run(
+        &self,
+        command: StartRunCommand,
+        authorization_refs: Vec<String>,
+    ) -> Result<SubmitRunResult, ControlError> {
+        let idempotency_key = validate_idempotency_key(command.idempotency_key)?;
+        validate_static(&command.spec)?;
+        if command.spec.trading_profile != TradingProfile::Paper
+            || command.spec.kind != RunKind::Trading
+        {
+            return Err(ControlError::Rejected(
+                "only Paper trading runs are permitted by control plane v1".into(),
+            ));
+        }
+        let spec_hash = canonical_spec_hash(&command.spec);
+        let spec_hash_hex = spec_hash.to_hex();
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        if let Some(existing_idem) = snapshot.idempotency_index.get(&idempotency_key).cloned() {
+            let matches = existing_idem.operation == IdempotencyOperation::StartPaperRun
+                && existing_idem.run_id == command.spec.run_id
+                && existing_idem.spec_hash == spec_hash
+                && (command.generation == 0 || command.generation == existing_idem.generation);
+            if !matches {
+                self.append_rejection(
+                    now_ms,
+                    &command.spec.run_id.0,
+                    command.generation,
+                    Some(&spec_hash_hex),
+                    None,
+                    "idempotency key conflict on paper run submission",
+                )?;
+                return Err(ControlError::IdempotencyConflict {
+                    run_id: command.spec.run_id.0,
+                });
+            }
+            let record = snapshot
+                .runs
+                .get(&existing_idem.run_id.0)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::Storage("idempotency index references missing run record".into())
+                })?;
+            let command_id = existing_idem.command_id.ok_or_else(|| {
+                ControlError::Storage("start idempotency entry missing command_id".into())
+            })?;
+            let outbox_entry = snapshot
+                .outbox
+                .iter()
+                .find(|entry| entry.command_id == command_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::Storage("start idempotency entry missing outbox command".into())
+                })?;
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunSubmissionReplayed,
+                run_id: record.run_id.0.clone(),
+                generation: existing_idem.generation,
+                spec_hash_hex: Some(spec_hash_hex.clone()),
+                command_id: Some(command_id.clone()),
+                from_state: Some(record.observed_state),
+                to_state: Some(record.observed_state),
+                detail: "replayed idempotent paper run submission".into(),
+            })?;
+            return Ok(SubmitRunResult {
+                accepted: StartRunAccepted {
+                    run_id: existing_idem.run_id,
+                    generation: existing_idem.generation,
+                },
+                replayed: true,
+                spec_hash,
+                spec_hash_hex,
+                command_id,
+                record,
+                outbox_entry,
+            });
+        }
+
+        let generation = match resolve_new_generation(
+            snapshot.runs.get(&command.spec.run_id.0),
+            command.generation,
+            &command.spec.run_id.0,
+        ) {
+            Ok(assigned) => assigned,
+            Err(error) => {
+                self.append_rejection(
+                    now_ms,
+                    &command.spec.run_id.0,
+                    command.generation,
+                    Some(&spec_hash_hex),
+                    None,
+                    "paper run submission rejected by active-run or generation fence",
+                )?;
+                return Err(error);
+            }
+        };
+
+        let command_id = allocate_command_id(&mut snapshot, "paper-start");
+        let run_spec_wire = WorkerRunSpecV1::from_run_spec(&command.spec)?;
+        let envelope = WorkerCommandEnvelopeV1 {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            command_id: command_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+            run_id: command.spec.run_id.0.clone(),
+            generation,
+            expires_at_unix_ms: now_ms.saturating_add(self.command_ttl_ms),
+            spec_hash,
+            command: WorkerCommandV1::StartPaperRun {
+                run_spec: run_spec_wire,
+                authorization_refs,
+            },
+        };
+        // Enforce v1 worker wire contract before persisting to outbox.
+        map_worker_command_envelope_v1(envelope.clone())?;
+
+        let outbox_entry = CommandOutboxEntry {
+            command_id: command_id.clone(),
+            run_id: command.spec.run_id.clone(),
+            generation,
+            idempotency_key: idempotency_key.clone(),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            status: OutboxCommandStatus::Pending,
+            payload: OutboxPayload::PaperWorker(Box::new(envelope)),
+        };
+
+        let record = RunRecord {
+            run_id: command.spec.run_id.clone(),
+            kind: command.spec.kind,
+            trading_profile: command.spec.trading_profile,
+            generation,
+            spec_hash,
+            spec_hash_hex: spec_hash_hex.clone(),
+            strategy_key: command.spec.strategy.key.clone(),
+            strategy_version: command.spec.strategy.version.clone(),
+            desired_state: DesiredRunState::Running,
+            observed_state: RunState::Queued,
+            spec: StoredRunSpec::Paper(Box::new(command.spec)),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            last_command_id: Some(command_id.clone()),
+            stop_policy: None,
+            failure_reason: None,
+            backtest_outcome: None,
+            paper_outcome: None,
+        };
+
+        snapshot
+            .runs
+            .insert(record.run_id.0.clone(), record.clone());
+        snapshot.idempotency_index.insert(
+            idempotency_key.clone(),
+            IdempotencyEntry {
+                idempotency_key,
+                operation: IdempotencyOperation::StartPaperRun,
+                run_id: record.run_id.clone(),
+                generation,
+                spec_hash,
+                command_id: Some(command_id.clone()),
+                recorded_at_unix_ms: now_ms,
+            },
+        );
+        snapshot.outbox.push(outbox_entry.clone());
+
+        self.store.save_snapshot(&snapshot)?;
+
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::RunSubmitted,
+            run_id: record.run_id.0.clone(),
+            generation,
+            spec_hash_hex: Some(spec_hash_hex.clone()),
+            command_id: Some(command_id.clone()),
+            from_state: None,
+            to_state: Some(RunState::Queued),
+            detail: format!(
+                "paper run submitted for strategy {}@{}",
+                record.strategy_key, record.strategy_version
+            ),
+        })?;
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::WorkerCommandIssued,
+            run_id: record.run_id.0.clone(),
+            generation,
+            spec_hash_hex: Some(spec_hash_hex.clone()),
+            command_id: Some(command_id.clone()),
+            from_state: Some(RunState::Queued),
+            to_state: Some(RunState::Queued),
+            detail: "issued fenced StartPaperRun worker command".into(),
+        })?;
+
+        Ok(SubmitRunResult {
+            accepted: StartRunAccepted {
+                run_id: record.run_id.clone(),
+                generation,
+            },
+            replayed: false,
+            spec_hash,
+            spec_hash_hex,
+            command_id,
+            record,
+            outbox_entry,
+        })
+    }
+
+    /// Persists an offline Backtest run submission, assigns or checks generation fencing,
+    /// enqueues a fenced [`BacktestJobCommandV1`], and appends audit events.
+    pub fn submit_backtest_run(
+        &self,
+        command: SubmitBacktestCommand,
+    ) -> Result<SubmitRunResult, ControlError> {
+        let idempotency_key = validate_idempotency_key(command.idempotency_key)?;
+        validate_backtest_static(&command.spec)?;
+        let spec_hash = canonical_backtest_spec_hash(&command.spec);
+        let spec_hash_hex = spec_hash.to_hex();
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        if let Some(existing_idem) = snapshot.idempotency_index.get(&idempotency_key).cloned() {
+            let matches = existing_idem.operation == IdempotencyOperation::StartBacktestRun
+                && existing_idem.run_id == command.spec.run_id
+                && existing_idem.spec_hash == spec_hash
+                && (command.generation == 0 || command.generation == existing_idem.generation);
+            if !matches {
+                self.append_rejection(
+                    now_ms,
+                    &command.spec.run_id.0,
+                    command.generation,
+                    Some(&spec_hash_hex),
+                    None,
+                    "idempotency key conflict on backtest run submission",
+                )?;
+                return Err(ControlError::IdempotencyConflict {
+                    run_id: command.spec.run_id.0,
+                });
+            }
+            let record = snapshot
+                .runs
+                .get(&existing_idem.run_id.0)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::Storage("idempotency index references missing run record".into())
+                })?;
+            let command_id = existing_idem.command_id.ok_or_else(|| {
+                ControlError::Storage("backtest start idempotency entry missing command_id".into())
+            })?;
+            let outbox_entry = snapshot
+                .outbox
+                .iter()
+                .find(|entry| entry.command_id == command_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::Storage(
+                        "backtest idempotency entry missing outbox command".into(),
+                    )
+                })?;
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunSubmissionReplayed,
+                run_id: record.run_id.0.clone(),
+                generation: existing_idem.generation,
+                spec_hash_hex: Some(spec_hash_hex.clone()),
+                command_id: Some(command_id.clone()),
+                from_state: Some(record.observed_state),
+                to_state: Some(record.observed_state),
+                detail: "replayed idempotent backtest run submission".into(),
+            })?;
+            return Ok(SubmitRunResult {
+                accepted: StartRunAccepted {
+                    run_id: existing_idem.run_id,
+                    generation: existing_idem.generation,
+                },
+                replayed: true,
+                spec_hash,
+                spec_hash_hex,
+                command_id,
+                record,
+                outbox_entry,
+            });
+        }
+
+        let generation = match resolve_new_generation(
+            snapshot.runs.get(&command.spec.run_id.0),
+            command.generation,
+            &command.spec.run_id.0,
+        ) {
+            Ok(assigned) => assigned,
+            Err(error) => {
+                self.append_rejection(
+                    now_ms,
+                    &command.spec.run_id.0,
+                    command.generation,
+                    Some(&spec_hash_hex),
+                    None,
+                    "backtest run submission rejected by active-run or generation fence",
+                )?;
+                return Err(error);
+            }
+        };
+
+        let command_id = allocate_command_id(&mut snapshot, "backtest-start");
+        let job = BacktestJobCommandV1 {
+            protocol_version: BACKTEST_PROTOCOL_VERSION_V1,
+            command_id: command_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+            run_id: command.spec.run_id.0.clone(),
+            generation,
+            expires_at_unix_ms: now_ms.saturating_add(self.command_ttl_ms),
+            spec_hash,
+            strategy_key: command.spec.strategy.key.clone(),
+            strategy_version: command.spec.strategy.version.clone(),
+            instrument_id: command.spec.instrument.id.0.clone(),
+            data_path: command.spec.data.path.clone(),
+        };
+        let outbox_entry = CommandOutboxEntry {
+            command_id: command_id.clone(),
+            run_id: command.spec.run_id.clone(),
+            generation,
+            idempotency_key: idempotency_key.clone(),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            status: OutboxCommandStatus::Pending,
+            payload: OutboxPayload::BacktestJob(Box::new(job)),
+        };
+
+        let record = RunRecord {
+            run_id: command.spec.run_id.clone(),
+            kind: RunKind::Backtest,
+            trading_profile: TradingProfile::Backtest,
+            generation,
+            spec_hash,
+            spec_hash_hex: spec_hash_hex.clone(),
+            strategy_key: command.spec.strategy.key.clone(),
+            strategy_version: command.spec.strategy.version.clone(),
+            desired_state: DesiredRunState::Running,
+            observed_state: RunState::Queued,
+            spec: StoredRunSpec::Backtest(Box::new(command.spec)),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            last_command_id: Some(command_id.clone()),
+            stop_policy: None,
+            failure_reason: None,
+            backtest_outcome: None,
+            paper_outcome: None,
+        };
+
+        snapshot
+            .runs
+            .insert(record.run_id.0.clone(), record.clone());
+        snapshot.idempotency_index.insert(
+            idempotency_key.clone(),
+            IdempotencyEntry {
+                idempotency_key,
+                operation: IdempotencyOperation::StartBacktestRun,
+                run_id: record.run_id.clone(),
+                generation,
+                spec_hash,
+                command_id: Some(command_id.clone()),
+                recorded_at_unix_ms: now_ms,
+            },
+        );
+        snapshot.outbox.push(outbox_entry.clone());
+
+        self.store.save_snapshot(&snapshot)?;
+
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::RunSubmitted,
+            run_id: record.run_id.0.clone(),
+            generation,
+            spec_hash_hex: Some(spec_hash_hex.clone()),
+            command_id: Some(command_id.clone()),
+            from_state: None,
+            to_state: Some(RunState::Queued),
+            detail: format!(
+                "backtest run submitted for strategy {}@{}",
+                record.strategy_key, record.strategy_version
+            ),
+        })?;
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::WorkerCommandIssued,
+            run_id: record.run_id.0.clone(),
+            generation,
+            spec_hash_hex: Some(spec_hash_hex.clone()),
+            command_id: Some(command_id.clone()),
+            from_state: Some(RunState::Queued),
+            to_state: Some(RunState::Queued),
+            detail: "issued fenced BacktestJob worker command".into(),
+        })?;
+
+        Ok(SubmitRunResult {
+            accepted: StartRunAccepted {
+                run_id: record.run_id.clone(),
+                generation,
+            },
+            replayed: false,
+            spec_hash,
+            spec_hash_hex,
+            command_id,
+            record,
+            outbox_entry,
+        })
+    }
+
+    /// Requests a fenced stop on an active run, persisting desired state, transitioning
+    /// observed state to `StopRequested` when applicable, and enqueueing a `StopRun` envelope.
+    pub fn request_stop(&self, command: StopRunCommand) -> Result<StopRunAccepted, ControlError> {
+        let idempotency_key = validate_idempotency_key(command.idempotency_key)?;
+        if command.run_id.0.trim().is_empty() {
+            return Err(ControlError::Rejected("run_id must not be empty".into()));
+        }
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        if let Some(existing_idem) = snapshot.idempotency_index.get(&idempotency_key).cloned() {
+            let matches = existing_idem.operation == IdempotencyOperation::StopRun
+                && existing_idem.run_id == command.run_id
+                && existing_idem.generation == command.expected_generation;
+            if !matches {
+                self.append_rejection(
+                    now_ms,
+                    &command.run_id.0,
+                    command.expected_generation,
+                    None,
+                    None,
+                    "idempotency key conflict on stop request",
+                )?;
+                return Err(ControlError::IdempotencyConflict {
+                    run_id: command.run_id.0,
+                });
+            }
+            let record = snapshot
+                .runs
+                .get(&command.run_id.0)
+                .cloned()
+                .ok_or_else(|| ControlError::RunNotFound {
+                    run_id: command.run_id.0.clone(),
+                })?;
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::StopRequestReplayed,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: existing_idem.command_id.clone(),
+                from_state: Some(record.observed_state),
+                to_state: Some(record.observed_state),
+                detail: "replayed idempotent stop request".into(),
+            })?;
+            return Ok(StopRunAccepted {
+                run_id: record.run_id.clone(),
+                generation: existing_idem.generation,
+                replayed: true,
+                command_id: existing_idem.command_id,
+                record,
+            });
+        }
+
+        let Some(existing_record) = snapshot.runs.get(&command.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: command.run_id.0,
+            });
+        };
+        if command.expected_generation != existing_record.generation {
+            self.append_rejection(
+                now_ms,
+                &existing_record.run_id.0,
+                command.expected_generation,
+                Some(&existing_record.spec_hash_hex),
+                None,
+                "stale generation on stop request",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing_record.run_id.0,
+                expected: existing_record.generation,
+                got: command.expected_generation,
+            });
+        }
+        if existing_record.observed_state.is_terminal() {
+            self.append_rejection(
+                now_ms,
+                &existing_record.run_id.0,
+                existing_record.generation,
+                Some(&existing_record.spec_hash_hex),
+                None,
+                "stop request rejected for terminal run",
+            )?;
+            return Err(ControlError::InvalidStateTransition {
+                run_id: existing_record.run_id.0,
+                from: existing_record.observed_state,
+                to: RunState::StopRequested,
+            });
+        }
+
+        let previous_state = existing_record.observed_state;
+        let next_state = match previous_state {
+            RunState::StopRequested | RunState::Draining => previous_state,
+            other => other.transition(RunState::StopRequested).map_err(|_| {
+                ControlError::InvalidStateTransition {
+                    run_id: existing_record.run_id.0.clone(),
+                    from: previous_state,
+                    to: RunState::StopRequested,
+                }
+            })?,
+        };
+
+        let mut command_id = None;
+        if existing_record.kind == RunKind::Trading {
+            let stop_cmd_id = allocate_command_id(&mut snapshot, "paper-stop");
+            let envelope = WorkerCommandEnvelopeV1 {
+                protocol_version: WORKER_PROTOCOL_VERSION_V1,
+                command_id: stop_cmd_id.clone(),
+                idempotency_key: idempotency_key.clone(),
+                run_id: existing_record.run_id.0.clone(),
+                generation: existing_record.generation,
+                expires_at_unix_ms: now_ms.saturating_add(self.command_ttl_ms),
+                spec_hash: existing_record.spec_hash,
+                command: WorkerCommandV1::StopRun {
+                    stop_policy: command.stop_policy,
+                },
+            };
+            map_worker_command_envelope_v1(envelope.clone())?;
+            snapshot.outbox.push(CommandOutboxEntry {
+                command_id: stop_cmd_id.clone(),
+                run_id: existing_record.run_id.clone(),
+                generation: existing_record.generation,
+                idempotency_key: idempotency_key.clone(),
+                created_at_unix_ms: now_ms,
+                updated_at_unix_ms: now_ms,
+                status: OutboxCommandStatus::Pending,
+                payload: OutboxPayload::PaperWorker(Box::new(envelope)),
+            });
+            command_id = Some(stop_cmd_id);
+        }
+
+        let mut updated_record = existing_record;
+        updated_record.desired_state = DesiredRunState::Stopped;
+        updated_record.observed_state = next_state;
+        updated_record.stop_policy = Some(command.stop_policy);
+        updated_record.updated_at_unix_ms = now_ms;
+        if let Some(ref cid) = command_id {
+            updated_record.last_command_id = Some(cid.clone());
+        }
+
+        snapshot
+            .runs
+            .insert(updated_record.run_id.0.clone(), updated_record.clone());
+        snapshot.idempotency_index.insert(
+            idempotency_key.clone(),
+            IdempotencyEntry {
+                idempotency_key,
+                operation: IdempotencyOperation::StopRun,
+                run_id: updated_record.run_id.clone(),
+                generation: updated_record.generation,
+                spec_hash: updated_record.spec_hash,
+                command_id: command_id.clone(),
+                recorded_at_unix_ms: now_ms,
+            },
+        );
+
+        self.store.save_snapshot(&snapshot)?;
+
+        let reason_suffix = command
+            .reason
+            .as_deref()
+            .map(|value| sanitize_free_text(value, MAX_DETAIL_CHARS))
+            .filter(|value| !value.is_empty())
+            .map_or_else(String::new, |text| format!(": {text}"));
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::StopRequested,
+            run_id: updated_record.run_id.0.clone(),
+            generation: updated_record.generation,
+            spec_hash_hex: Some(updated_record.spec_hash_hex.clone()),
+            command_id: command_id.clone(),
+            from_state: Some(previous_state),
+            to_state: Some(next_state),
+            detail: format!("stop requested ({:?}){reason_suffix}", command.stop_policy),
+        })?;
+        if let Some(ref cid) = command_id {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerCommandIssued,
+                run_id: updated_record.run_id.0.clone(),
+                generation: updated_record.generation,
+                spec_hash_hex: Some(updated_record.spec_hash_hex.clone()),
+                command_id: Some(cid.clone()),
+                from_state: Some(next_state),
+                to_state: Some(next_state),
+                detail: "issued fenced StopRun worker command".into(),
+            })?;
+        }
+
+        Ok(StopRunAccepted {
+            run_id: updated_record.run_id.clone(),
+            generation: updated_record.generation,
+            replayed: false,
+            command_id,
+            record: updated_record,
+        })
+    }
+
+    /// Projects a generation- and spec-hash-fenced worker lifecycle state transition.
+    pub fn record_worker_state(
+        &self,
+        update: WorkerStateProjection,
+    ) -> Result<RunRecord, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&update.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: update.run_id.0,
+            });
+        };
+        if update.generation != existing.generation {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "stale generation on worker state projection",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: update.generation,
+            });
+        }
+        if update.spec_hash != existing.spec_hash {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "spec hash mismatch on worker state projection",
+            )?;
+            return Err(ControlError::SpecHashMismatch {
+                run_id: existing.run_id.0,
+            });
+        }
+        if existing.observed_state == update.next_state {
+            return Ok(existing);
+        }
+
+        let previous_state = existing.observed_state;
+        let next_state = match previous_state.transition(update.next_state) {
+            Ok(state) => state,
+            Err(_) => {
+                self.append_rejection(
+                    now_ms,
+                    &existing.run_id.0,
+                    existing.generation,
+                    Some(&existing.spec_hash_hex),
+                    None,
+                    &format!(
+                        "invalid state transition {} -> {}",
+                        previous_state.as_str(),
+                        update.next_state.as_str()
+                    ),
+                )?;
+                return Err(ControlError::InvalidStateTransition {
+                    run_id: existing.run_id.0,
+                    from: previous_state,
+                    to: update.next_state,
+                });
+            }
+        };
+
+        let mut updated = existing;
+        updated.observed_state = next_state;
+        updated.updated_at_unix_ms = now_ms;
+        if next_state == RunState::Stopped || next_state == RunState::Failed {
+            updated.desired_state = DesiredRunState::Stopped;
+        }
+        if next_state == RunState::Failed
+            && let Some(reason) = update.failure_reason.as_deref()
+        {
+            updated.failure_reason = Some(sanitize_free_text(reason, MAX_DETAIL_CHARS));
+        }
+
+        acknowledge_generation_outbox(
+            &mut snapshot.outbox,
+            &updated.run_id,
+            updated.generation,
+            now_ms,
+            matches!(
+                next_state,
+                RunState::Draining | RunState::Stopped | RunState::Failed
+            ),
+        );
+        snapshot
+            .runs
+            .insert(updated.run_id.0.clone(), updated.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        let detail = update
+            .detail
+            .as_deref()
+            .map(|text| sanitize_free_text(text, MAX_DETAIL_CHARS))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "worker transitioned {} -> {}",
+                    previous_state.as_str(),
+                    next_state.as_str()
+                )
+            });
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::RunStateTransitioned,
+            run_id: updated.run_id.0.clone(),
+            generation: updated.generation,
+            spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+            command_id: updated.last_command_id.clone(),
+            from_state: Some(previous_state),
+            to_state: Some(next_state),
+            detail,
+        })?;
+
+        Ok(updated)
+    }
+
+    /// Projects a fenced backtest report summary onto a persisted backtest run and marks it stopped.
+    pub fn record_backtest_outcome(
+        &self,
+        update: BacktestOutcomeProjection,
+    ) -> Result<RunRecord, ControlError> {
+        let digest =
+            sanitize_required_token(&update.canonical_result_digest, "canonical_result_digest")?;
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&update.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: update.run_id.0,
+            });
+        };
+        if existing.kind != RunKind::Backtest {
+            return Err(ControlError::Rejected(
+                "cannot record backtest outcome on a non-backtest run".into(),
+            ));
+        }
+        if update.generation != existing.generation {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "stale generation on backtest outcome projection",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: update.generation,
+            });
+        }
+        if update.spec_hash != existing.spec_hash {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "spec hash mismatch on backtest outcome projection",
+            )?;
+            return Err(ControlError::SpecHashMismatch {
+                run_id: existing.run_id.0,
+            });
+        }
+        if existing.observed_state == RunState::Failed {
+            return Err(ControlError::InvalidStateTransition {
+                run_id: existing.run_id.0,
+                from: RunState::Failed,
+                to: RunState::Stopped,
+            });
+        }
+
+        let previous_state = existing.observed_state;
+        let final_state = advance_to_stopped(previous_state, &existing.run_id.0)?;
+
+        let mut updated = existing;
+        updated.desired_state = DesiredRunState::Stopped;
+        updated.observed_state = final_state;
+        updated.updated_at_unix_ms = now_ms;
+        updated.backtest_outcome = Some(BacktestOutcomeRecord {
+            canonical_result_digest: digest.clone(),
+            report_path: update
+                .report_path
+                .as_deref()
+                .map(|path| sanitize_free_text(path, MAX_DETAIL_CHARS)),
+            fills_csv_path: update
+                .fills_csv_path
+                .as_deref()
+                .map(|path| sanitize_free_text(path, MAX_DETAIL_CHARS)),
+            quotes_processed: update.quotes_processed,
+            total_orders: update.total_orders,
+            fills_observed: update.fills_observed,
+            recorded_at_unix_ms: now_ms,
+        });
+
+        acknowledge_generation_outbox(
+            &mut snapshot.outbox,
+            &updated.run_id,
+            updated.generation,
+            now_ms,
+            true,
+        );
+        snapshot
+            .runs
+            .insert(updated.run_id.0.clone(), updated.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::BacktestOutcomeRecorded,
+            run_id: updated.run_id.0.clone(),
+            generation: updated.generation,
+            spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+            command_id: updated.last_command_id.clone(),
+            from_state: Some(previous_state),
+            to_state: Some(final_state),
+            detail: format!(
+                "backtest completed: quotes={} orders={} fills={} digest={digest}",
+                update.quotes_processed, update.total_orders, update.fills_observed
+            ),
+        })?;
+
+        Ok(updated)
+    }
+
+    /// Projects a fenced Paper worker terminal outcome onto a persisted trading run.
+    pub fn record_paper_outcome(
+        &self,
+        update: PaperOutcomeProjection,
+    ) -> Result<RunRecord, ControlError> {
+        if !update.final_state.is_terminal() {
+            return Err(ControlError::Rejected(
+                "paper outcome final_state must be stopped or failed".into(),
+            ));
+        }
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&update.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: update.run_id.0,
+            });
+        };
+        if existing.kind != RunKind::Trading {
+            return Err(ControlError::Rejected(
+                "cannot record paper outcome on a non-trading run".into(),
+            ));
+        }
+        if update.generation != existing.generation {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "stale generation on paper outcome projection",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: update.generation,
+            });
+        }
+        if update.spec_hash != existing.spec_hash {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "spec hash mismatch on paper outcome projection",
+            )?;
+            return Err(ControlError::SpecHashMismatch {
+                run_id: existing.run_id.0,
+            });
+        }
+
+        let previous_state = existing.observed_state;
+        let final_state = match update.final_state {
+            RunState::Stopped => advance_to_stopped(previous_state, &existing.run_id.0)?,
+            RunState::Failed => {
+                if previous_state == RunState::Failed {
+                    RunState::Failed
+                } else {
+                    previous_state.transition(RunState::Failed).map_err(|_| {
+                        ControlError::InvalidStateTransition {
+                            run_id: existing.run_id.0.clone(),
+                            from: previous_state,
+                            to: RunState::Failed,
+                        }
+                    })?
+                }
+            }
+            _ => unreachable!("checked is_terminal above"),
+        };
+
+        let sanitized_failure = update
+            .failure_reason
+            .as_deref()
+            .map(|reason| sanitize_free_text(reason, MAX_DETAIL_CHARS));
+
+        let mut updated = existing;
+        updated.desired_state = DesiredRunState::Stopped;
+        updated.observed_state = final_state;
+        updated.updated_at_unix_ms = now_ms;
+        updated.failure_reason.clone_from(&sanitized_failure);
+        updated.paper_outcome = Some(PaperOutcomeRecord {
+            final_state,
+            connected_data_clients: update.connected_data_clients,
+            ready_instruments: update.ready_instruments,
+            first_market_data_observed: update.first_market_data_observed,
+            finalization_completed: update.finalization_completed,
+            failure_reason: sanitized_failure,
+            recorded_at_unix_ms: now_ms,
+        });
+
+        acknowledge_generation_outbox(
+            &mut snapshot.outbox,
+            &updated.run_id,
+            updated.generation,
+            now_ms,
+            true,
+        );
+        snapshot
+            .runs
+            .insert(updated.run_id.0.clone(), updated.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::PaperOutcomeRecorded,
+            run_id: updated.run_id.0.clone(),
+            generation: updated.generation,
+            spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+            command_id: updated.last_command_id.clone(),
+            from_state: Some(previous_state),
+            to_state: Some(final_state),
+            detail: format!(
+                "paper outcome recorded: final_state={} first_market_data={}",
+                final_state.as_str(),
+                update.first_market_data_observed
+            ),
+        })?;
+
+        Ok(updated)
+    }
+
+    /// Marks an outbox command acknowledged using generation fencing.
+    pub fn acknowledge_command(
+        &self,
+        command_id: &str,
+        generation: u64,
+    ) -> Result<CommandOutboxEntry, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(entry) = snapshot
+            .outbox
+            .iter_mut()
+            .find(|candidate| candidate.command_id == command_id)
+        else {
+            return Err(ControlError::Rejected(format!(
+                "outbox command not found: {command_id}"
+            )));
+        };
+        if entry.generation != generation {
+            let run_id = entry.run_id.0.clone();
+            let expected = entry.generation;
+            self.append_rejection(
+                now_ms,
+                &run_id,
+                generation,
+                None,
+                Some(command_id),
+                "stale generation on command acknowledgement",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id,
+                expected,
+                got: generation,
+            });
+        }
+        entry.status = OutboxCommandStatus::Acknowledged;
+        entry.updated_at_unix_ms = now_ms;
+        let cloned = entry.clone();
+
+        self.store.save_snapshot(&snapshot)?;
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::WorkerCommandAcknowledged,
+            run_id: cloned.run_id.0.clone(),
+            generation: cloned.generation,
+            spec_hash_hex: snapshot
+                .runs
+                .get(&cloned.run_id.0)
+                .map(|record| record.spec_hash_hex.clone()),
+            command_id: Some(cloned.command_id.clone()),
+            from_state: None,
+            to_state: None,
+            detail: "worker command acknowledged".into(),
+        })?;
+
+        Ok(cloned)
+    }
+
+    pub fn get_run(&self, run_id: &RunId) -> Result<RunRecord, ControlError> {
+        let _guard = self.lock()?;
+        let snapshot = self.store.load_snapshot()?;
+        snapshot
+            .runs
+            .get(&run_id.0)
+            .cloned()
+            .ok_or_else(|| ControlError::RunNotFound {
+                run_id: run_id.0.clone(),
+            })
+    }
+
+    pub fn list_runs(&self) -> Result<Vec<RunRecord>, ControlError> {
+        let _guard = self.lock()?;
+        let snapshot = self.store.load_snapshot()?;
+        Ok(snapshot.runs.into_values().collect())
+    }
+
+    pub fn list_outbox(
+        &self,
+        run_id: Option<&RunId>,
+        pending_only: bool,
+    ) -> Result<Vec<CommandOutboxEntry>, ControlError> {
+        let _guard = self.lock()?;
+        let snapshot = self.store.load_snapshot()?;
+        Ok(snapshot
+            .outbox
+            .into_iter()
+            .filter(|entry| run_id.is_none_or(|target| &entry.run_id == target))
+            .filter(|entry| !pending_only || entry.status == OutboxCommandStatus::Pending)
+            .collect())
+    }
+
+    pub fn list_audit(&self, query: &AuditQuery) -> Result<Vec<AuditEventV1>, ControlError> {
+        let _guard = self.lock()?;
+        self.audit.list(query)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, ControlError> {
+        self.coordination_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("control coordinator lock poisoned".into()))
+    }
+
+    fn append_rejection(
+        &self,
+        timestamp_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: Option<&str>,
+        command_id: Option<&str>,
+        detail: &str,
+    ) -> Result<(), ControlError> {
+        let _ = self.audit.append(AuditEventDraft {
+            timestamp_unix_ms,
+            kind: AuditEventKind::CommandRejected,
+            run_id: run_id.to_owned(),
+            generation,
+            spec_hash_hex: spec_hash_hex.map(str::to_owned),
+            command_id: command_id.map(str::to_owned),
+            from_state: None,
+            to_state: None,
+            detail: sanitize_free_text(detail, MAX_DETAIL_CHARS),
+        })?;
+        Ok(())
+    }
+}
+
+impl<S: RunStore, A: AuditLog, C: Clock> RunControl for LocalRunControl<S, A, C> {
+    fn start(&self, command: StartRunCommand) -> Result<StartRunAccepted, ControlError> {
+        self.submit_paper_run(command, Vec::new())
+            .map(|result| result.accepted)
+    }
+}
+
+fn validate_idempotency_key(key: String) -> Result<String, ControlError> {
+    if key.trim().is_empty() {
+        return Err(ControlError::EmptyIdempotencyKey);
+    }
+    if key.chars().any(char::is_control) {
+        return Err(ControlError::Rejected(
+            "idempotency_key must not contain control characters".into(),
+        ));
+    }
+    Ok(key)
+}
+
+fn sanitize_required_token(value: &str, field: &'static str) -> Result<String, ControlError> {
+    if value.trim().is_empty() {
+        return Err(ControlError::Rejected(format!("{field} must not be empty")));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ControlError::Rejected(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
+fn sanitize_free_text(input: &str, max_chars: usize) -> String {
+    input
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn allocate_command_id(snapshot: &mut ControlStateSnapshot, prefix: &str) -> String {
+    let seq = snapshot.next_command_seq;
+    snapshot.next_command_seq = snapshot.next_command_seq.saturating_add(1);
+    format!("cmd-{prefix}-{seq:06}")
+}
+
+fn resolve_new_generation(
+    existing: Option<&RunRecord>,
+    requested_generation: u64,
+    run_id: &str,
+) -> Result<u64, ControlError> {
+    match existing {
+        None => Ok(if requested_generation == 0 {
+            1
+        } else {
+            requested_generation
+        }),
+        Some(record) => {
+            if !record.observed_state.is_terminal() {
+                return Err(ControlError::RunAlreadyExists {
+                    run_id: run_id.to_owned(),
+                });
+            }
+            let min_next = record.generation.saturating_add(1);
+            if requested_generation == 0 {
+                Ok(min_next)
+            } else if requested_generation <= record.generation {
+                Err(ControlError::StaleGeneration {
+                    run_id: run_id.to_owned(),
+                    expected: min_next,
+                    got: requested_generation,
+                })
+            } else {
+                Ok(requested_generation)
+            }
+        }
+    }
+}
+
+fn advance_to_stopped(current: RunState, run_id: &str) -> Result<RunState, ControlError> {
+    let mut state = current;
+    match state {
+        RunState::Stopped => Ok(RunState::Stopped),
+        RunState::Failed => Err(ControlError::InvalidStateTransition {
+            run_id: run_id.to_owned(),
+            from: RunState::Failed,
+            to: RunState::Stopped,
+        }),
+        RunState::Draining => {
+            state = state.transition(RunState::Stopped).map_err(|err| {
+                ControlError::InvalidStateTransition {
+                    run_id: run_id.to_owned(),
+                    from: err.from,
+                    to: err.to,
+                }
+            })?;
+            Ok(state)
+        }
+        RunState::StopRequested => {
+            state = state
+                .transition(RunState::Draining)
+                .and_then(|s| s.transition(RunState::Stopped))
+                .map_err(|err| ControlError::InvalidStateTransition {
+                    run_id: run_id.to_owned(),
+                    from: err.from,
+                    to: err.to,
+                })?;
+            Ok(state)
+        }
+        _ => {
+            state = state
+                .transition(RunState::StopRequested)
+                .and_then(|s| s.transition(RunState::Draining))
+                .and_then(|s| s.transition(RunState::Stopped))
+                .map_err(|err| ControlError::InvalidStateTransition {
+                    run_id: run_id.to_owned(),
+                    from: err.from,
+                    to: err.to,
+                })?;
+            Ok(state)
+        }
+    }
+}
+
+fn acknowledge_generation_outbox(
+    outbox: &mut [CommandOutboxEntry],
+    run_id: &RunId,
+    generation: u64,
+    now_ms: u64,
+    include_stop: bool,
+) {
+    for entry in outbox {
+        if entry.run_id != *run_id
+            || entry.generation != generation
+            || entry.status != OutboxCommandStatus::Pending
+        {
+            continue;
+        }
+        let is_stop = matches!(
+            entry.payload,
+            OutboxPayload::PaperWorker(ref env)
+                if matches!(env.command, WorkerCommandV1::StopRun { .. })
+        );
+        if !is_stop || include_stop {
+            entry.status = OutboxCommandStatus::Acknowledged;
+            entry.updated_at_unix_ms = now_ms;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use mountainsea_core::{
+        AccountBinding, BacktestAccountType, BacktestBookType, BacktestDataFormat,
+        BacktestDataSourceSpec, BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec,
+        BacktestVenueSpec, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
+        ExecutionMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunSpec, SecretRef,
+        StrategyRef, Venue, empty_strategy_parameters,
+    };
+
+    use super::*;
+
+    fn sample_paper_spec(run_id: &str) -> RunSpec {
+        RunSpec {
+            schema_version: 1,
+            run_id: RunId(run_id.into()),
+            kind: RunKind::Trading,
+            trading_profile: TradingProfile::Paper,
+            strategy: StrategyRef {
+                key: "trend.ema-cross".into(),
+                version: "1.0.0".into(),
+            },
+            strategy_parameters: serde_json::json!({
+                "fast_period": 5,
+                "slow_period": 15,
+                "trade_size": "0.010"
+            }),
+            data_clients: vec![DataClientSpec {
+                id: ClientId("binance-md".into()),
+                venue: Venue::Binance,
+                product: Product::UsdM,
+                environment: DataEnvironment::Live,
+                market_data_profile: MarketDataProfile::PublicStream,
+                instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
+                subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
+                credential_ref: None,
+            }],
+            execution: ExecutionSpec {
+                id: ClientId("paper-exec".into()),
+                mode: ExecutionMode::Sandbox,
+                venue: Venue::Binance,
+                product: Product::UsdM,
+                account_binding: AccountBinding("paper:btc".into()),
+            },
+            risk_profile: "paper-conservative".into(),
+        }
+    }
+
+    fn sample_backtest_spec(run_id: &str) -> BacktestRunSpec {
+        BacktestRunSpec {
+            schema_version: 1,
+            run_id: RunId(run_id.into()),
+            kind: RunKind::Backtest,
+            trading_profile: TradingProfile::Backtest,
+            strategy: StrategyRef {
+                key: "trend.ema-cross".into(),
+                version: "1.0.0".into(),
+            },
+            strategy_parameters: serde_json::json!({
+                "fast_period": 5,
+                "slow_period": 15,
+                "trade_size": "0.010"
+            }),
+            venue: BacktestVenueSpec {
+                venue: Venue::Binance,
+                product: Product::UsdM,
+                oms_type: BacktestOmsType::Netting,
+                account_type: BacktestAccountType::Margin,
+                book_type: BacktestBookType::L1Mbp,
+                starting_balance: "10000.00".into(),
+                base_currency: "USDT".into(),
+                maker_fee_bps: "2".into(),
+                taker_fee_bps: "5".into(),
+            },
+            instrument: BacktestInstrumentSpec {
+                id: InstrumentId("BTCUSDT-PERP.BINANCE".into()),
+                raw_symbol: "BTCUSDT".into(),
+                base_currency: "BTC".into(),
+                quote_currency: "USDT".into(),
+                settlement_currency: "USDT".into(),
+                price_precision: 2,
+                size_precision: 3,
+                price_increment: "0.10".into(),
+                size_increment: "0.001".into(),
+                margin_init: "0.05".into(),
+                margin_maint: "0.025".into(),
+            },
+            data: BacktestDataSourceSpec {
+                format: BacktestDataFormat::QuoteCsv,
+                path: "examples/data/btcusdt-perp-sample-quotes.csv".into(),
+            },
+            start_ts_ns: None,
+            end_ts_ns: None,
+            risk_profile: "backtest-default".into(),
+        }
+    }
+
+    #[test]
+    fn paper_submission_is_idempotent_and_rejects_conflicting_spec_for_same_key() {
+        let clock = FixedClock::new(1_700_000_000_000);
+        let control = LocalRunControl::new(InMemoryRunStore::new(), InMemoryAuditLog::new(), clock);
+
+        let first = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-paper-1".into(),
+                    generation: 0,
+                    spec: sample_paper_spec("paper-btc-1"),
+                },
+                vec!["auth-ref-paper".into()],
+            )
+            .unwrap();
+        assert!(!first.replayed);
+        assert_eq!(first.accepted.generation, 1);
+        assert_eq!(first.record.observed_state, RunState::Queued);
+        assert_eq!(first.record.desired_state, DesiredRunState::Running);
+
+        // Repeat with the exact same spec and idempotency key -> returns original without bumping generation.
+        let replay = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-paper-1".into(),
+                    generation: 0,
+                    spec: sample_paper_spec("paper-btc-1"),
+                },
+                vec![],
+            )
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.accepted, first.accepted);
+        assert_eq!(replay.command_id, first.command_id);
+        assert_eq!(control.list_outbox(None, false).unwrap().len(), 1);
+
+        // Repeat with the same idempotency key but modified strategy parameters -> conflict!
+        let mut modified = sample_paper_spec("paper-btc-1");
+        modified.strategy_parameters = serde_json::json!({
+            "fast_period": 3,
+            "slow_period": 15,
+            "trade_size": "0.010"
+        });
+        let err = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-paper-1".into(),
+                    generation: 0,
+                    spec: modified,
+                },
+                vec![],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ControlError::IdempotencyConflict {
+                run_id: "paper-btc-1".into()
+            }
+        );
+
+        let audit = control.list_audit(&AuditQuery::default()).unwrap();
+        assert_eq!(audit.len(), 4);
+        assert_eq!(audit[0].kind, AuditEventKind::RunSubmitted);
+        assert_eq!(audit[1].kind, AuditEventKind::WorkerCommandIssued);
+        assert_eq!(audit[2].kind, AuditEventKind::RunSubmissionReplayed);
+        assert_eq!(audit[3].kind, AuditEventKind::CommandRejected);
+    }
+
+    #[test]
+    fn paper_lifecycle_fences_stale_generations_and_allows_new_generation_after_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = LocalRunControl::in_state_dir(dir.path());
+        let spec = sample_paper_spec("paper-btc-gen");
+        let spec_hash = canonical_spec_hash(&spec);
+
+        let accepted = control
+            .start(StartRunCommand {
+                idempotency_key: "start-gen-1".into(),
+                generation: 1,
+                spec: spec.clone(),
+            })
+            .unwrap();
+        assert_eq!(accepted.generation, 1);
+
+        // Cannot start another active generation while gen 1 is non-terminal.
+        assert_eq!(
+            control
+                .start(StartRunCommand {
+                    idempotency_key: "start-gen-2-too-early".into(),
+                    generation: 2,
+                    spec: spec.clone(),
+                })
+                .unwrap_err(),
+            ControlError::RunAlreadyExists {
+                run_id: "paper-btc-gen".into()
+            }
+        );
+
+        // Progress through valid lifecycle transitions.
+        for next_state in [
+            RunState::Configuring,
+            RunState::Starting,
+            RunState::Ready,
+            RunState::Running,
+        ] {
+            control
+                .record_worker_state(WorkerStateProjection {
+                    run_id: RunId("paper-btc-gen".into()),
+                    generation: 1,
+                    spec_hash,
+                    next_state,
+                    detail: None,
+                    failure_reason: None,
+                })
+                .unwrap();
+        }
+
+        // Idempotent duplicate heartbeat does not error.
+        let same = control
+            .record_worker_state(WorkerStateProjection {
+                run_id: RunId("paper-btc-gen".into()),
+                generation: 1,
+                spec_hash,
+                next_state: RunState::Running,
+                detail: None,
+                failure_reason: None,
+            })
+            .unwrap();
+        assert_eq!(same.observed_state, RunState::Running);
+
+        // Stale generation or wrong spec hash is rejected.
+        assert_eq!(
+            control
+                .record_worker_state(WorkerStateProjection {
+                    run_id: RunId("paper-btc-gen".into()),
+                    generation: 99,
+                    spec_hash,
+                    next_state: RunState::Degraded,
+                    detail: None,
+                    failure_reason: None,
+                })
+                .unwrap_err(),
+            ControlError::StaleGeneration {
+                run_id: "paper-btc-gen".into(),
+                expected: 1,
+                got: 99
+            }
+        );
+        assert_eq!(
+            control
+                .record_worker_state(WorkerStateProjection {
+                    run_id: RunId("paper-btc-gen".into()),
+                    generation: 1,
+                    spec_hash: SpecHash([0xFF; 32]),
+                    next_state: RunState::Degraded,
+                    detail: None,
+                    failure_reason: None,
+                })
+                .unwrap_err(),
+            ControlError::SpecHashMismatch {
+                run_id: "paper-btc-gen".into()
+            }
+        );
+
+        // Request fenced stop -> transitions to StopRequested and enqueues StopRun command.
+        let stop = control
+            .request_stop(StopRunCommand {
+                idempotency_key: "stop-gen-1".into(),
+                run_id: RunId("paper-btc-gen".into()),
+                expected_generation: 1,
+                stop_policy: WorkerStopPolicyV1::Graceful,
+                reason: Some("operator maintenance".into()),
+            })
+            .unwrap();
+        assert!(!stop.replayed);
+        assert_eq!(stop.record.observed_state, RunState::StopRequested);
+        assert_eq!(stop.record.desired_state, DesiredRunState::Stopped);
+        assert!(stop.command_id.is_some());
+
+        // Replaying the same stop idempotency key succeeds idempotently.
+        let stop_replay = control
+            .request_stop(StopRunCommand {
+                idempotency_key: "stop-gen-1".into(),
+                run_id: RunId("paper-btc-gen".into()),
+                expected_generation: 1,
+                stop_policy: WorkerStopPolicyV1::Graceful,
+                reason: None,
+            })
+            .unwrap();
+        assert!(stop_replay.replayed);
+        assert_eq!(stop_replay.command_id, stop.command_id);
+
+        // Project terminal Paper outcome -> Stopped.
+        let stopped = control
+            .record_paper_outcome(PaperOutcomeProjection {
+                run_id: RunId("paper-btc-gen".into()),
+                generation: 1,
+                spec_hash,
+                final_state: RunState::Stopped,
+                connected_data_clients: vec!["binance-md".into()],
+                ready_instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+                first_market_data_observed: true,
+                finalization_completed: Some(true),
+                failure_reason: None,
+            })
+            .unwrap();
+        assert_eq!(stopped.observed_state, RunState::Stopped);
+        assert!(stopped.paper_outcome.is_some());
+
+        // Reopen control plane from disk to prove full persistence across restarts!
+        let reopened = LocalRunControl::in_state_dir(dir.path());
+        assert_eq!(
+            reopened
+                .get_run(&RunId("paper-btc-gen".into()))
+                .unwrap()
+                .observed_state,
+            RunState::Stopped
+        );
+
+        // Rejects reusing generation 1 on restart; auto-assigns generation 2!
+        assert_eq!(
+            reopened
+                .start(StartRunCommand {
+                    idempotency_key: "restart-stale".into(),
+                    generation: 1,
+                    spec: spec.clone(),
+                })
+                .unwrap_err(),
+            ControlError::StaleGeneration {
+                run_id: "paper-btc-gen".into(),
+                expected: 2,
+                got: 1
+            }
+        );
+        let gen2 = reopened
+            .start(StartRunCommand {
+                idempotency_key: "start-gen-2".into(),
+                generation: 0,
+                spec,
+            })
+            .unwrap();
+        assert_eq!(gen2.generation, 2);
+        let current = reopened.get_run(&RunId("paper-btc-gen".into())).unwrap();
+        assert_eq!(current.generation, 2);
+        assert_eq!(current.observed_state, RunState::Queued);
+        assert!(current.paper_outcome.is_none());
+    }
+
+    #[test]
+    fn backtest_submission_and_outcome_projection_persist_and_enforce_hash_fencing() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = LocalRunControl::in_state_dir(dir.path());
+        let spec = sample_backtest_spec("bt-ema-1");
+        let spec_hash = canonical_backtest_spec_hash(&spec);
+
+        let submitted = control
+            .submit_backtest_run(SubmitBacktestCommand {
+                idempotency_key: "idem-bt-1".into(),
+                generation: 0,
+                spec,
+            })
+            .unwrap();
+        assert_eq!(submitted.accepted.generation, 1);
+        assert_eq!(submitted.record.kind, RunKind::Backtest);
+
+        // Wrong spec hash rejected.
+        assert_eq!(
+            control
+                .record_backtest_outcome(BacktestOutcomeProjection {
+                    run_id: RunId("bt-ema-1".into()),
+                    generation: 1,
+                    spec_hash: SpecHash([0x11; 32]),
+                    canonical_result_digest: "blake3:deadbeef".into(),
+                    report_path: Some("report.json".into()),
+                    fills_csv_path: None,
+                    quotes_processed: 110,
+                    total_orders: 4,
+                    fills_observed: 4,
+                })
+                .unwrap_err(),
+            ControlError::SpecHashMismatch {
+                run_id: "bt-ema-1".into()
+            }
+        );
+
+        let completed = control
+            .record_backtest_outcome(BacktestOutcomeProjection {
+                run_id: RunId("bt-ema-1".into()),
+                generation: 1,
+                spec_hash,
+                canonical_result_digest: "blake3:c7a101c8".into(),
+                report_path: Some("out/report.json".into()),
+                fills_csv_path: Some("out/fills.csv".into()),
+                quotes_processed: 110,
+                total_orders: 4,
+                fills_observed: 4,
+            })
+            .unwrap();
+        assert_eq!(completed.observed_state, RunState::Stopped);
+        let outcome = completed.backtest_outcome.unwrap();
+        assert_eq!(outcome.canonical_result_digest, "blake3:c7a101c8");
+        assert_eq!(outcome.fills_observed, 4);
+
+        // Outbox command was acknowledged automatically on outcome projection.
+        assert!(
+            control
+                .list_outbox(Some(&RunId("bt-ema-1".into())), true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn audit_log_and_error_paths_never_leak_credential_reference_sentinels() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = LocalRunControl::in_state_dir(dir.path());
+        let mut spec = sample_paper_spec("paper-auth-ref");
+        spec.strategy_parameters = empty_strategy_parameters();
+        spec.data_clients[0].market_data_profile = MarketDataProfile::AuthenticatedStream;
+        spec.data_clients[0].credential_ref = Some(SecretRef("OPAQUE_SENTINEL_REF_999".into()));
+
+        control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-auth-1".into(),
+                    generation: 1,
+                    spec,
+                },
+                vec![],
+            )
+            .unwrap();
+
+        let audit_raw = fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(!audit_raw.contains("OPAQUE_SENTINEL_REF_999"));
+        assert!(!audit_raw.contains("api_key"));
+        assert!(!audit_raw.contains("secret_bytes"));
+    }
+
+    #[test]
+    fn api_v1_submission_and_command_acknowledgement_enforce_fencing() {
+        use crate::wire::{
+            API_SCHEMA_VERSION_V1, ApiDataClientInputV1, ApiPaperExecutionInputV1, ApiRunInputV1,
+            ApiStrategyRefV1, ApiSubmitRunRequestV1,
+        };
+
+        let clock = FixedClock::new(1_800_000_000_000);
+        let control = LocalRunControl::new(InMemoryRunStore::new(), InMemoryAuditLog::new(), clock)
+            .with_command_ttl_ms(60_000);
+        let request = ApiSubmitRunRequestV1 {
+            api_schema_version: API_SCHEMA_VERSION_V1,
+            idempotency_key: "idem-api-v1".into(),
+            requested_run: ApiRunInputV1 {
+                run_id: "paper-api-1".into(),
+                trading_profile: TradingProfile::Paper,
+                strategy: ApiStrategyRefV1 {
+                    key: "trend.ema-cross".into(),
+                    version: "1.0.0".into(),
+                    parameters: serde_json::json!({
+                        "fast_period": 5,
+                        "slow_period": 15,
+                        "trade_size": "0.010"
+                    }),
+                },
+                data_clients: vec![ApiDataClientInputV1 {
+                    client_id: "binance-md".into(),
+                    venue: "binance".into(),
+                    product: "usd_m".into(),
+                    instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+                    subscriptions: vec!["quotes".into(), "trades".into()],
+                    credential_reference_id: None,
+                }],
+                execution: ApiPaperExecutionInputV1 {
+                    client_id: "paper-exec".into(),
+                    mode: "sandbox".into(),
+                    venue: "binance".into(),
+                    product: "usd_m".into(),
+                    account_binding_id: "paper:btc".into(),
+                },
+                risk_profile: "paper-default".into(),
+            },
+        };
+
+        let result = control
+            .submit_api_request_v1(request, vec!["auth-paper-1".into()])
+            .unwrap();
+        assert_eq!(result.accepted.generation, 1);
+        assert_eq!(result.outbox_entry.status, OutboxCommandStatus::Pending);
+
+        // Stale generation ack rejected.
+        assert_eq!(
+            control
+                .acknowledge_command(&result.command_id, 2)
+                .unwrap_err(),
+            ControlError::StaleGeneration {
+                run_id: "paper-api-1".into(),
+                expected: 1,
+                got: 2
+            }
+        );
+
+        // Exact generation ack succeeds.
+        let acked = control.acknowledge_command(&result.command_id, 1).unwrap();
+        assert_eq!(acked.status, OutboxCommandStatus::Acknowledged);
+        assert!(control.list_outbox(None, true).unwrap().is_empty());
+    }
+}

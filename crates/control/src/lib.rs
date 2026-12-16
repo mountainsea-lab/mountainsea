@@ -1,9 +1,28 @@
-//! Control-plane application ports and command contracts.
+//! Control-plane application ports, persistent run registry, audit log, and command contracts.
 
-use mountainsea_core::{RunId, RunSpec};
+use mountainsea_core::{RunId, RunSpec, RunState, config::ConfigError};
 use serde::{Deserialize, Serialize};
 
+pub mod audit;
+pub mod service;
+pub mod store;
 pub mod wire;
+
+pub use audit::{
+    AUDIT_SCHEMA_VERSION_V1, AuditEventDraft, AuditEventKind, AuditEventV1, AuditLog, AuditQuery,
+    InMemoryAuditLog, JsonlAuditLog,
+};
+pub use service::{
+    BacktestOutcomeProjection, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl,
+    PaperOutcomeProjection, StopRunAccepted, StopRunCommand, SubmitBacktestCommand,
+    SubmitRunResult, SystemClock, WorkerStateProjection,
+};
+pub use store::{
+    BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
+    CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlStateSnapshot, DesiredRunState,
+    IdempotencyEntry, IdempotencyOperation, InMemoryRunStore, JsonFileRunStore,
+    OutboxCommandStatus, OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
+};
 pub use wire::{
     API_SCHEMA_VERSION_V1, ApiDataClientInputV1, ApiPaperExecutionInputV1, ApiRunInputV1,
     ApiStrategyRefV1, ApiSubmitRunRequestV1, ValidatedApiSubmission, ValidatedWorkerAction,
@@ -37,4 +56,30 @@ pub enum ControlError {
     EmptyIdempotencyKey,
     #[error("run command was rejected: {0}")]
     Rejected(String),
+    #[error("idempotency key conflict for run {run_id}")]
+    IdempotencyConflict { run_id: String },
+    #[error("active run already exists: {run_id}")]
+    RunAlreadyExists { run_id: String },
+    #[error("run not found: {run_id}")]
+    RunNotFound { run_id: String },
+    #[error("stale generation for run {run_id}: expected {expected}, got {got}")]
+    StaleGeneration {
+        run_id: String,
+        expected: u64,
+        got: u64,
+    },
+    #[error("spec hash mismatch for run {run_id}")]
+    SpecHashMismatch { run_id: String },
+    #[error("invalid run state transition for {run_id}: {from:?} -> {to:?}")]
+    InvalidStateTransition {
+        run_id: String,
+        from: RunState,
+        to: RunState,
+    },
+    #[error("wire mapping failed: {0}")]
+    Wire(#[from] WireMappingError),
+    #[error("static validation failed: {0}")]
+    Validation(#[from] ConfigError),
+    #[error("control persistence error: {0}")]
+    Storage(String),
 }

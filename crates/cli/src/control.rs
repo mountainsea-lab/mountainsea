@@ -1,0 +1,345 @@
+//! Local control-plane CLI facade backed by `mountainsea-control`.
+
+use std::{fmt::Write as _, path::Path};
+
+use mountainsea_backtest::{BacktestOrchestrationError, BacktestReportV1, validate_backtest_spec};
+use mountainsea_control::{
+    AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry, LocalRunControl,
+    OutboxPayload, RunRecord, StartRunCommand, StopRunAccepted, StopRunCommand,
+    SubmitBacktestCommand, SubmitRunResult, WorkerCommandV1, WorkerStateProjection,
+    WorkerStopPolicyV1,
+};
+use mountainsea_core::{
+    RunId, RunState, SpecHash,
+    config::{ConfigError, parse_backtest_run_file_safe, parse_local_run_file_safe},
+};
+
+use crate::{
+    CliError, MAX_CONFIG_BYTES, MAX_REPORT_BYTES, find_toml_syntax_location, read_bounded_utf8_file,
+};
+
+pub const DEFAULT_CONTROL_STATE_DIR: &str = ".mountainsea/control";
+
+/// Submits a local Paper TOML spec to the persisted local control plane.
+pub fn submit_paper_run_file(
+    state_dir: &Path,
+    spec_path: &Path,
+    idempotency_key: String,
+    generation: u64,
+) -> Result<SubmitRunResult, CliError> {
+    let text = read_bounded_utf8_file(spec_path, MAX_CONFIG_BYTES)?;
+    let spec = parse_local_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
+    let control = LocalRunControl::in_state_dir(state_dir);
+    let result = control.submit_paper_run(
+        StartRunCommand {
+            idempotency_key,
+            generation,
+            spec,
+        },
+        Vec::new(),
+    )?;
+    Ok(result)
+}
+
+/// Submits an offline Backtest TOML spec to the persisted local control plane.
+pub fn submit_backtest_run_file(
+    state_dir: &Path,
+    spec_path: &Path,
+    idempotency_key: String,
+    generation: u64,
+) -> Result<SubmitRunResult, CliError> {
+    let text = read_bounded_utf8_file(spec_path, MAX_CONFIG_BYTES)?;
+    let spec =
+        parse_backtest_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
+    validate_backtest_spec(&spec).map_err(map_backtest_validation_error)?;
+    let control = LocalRunControl::in_state_dir(state_dir);
+    let result = control.submit_backtest_run(SubmitBacktestCommand {
+        idempotency_key,
+        generation,
+        spec,
+    })?;
+    Ok(result)
+}
+
+/// Requests a fenced stop on an active run.
+pub fn request_stop_run(
+    state_dir: &Path,
+    run_id: &str,
+    expected_generation: u64,
+    idempotency_key: String,
+    stop_policy: WorkerStopPolicyV1,
+    reason: Option<String>,
+) -> Result<StopRunAccepted, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    Ok(control.request_stop(StopRunCommand {
+        idempotency_key,
+        run_id: RunId(run_id.to_owned()),
+        expected_generation,
+        stop_policy,
+        reason,
+    })?)
+}
+
+/// Projects a worker lifecycle transition onto a persisted run.
+pub fn record_worker_state_transition(
+    state_dir: &Path,
+    run_id: &str,
+    generation: u64,
+    next_state: RunState,
+    explicit_spec_hash: Option<&str>,
+    reason: Option<String>,
+) -> Result<RunRecord, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    let run_id = RunId(run_id.to_owned());
+    let spec_hash = match explicit_spec_hash {
+        Some(hex) => SpecHash::from_hex(hex).ok_or(CliError::InvalidArguments)?,
+        None => control.get_run(&run_id)?.spec_hash,
+    };
+    let failure_reason = if next_state == RunState::Failed {
+        reason.clone()
+    } else {
+        None
+    };
+    Ok(control.record_worker_state(WorkerStateProjection {
+        run_id,
+        generation,
+        spec_hash,
+        next_state,
+        detail: reason,
+        failure_reason,
+    })?)
+}
+
+/// Reads a versioned `BacktestReportV1` JSON artifact and projects its outcome into the control plane.
+pub fn record_backtest_report_file(
+    state_dir: &Path,
+    report_path: &Path,
+    generation: u64,
+    fills_csv_path: Option<&Path>,
+) -> Result<RunRecord, CliError> {
+    let text = read_bounded_utf8_file(report_path, MAX_REPORT_BYTES)?;
+    let report = BacktestReportV1::from_json(&text).map_err(|_| CliError::InvalidReport {
+        reason: "failed to parse BacktestReportV1 JSON".into(),
+    })?;
+    let spec_hash =
+        SpecHash::from_hex(&report.spec_hash_hex).ok_or_else(|| CliError::InvalidReport {
+            reason: "report spec_hash_hex is not a valid 64-character hex digest".into(),
+        })?;
+    let control = LocalRunControl::in_state_dir(state_dir);
+    Ok(control.record_backtest_outcome(BacktestOutcomeProjection {
+        run_id: RunId(report.run_id),
+        generation,
+        spec_hash,
+        canonical_result_digest: report.canonical_result_digest,
+        report_path: Some(report_path.display().to_string()),
+        fills_csv_path: fills_csv_path.map(|path| path.display().to_string()),
+        quotes_processed: report.quotes_processed,
+        total_orders: report.total_orders,
+        fills_observed: report.fills_observed,
+    })?)
+}
+
+pub fn get_run_status(state_dir: &Path, run_id: &str) -> Result<RunRecord, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    Ok(control.get_run(&RunId(run_id.to_owned()))?)
+}
+
+pub fn list_control_runs(state_dir: &Path) -> Result<Vec<RunRecord>, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    Ok(control.list_runs()?)
+}
+
+pub fn list_control_outbox(
+    state_dir: &Path,
+    run_id: Option<&str>,
+    pending_only: bool,
+) -> Result<Vec<CommandOutboxEntry>, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    let filter = run_id.map(|id| RunId(id.to_owned()));
+    Ok(control.list_outbox(filter.as_ref(), pending_only)?)
+}
+
+pub fn list_control_audit(
+    state_dir: &Path,
+    run_id: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<AuditEventV1>, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    Ok(control.list_audit(&AuditQuery {
+        run_id: run_id.map(str::to_owned),
+        limit,
+    })?)
+}
+
+#[must_use]
+pub fn format_submit_result_text(result: &SubmitRunResult) -> String {
+    format!(
+        "Control submission accepted. run_id={} profile={:?} generation={} replayed={} command_id={} desired={} observed={} spec_hash={}. Local control state persisted; start the corresponding worker separately.",
+        result.accepted.run_id.0,
+        result.record.trading_profile,
+        result.accepted.generation,
+        result.replayed,
+        result.command_id,
+        result.record.desired_state.as_str(),
+        result.record.observed_state.as_str(),
+        result.spec_hash_hex
+    )
+}
+
+#[must_use]
+pub fn format_stop_result_text(result: &StopRunAccepted) -> String {
+    let command_id = result.command_id.as_deref().unwrap_or("none");
+    format!(
+        "Control stop accepted. run_id={} generation={} replayed={} command_id={} desired={} observed={}",
+        result.run_id.0,
+        result.generation,
+        result.replayed,
+        command_id,
+        result.record.desired_state.as_str(),
+        result.record.observed_state.as_str()
+    )
+}
+
+#[must_use]
+pub fn format_run_record_text(record: &RunRecord) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "run_id: {}", record.run_id.0);
+    let _ = writeln!(out, "kind: {:?}", record.kind);
+    let _ = writeln!(out, "trading_profile: {:?}", record.trading_profile);
+    let _ = writeln!(out, "generation: {}", record.generation);
+    let _ = writeln!(
+        out,
+        "strategy: {}@{}",
+        record.strategy_key, record.strategy_version
+    );
+    let _ = writeln!(out, "desired_state: {}", record.desired_state.as_str());
+    let _ = writeln!(out, "observed_state: {}", record.observed_state.as_str());
+    let _ = writeln!(out, "spec_hash: {}", record.spec_hash_hex);
+    if let Some(ref command_id) = record.last_command_id {
+        let _ = writeln!(out, "last_command_id: {command_id}");
+    }
+    if let Some(ref reason) = record.failure_reason {
+        let _ = writeln!(out, "failure_reason: {reason}");
+    }
+    if let Some(ref bt) = record.backtest_outcome {
+        let _ = writeln!(
+            out,
+            "backtest_outcome: quotes={} orders={} fills={} digest={}",
+            bt.quotes_processed, bt.total_orders, bt.fills_observed, bt.canonical_result_digest
+        );
+        if let Some(ref path) = bt.report_path {
+            let _ = writeln!(out, "report_path: {path}");
+        }
+        if let Some(ref path) = bt.fills_csv_path {
+            let _ = writeln!(out, "fills_csv_path: {path}");
+        }
+    }
+    if let Some(ref paper) = record.paper_outcome {
+        let _ = writeln!(
+            out,
+            "paper_outcome: final_state={} first_market_data={} finalization_completed={:?}",
+            paper.final_state.as_str(),
+            paper.first_market_data_observed,
+            paper.finalization_completed
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_run_list_text(runs: &[RunRecord]) -> String {
+    if runs.is_empty() {
+        return "No runs registered in local control state.".into();
+    }
+    let mut out = String::new();
+    for record in runs {
+        let _ = writeln!(
+            out,
+            "{} | profile={:?} | gen={} | desired={} | observed={} | strategy={}@{}",
+            record.run_id.0,
+            record.trading_profile,
+            record.generation,
+            record.desired_state.as_str(),
+            record.observed_state.as_str(),
+            record.strategy_key,
+            record.strategy_version
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_outbox_text(entries: &[CommandOutboxEntry]) -> String {
+    if entries.is_empty() {
+        return "No matching outbox commands.".into();
+    }
+    let mut out = String::new();
+    for entry in entries {
+        let action = match &entry.payload {
+            OutboxPayload::PaperWorker(envelope) => match envelope.command {
+                WorkerCommandV1::StartPaperRun { .. } => "paper:start",
+                WorkerCommandV1::StopRun { .. } => "paper:stop",
+            },
+            OutboxPayload::BacktestJob(_) => "backtest:start",
+        };
+        let _ = writeln!(
+            out,
+            "{} | run_id={} | gen={} | status={} | action={action}",
+            entry.command_id,
+            entry.run_id.0,
+            entry.generation,
+            entry.status.as_str()
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_audit_text(events: &[AuditEventV1]) -> String {
+    if events.is_empty() {
+        return "No audit events recorded.".into();
+    }
+    let mut out = String::new();
+    for event in events {
+        let _ = writeln!(
+            out,
+            "#{} | ts={} | kind={} | run_id={} | gen={} | {}",
+            event.seq,
+            event.timestamp_unix_ms,
+            event.kind.as_str(),
+            event.run_id,
+            event.generation,
+            event.detail
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+fn map_parse_error(text: &str, error: ConfigError) -> CliError {
+    match error {
+        ConfigError::Toml(_) => {
+            let (line, column) = find_toml_syntax_location(text);
+            CliError::TomlSyntax { line, column }
+        }
+        other => CliError::from(other),
+    }
+}
+
+fn map_backtest_validation_error(error: BacktestOrchestrationError) -> CliError {
+    match error {
+        BacktestOrchestrationError::InvalidSpec(reason) => CliError::DomainValidation {
+            path: "backtest".into(),
+            reason,
+        },
+        BacktestOrchestrationError::UnsupportedStrategy(reason) => CliError::DomainValidation {
+            path: "strategy".into(),
+            reason,
+        },
+        BacktestOrchestrationError::Execution(reason) | BacktestOrchestrationError::Io(reason) => {
+            CliError::DomainValidation {
+                path: "backtest".into(),
+                reason,
+            }
+        }
+    }
+}

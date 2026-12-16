@@ -1,0 +1,370 @@
+use std::{fs, process::Command};
+
+use mountainsea_core::config::{canonical_backtest_spec_hash, parse_backtest_run_file_safe};
+
+const PAPER_SPEC_TOML: &str = r#"
+schema_version = 1
+run_id = "paper-control-cli"
+trading_profile = "paper"
+
+[strategy]
+key = "trend.ema-cross"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+
+[[clients.data]]
+id = "binance-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "trades"]
+
+[clients.execution]
+id = "paper-exec"
+mode = "sandbox"
+venue = "binance"
+product = "usd_m"
+account_binding = "paper:btc"
+
+[risk]
+profile = "paper-default"
+"#;
+
+const BACKTEST_SPEC_TOML: &str = r#"
+schema_version = 1
+run_id = "bt-control-cli"
+trading_profile = "backtest"
+
+[strategy]
+key = "trend.ema-cross"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+
+[venue]
+venue = "binance"
+product = "usd_m"
+starting_balance = "10000.00"
+base_currency = "USDT"
+maker_fee_bps = "2"
+taker_fee_bps = "5"
+
+[instrument]
+id = "BTCUSDT-PERP.BINANCE"
+raw_symbol = "BTCUSDT"
+base_currency = "BTC"
+quote_currency = "USDT"
+settlement_currency = "USDT"
+price_precision = 2
+size_precision = 3
+price_increment = "0.10"
+size_increment = "0.001"
+
+[data]
+format = "quote_csv"
+path = "examples/data/btcusdt-perp-sample-quotes.csv"
+
+[risk]
+profile = "backtest-default"
+"#;
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+}
+
+#[test]
+fn cli_control_paper_end_to_end_idempotency_fencing_stop_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let spec_path = dir.path().join("paper.toml");
+    fs::write(&spec_path, PAPER_SPEC_TOML).unwrap();
+
+    // 1. Submit Paper run.
+    let submit = cli()
+        .args(["control", "submit-paper"])
+        .arg(&spec_path)
+        .args(["--idempotency-key", "idem-1", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        submit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&submit.stderr)
+    );
+    let submit_stdout = String::from_utf8_lossy(&submit.stdout);
+    assert!(submit_stdout.contains("run_id=paper-control-cli"));
+    assert!(submit_stdout.contains("generation=1"));
+    assert!(submit_stdout.contains("replayed=false"));
+
+    // 2. Replay same submission idempotently.
+    let replay = cli()
+        .args(["control", "submit-paper"])
+        .arg(&spec_path)
+        .args(["--idempotency-key", "idem-1", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("replayed=true"));
+
+    // 3. Advance worker states cleanly, rejecting stale generation.
+    for state in ["configuring", "starting", "ready", "running"] {
+        let out = cli()
+            .args([
+                "control",
+                "record-state",
+                "paper-control-cli",
+                "--generation",
+                "1",
+                "--state",
+                state,
+                "--state-dir",
+            ])
+            .arg(&state_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "state={state} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let stale = cli()
+        .args([
+            "control",
+            "record-state",
+            "paper-control-cli",
+            "--generation",
+            "99",
+            "--state",
+            "degraded",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale generation"));
+
+    // 4. Request stop -> enqueues StopRun command in outbox.
+    let stop = cli()
+        .args([
+            "control",
+            "stop",
+            "paper-control-cli",
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "stop-1",
+            "--policy",
+            "graceful",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop.stdout).contains("observed=stop_requested"));
+
+    let outbox = cli()
+        .args([
+            "control",
+            "outbox",
+            "--run-id",
+            "paper-control-cli",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(outbox.status.success());
+    assert!(String::from_utf8_lossy(&outbox.stdout).contains("paper:stop"));
+
+    // 5. Complete draining -> stopped and inspect JSON status + audit trail.
+    for state in ["draining", "stopped"] {
+        let out = cli()
+            .args([
+                "control",
+                "record-state",
+                "paper-control-cli",
+                "--generation",
+                "1",
+                "--state",
+                state,
+                "--state-dir",
+            ])
+            .arg(&state_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let status_json = cli()
+        .args(["control", "status", "paper-control-cli", "--state-dir"])
+        .arg(&state_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(status_json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    assert_eq!(parsed["observed_state"], "stopped");
+    assert_eq!(parsed["desired_state"], "stopped");
+    assert_eq!(parsed["generation"], 1);
+
+    let audit = cli()
+        .args([
+            "control",
+            "audit",
+            "--run-id",
+            "paper-control-cli",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(audit.status.success());
+    let audit_stdout = String::from_utf8_lossy(&audit.stdout);
+    assert!(audit_stdout.contains("run_submitted"));
+    assert!(audit_stdout.contains("run_submission_replayed"));
+    assert!(audit_stdout.contains("command_rejected"));
+    assert!(audit_stdout.contains("stop_requested"));
+}
+
+#[test]
+fn cli_control_backtest_submission_and_report_projection_enforces_spec_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let spec_path = dir.path().join("backtest.toml");
+    fs::write(&spec_path, BACKTEST_SPEC_TOML).unwrap();
+
+    let parsed_spec = parse_backtest_run_file_safe(BACKTEST_SPEC_TOML).unwrap();
+    let expected_hash_hex = canonical_backtest_spec_hash(&parsed_spec).to_hex();
+
+    let submit = cli()
+        .args(["control", "submit-backtest"])
+        .arg(&spec_path)
+        .args(["--idempotency-key", "bt-idem-1", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        submit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&submit.stderr)
+    );
+
+    // Mismatched report spec hash must be rejected.
+    let bad_report_path = dir.path().join("bad-report.json");
+    let bad_report = format!(
+        r#"{{
+  "report_schema_version": 1,
+  "run_id": "bt-control-cli",
+  "spec_hash_hex": "{}",
+  "canonical_result_digest": "blake3:deadbeef",
+  "strategy_key": "trend.ema-cross",
+  "strategy_version": "1.0.0",
+  "strategy_parameters": {{"fast_period": 5, "slow_period": 15, "trade_size": "0.010"}},
+  "venue": "binance",
+  "product": "usd_m",
+  "instrument_id": "BTCUSDT-PERP.BINANCE",
+  "starting_balance": "10000.00",
+  "base_currency": "USDT",
+  "maker_fee_bps": "2",
+  "taker_fee_bps": "5",
+  "backtest_start_ns": 1000,
+  "backtest_end_ns": 2000,
+  "iterations": 110,
+  "quotes_processed": 110,
+  "total_events": 8,
+  "total_orders": 4,
+  "total_positions": 2,
+  "fills_observed": 4,
+  "filled_sides": ["buy", "sell", "buy", "sell"],
+  "fills": [],
+  "summary": {{}},
+  "stats_pnls": {{}},
+  "stats_returns": {{}},
+  "stats_general": {{}},
+  "simulation_notice": "offline simulation"
+}}"#,
+        "0".repeat(64)
+    );
+    fs::write(&bad_report_path, &bad_report).unwrap();
+    let bad_record = cli()
+        .args(["control", "record-backtest-report"])
+        .arg(&bad_report_path)
+        .args(["--generation", "1", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!bad_record.status.success());
+    assert!(String::from_utf8_lossy(&bad_record.stderr).contains("spec hash mismatch"));
+
+    // Valid matching report succeeds and updates run status + fills path.
+    let good_report_path = dir.path().join("good-report.json");
+    let good_report = bad_report.replace(&"0".repeat(64), &expected_hash_hex);
+    fs::write(&good_report_path, &good_report).unwrap();
+    let fills_csv_path = dir.path().join("fills.csv");
+    fs::write(&fills_csv_path, "ts_event_ns,side\n").unwrap();
+
+    let good_record = cli()
+        .args(["control", "record-backtest-report"])
+        .arg(&good_report_path)
+        .args(["--generation", "1", "--fills-csv"])
+        .arg(&fills_csv_path)
+        .args(["--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        good_record.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&good_record.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&good_record.stdout);
+    assert!(stdout.contains("observed_state: stopped"));
+    assert!(stdout.contains("digest=blake3:deadbeef"));
+
+    let list = cli()
+        .args(["control", "list", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("bt-control-cli"));
+}
+
+#[test]
+fn cli_control_submit_malformed_toml_never_echoes_secret_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let spec_path = dir.path().join("broken.toml");
+    fs::write(&spec_path, "run_id = \"M3_SECRET_SENTINEL").unwrap();
+
+    let out = cli()
+        .args(["control", "submit-paper"])
+        .arg(&spec_path)
+        .args(["--idempotency-key", "idem-broken", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("M3_SECRET_SENTINEL"));
+    assert!(!state_dir.join("control-state.json").exists());
+}

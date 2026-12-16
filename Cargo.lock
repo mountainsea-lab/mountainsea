@@ -1308,8 +1308,10 @@ name = "mountainsea-cli"
 version = "0.1.0"
 dependencies = [
  "mountainsea-backtest",
+ "mountainsea-control",
  "mountainsea-core",
  "mountainsea-nautilus",
+ "serde_json",
  "tempfile",
  "thiserror",
  "toml 0.8.23",
@@ -1322,6 +1324,7 @@ dependencies = [
  "mountainsea-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

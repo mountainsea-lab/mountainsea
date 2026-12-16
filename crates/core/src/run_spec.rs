@@ -116,3 +116,56 @@ pub struct RunSpec {
 /// References may affect this digest; the secret values behind them must never do so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpecHash(pub [u8; 32]);
+
+impl SpecHash {
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(64);
+        for byte in self.0 {
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            let hi = decode_hex_nibble(pair[0])?;
+            let lo = decode_hex_nibble(pair[1])?;
+            *slot = (hi << 4) | lo;
+        }
+        Some(Self(out))
+    }
+}
+
+const fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpecHash;
+
+    #[test]
+    fn spec_hash_hex_roundtrip_and_invalid_input_rejection() {
+        let hash = SpecHash([0xAB; 32]);
+        let hex = hash.to_hex();
+        assert_eq!(hex.len(), 64);
+        assert_eq!(SpecHash::from_hex(&hex), Some(hash));
+        assert_eq!(SpecHash::from_hex(&hex.to_uppercase()), Some(hash));
+        assert_eq!(SpecHash::from_hex("short"), None);
+        assert_eq!(SpecHash::from_hex(&"z".repeat(64)), None);
+    }
+}

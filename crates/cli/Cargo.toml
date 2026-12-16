@@ -16,8 +16,10 @@ backtest-engine = ["mountainsea-nautilus/backtest-engine"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+mountainsea-control = { path = "../control" }
 mountainsea-backtest = { path = "../backtest", default-features = false }
 mountainsea-nautilus = { path = "../nautilus" }
+serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
