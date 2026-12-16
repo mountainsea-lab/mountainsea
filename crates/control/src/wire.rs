@@ -1,7 +1,38 @@
 //! Versioned wire contracts. These types intentionally do not reuse local TOML DTOs.
 //! Convert between these DTOs and domain `RunSpec` through explicit, validated mappings.
-use mountainsea_core::{SpecHash, TradingProfile};
+use mountainsea_core::{
+    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
+    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef,
+    SpecHash, StrategyRef, TradingProfile, Venue,
+    config::{ConfigError, canonical_spec_hash, validate_static},
+};
 use serde::{Deserialize, Serialize};
+
+use crate::StartRunCommand;
+
+pub const API_SCHEMA_VERSION_V1: u32 = 1;
+pub const WORKER_PROTOCOL_VERSION_V1: u32 = 1;
+pub const WORKER_SPEC_SCHEMA_VERSION_V1: u32 = 1;
+
+/// Errors returned when validating and converting versioned wire DTOs into domain types.
+/// Error strings never echo untrusted input values or secret references.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WireMappingError {
+    #[error("unsupported API schema version: {0}")]
+    UnsupportedApiSchemaVersion(u32),
+    #[error("unsupported worker protocol version: {0}")]
+    UnsupportedProtocolVersion(u32),
+    #[error("unsupported worker spec schema version: {0}")]
+    UnsupportedSpecSchemaVersion(u32),
+    #[error("required wire field must not be empty: {path}")]
+    EmptyField { path: &'static str },
+    #[error("invalid wire field value at {path}")]
+    InvalidField { path: &'static str },
+    #[error("worker command spec hash does not match run specification")]
+    SpecHashMismatch,
+    #[error("static validation failed: {0}")]
+    StaticValidation(#[from] ConfigError),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +99,7 @@ pub struct WorkerCommandEnvelopeV1 {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 /// Commands available in protocol v1. Live execution is intentionally not an executable variant.
 pub enum WorkerCommandV1 {
     StartPaperRun {
@@ -99,9 +131,471 @@ pub enum WorkerStopPolicyV1 {
     Immediate,
 }
 
+/// Validated domain representation produced from [`ApiSubmitRunRequestV1`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedApiSubmission {
+    pub idempotency_key: String,
+    pub spec: RunSpec,
+    pub spec_hash: SpecHash,
+}
+
+impl ValidatedApiSubmission {
+    #[must_use]
+    pub fn into_start_command(self, generation: u64) -> StartRunCommand {
+        StartRunCommand {
+            idempotency_key: self.idempotency_key,
+            generation,
+            spec: self.spec,
+        }
+    }
+
+    /// Packs this validated Paper submission into a fenced v1 worker start command envelope.
+    pub fn to_worker_start_envelope(
+        &self,
+        command_id: impl Into<String>,
+        generation: u64,
+        expires_at_unix_ms: u64,
+        authorization_refs: Vec<String>,
+    ) -> Result<WorkerCommandEnvelopeV1, WireMappingError> {
+        let command_id = require_non_empty(command_id.into(), "command_id")?;
+        validate_authorization_refs(&authorization_refs)?;
+        let run_spec = WorkerRunSpecV1::from_run_spec(&self.spec)?;
+        Ok(WorkerCommandEnvelopeV1 {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            command_id,
+            idempotency_key: self.idempotency_key.clone(),
+            run_id: self.spec.run_id.0.clone(),
+            generation,
+            expires_at_unix_ms,
+            spec_hash: self.spec_hash,
+            command: WorkerCommandV1::StartPaperRun {
+                run_spec,
+                authorization_refs,
+            },
+        })
+    }
+}
+
+/// Validated domain command produced from [`WorkerCommandEnvelopeV1`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedWorkerCommand {
+    pub command_id: String,
+    pub idempotency_key: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub expires_at_unix_ms: u64,
+    pub spec_hash: SpecHash,
+    pub action: ValidatedWorkerAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidatedWorkerAction {
+    StartPaperRun {
+        spec: Box<RunSpec>,
+        authorization_refs: Vec<String>,
+    },
+    StopRun {
+        stop_policy: WorkerStopPolicyV1,
+    },
+}
+
+impl ApiSubmitRunRequestV1 {
+    /// Explicitly validates the v1 API submission payload and maps it into a domain [`RunSpec`].
+    pub fn into_validated_submission(self) -> Result<ValidatedApiSubmission, WireMappingError> {
+        map_api_submit_request_v1(self)
+    }
+}
+
+impl TryFrom<ApiSubmitRunRequestV1> for ValidatedApiSubmission {
+    type Error = WireMappingError;
+
+    fn try_from(value: ApiSubmitRunRequestV1) -> Result<Self, Self::Error> {
+        map_api_submit_request_v1(value)
+    }
+}
+
+impl WorkerCommandEnvelopeV1 {
+    /// Explicitly validates the v1 worker command envelope, including schema versions and spec hash.
+    pub fn into_validated_command(self) -> Result<ValidatedWorkerCommand, WireMappingError> {
+        map_worker_command_envelope_v1(self)
+    }
+}
+
+impl TryFrom<WorkerCommandEnvelopeV1> for ValidatedWorkerCommand {
+    type Error = WireMappingError;
+
+    fn try_from(value: WorkerCommandEnvelopeV1) -> Result<Self, Self::Error> {
+        map_worker_command_envelope_v1(value)
+    }
+}
+
+impl WorkerRunSpecV1 {
+    /// Converts a statically validated domain [`RunSpec`] into a v1 worker wire payload.
+    pub fn from_run_spec(spec: &RunSpec) -> Result<Self, WireMappingError> {
+        if spec.schema_version != WORKER_SPEC_SCHEMA_VERSION_V1 {
+            return Err(WireMappingError::UnsupportedSpecSchemaVersion(
+                spec.schema_version,
+            ));
+        }
+        validate_static(spec)?;
+        let data_clients = spec
+            .data_clients
+            .iter()
+            .map(|client| {
+                let credential_reference_id = match &client.credential_ref {
+                    Some(reference) => {
+                        let validated = validate_opaque_ref(
+                            reference.0.clone(),
+                            "data_clients.credential_reference_id",
+                        )?;
+                        Some(validated)
+                    }
+                    None => None,
+                };
+                Ok(ApiDataClientInputV1 {
+                    client_id: require_non_empty(client.id.0.clone(), "data_clients.client_id")?,
+                    venue: venue_to_wire(client.venue).to_owned(),
+                    product: product_to_wire(client.product).to_owned(),
+                    instruments: client
+                        .instruments
+                        .iter()
+                        .map(|instrument| {
+                            require_non_empty(instrument.0.clone(), "data_clients.instruments")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    subscriptions: client
+                        .subscriptions
+                        .iter()
+                        .map(|subscription| subscription_to_wire(*subscription).to_owned())
+                        .collect(),
+                    credential_reference_id,
+                })
+            })
+            .collect::<Result<Vec<_>, WireMappingError>>()?;
+        Ok(Self {
+            spec_schema_version: WORKER_SPEC_SCHEMA_VERSION_V1,
+            trading_profile: spec.trading_profile,
+            strategy: ApiStrategyRefV1 {
+                key: require_non_empty(spec.strategy.key.clone(), "strategy.key")?,
+                version: require_non_empty(spec.strategy.version.clone(), "strategy.version")?,
+            },
+            data_clients,
+            execution: ApiPaperExecutionInputV1 {
+                client_id: require_non_empty(spec.execution.id.0.clone(), "execution.client_id")?,
+                mode: execution_mode_to_wire(spec.execution.mode).to_owned(),
+                venue: venue_to_wire(spec.execution.venue).to_owned(),
+                product: product_to_wire(spec.execution.product).to_owned(),
+                account_binding_id: require_non_empty(
+                    spec.execution.account_binding.0.clone(),
+                    "execution.account_binding_id",
+                )?,
+            },
+            risk_profile: require_non_empty(spec.risk_profile.clone(), "risk_profile")?,
+        })
+    }
+}
+
+/// Validates and converts an [`ApiSubmitRunRequestV1`] into a domain [`RunSpec`] and [`SpecHash`].
+pub fn map_api_submit_request_v1(
+    request: ApiSubmitRunRequestV1,
+) -> Result<ValidatedApiSubmission, WireMappingError> {
+    if request.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return Err(WireMappingError::UnsupportedApiSchemaVersion(
+            request.api_schema_version,
+        ));
+    }
+    let idempotency_key = require_non_empty(request.idempotency_key, "idempotency_key")?;
+    let run = request.requested_run;
+    let spec = map_common_run_fields(
+        run.run_id,
+        run.trading_profile,
+        run.strategy,
+        run.data_clients,
+        run.execution,
+        run.risk_profile,
+    )?;
+    let spec_hash = canonical_spec_hash(&spec);
+    Ok(ValidatedApiSubmission {
+        idempotency_key,
+        spec,
+        spec_hash,
+    })
+}
+
+/// Validates and converts a [`WorkerCommandEnvelopeV1`] into a domain [`ValidatedWorkerCommand`].
+pub fn map_worker_command_envelope_v1(
+    envelope: WorkerCommandEnvelopeV1,
+) -> Result<ValidatedWorkerCommand, WireMappingError> {
+    if envelope.protocol_version != WORKER_PROTOCOL_VERSION_V1 {
+        return Err(WireMappingError::UnsupportedProtocolVersion(
+            envelope.protocol_version,
+        ));
+    }
+    let command_id = require_non_empty(envelope.command_id, "command_id")?;
+    let idempotency_key = require_non_empty(envelope.idempotency_key, "idempotency_key")?;
+    let run_id = require_non_empty(envelope.run_id, "run_id")?;
+
+    let action = match envelope.command {
+        WorkerCommandV1::StartPaperRun {
+            run_spec,
+            authorization_refs,
+        } => {
+            if run_spec.spec_schema_version != WORKER_SPEC_SCHEMA_VERSION_V1 {
+                return Err(WireMappingError::UnsupportedSpecSchemaVersion(
+                    run_spec.spec_schema_version,
+                ));
+            }
+            validate_authorization_refs(&authorization_refs)?;
+            let spec = map_common_run_fields(
+                run_id.clone(),
+                run_spec.trading_profile,
+                run_spec.strategy,
+                run_spec.data_clients,
+                run_spec.execution,
+                run_spec.risk_profile,
+            )?;
+            let computed_hash = canonical_spec_hash(&spec);
+            if computed_hash != envelope.spec_hash {
+                return Err(WireMappingError::SpecHashMismatch);
+            }
+            ValidatedWorkerAction::StartPaperRun {
+                spec: Box::new(spec),
+                authorization_refs,
+            }
+        }
+        WorkerCommandV1::StopRun { stop_policy } => ValidatedWorkerAction::StopRun { stop_policy },
+    };
+
+    Ok(ValidatedWorkerCommand {
+        command_id,
+        idempotency_key,
+        run_id: RunId(run_id),
+        generation: envelope.generation,
+        expires_at_unix_ms: envelope.expires_at_unix_ms,
+        spec_hash: envelope.spec_hash,
+        action,
+    })
+}
+
+fn map_common_run_fields(
+    run_id: String,
+    trading_profile: TradingProfile,
+    strategy: ApiStrategyRefV1,
+    data_clients: Vec<ApiDataClientInputV1>,
+    execution: ApiPaperExecutionInputV1,
+    risk_profile: String,
+) -> Result<RunSpec, WireMappingError> {
+    let run_id = RunId(require_non_empty(run_id, "run_id")?);
+    let strategy = StrategyRef {
+        key: require_non_empty(strategy.key, "strategy.key")?,
+        version: require_non_empty(strategy.version, "strategy.version")?,
+    };
+    let data_clients = data_clients
+        .into_iter()
+        .map(map_data_client_input)
+        .collect::<Result<Vec<_>, _>>()?;
+    let execution = map_execution_input(execution)?;
+    let risk_profile = require_non_empty(risk_profile, "risk_profile")?;
+
+    let spec = RunSpec {
+        schema_version: WORKER_SPEC_SCHEMA_VERSION_V1,
+        run_id,
+        kind: RunKind::Trading,
+        trading_profile,
+        strategy,
+        data_clients,
+        execution,
+        risk_profile,
+    };
+    validate_static(&spec)?;
+    Ok(spec)
+}
+
+fn map_data_client_input(input: ApiDataClientInputV1) -> Result<DataClientSpec, WireMappingError> {
+    let id = ClientId(require_non_empty(
+        input.client_id,
+        "data_clients.client_id",
+    )?);
+    let venue = parse_venue(&input.venue, "data_clients.venue")?;
+    let product = parse_product(&input.product, "data_clients.product")?;
+    let instruments = input
+        .instruments
+        .into_iter()
+        .map(|instrument| {
+            require_non_empty(instrument, "data_clients.instruments").map(InstrumentId)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let subscriptions = input
+        .subscriptions
+        .into_iter()
+        .map(|subscription| parse_subscription(&subscription, "data_clients.subscriptions"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (market_data_profile, credential_ref) = match input.credential_reference_id {
+        None => (MarketDataProfile::PublicStream, None),
+        Some(raw) => {
+            let reference = validate_opaque_ref(raw, "data_clients.credential_reference_id")?;
+            (
+                MarketDataProfile::AuthenticatedStream,
+                Some(SecretRef(reference)),
+            )
+        }
+    };
+    Ok(DataClientSpec {
+        id,
+        venue,
+        product,
+        environment: DataEnvironment::Live,
+        market_data_profile,
+        instruments,
+        subscriptions,
+        credential_ref,
+    })
+}
+
+fn map_execution_input(input: ApiPaperExecutionInputV1) -> Result<ExecutionSpec, WireMappingError> {
+    let id = ClientId(require_non_empty(input.client_id, "execution.client_id")?);
+    let mode = parse_execution_mode(&input.mode, "execution.mode")?;
+    let venue = parse_venue(&input.venue, "execution.venue")?;
+    let product = parse_product(&input.product, "execution.product")?;
+    let account_binding = AccountBinding(require_non_empty(
+        input.account_binding_id,
+        "execution.account_binding_id",
+    )?);
+    Ok(ExecutionSpec {
+        id,
+        mode,
+        venue,
+        product,
+        account_binding,
+    })
+}
+
+fn require_non_empty(value: String, path: &'static str) -> Result<String, WireMappingError> {
+    if value.trim().is_empty() {
+        return Err(WireMappingError::EmptyField { path });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(WireMappingError::InvalidField { path });
+    }
+    Ok(value)
+}
+
+fn validate_opaque_ref(value: String, path: &'static str) -> Result<String, WireMappingError> {
+    require_non_empty(value, path)
+}
+
+fn validate_authorization_refs(refs: &[String]) -> Result<(), WireMappingError> {
+    for reference in refs {
+        if reference.trim().is_empty() {
+            return Err(WireMappingError::EmptyField {
+                path: "command.authorization_refs",
+            });
+        }
+        if reference.chars().any(char::is_control) {
+            return Err(WireMappingError::InvalidField {
+                path: "command.authorization_refs",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_venue(value: &str, path: &'static str) -> Result<Venue, WireMappingError> {
+    match value {
+        "binance" => Ok(Venue::Binance),
+        _ => Err(WireMappingError::InvalidField { path }),
+    }
+}
+
+fn parse_product(value: &str, path: &'static str) -> Result<Product, WireMappingError> {
+    match value {
+        "usd_m" => Ok(Product::UsdM),
+        "spot" => Ok(Product::Spot),
+        _ => Err(WireMappingError::InvalidField { path }),
+    }
+}
+
+fn parse_subscription(
+    value: &str,
+    path: &'static str,
+) -> Result<DataSubscription, WireMappingError> {
+    match value {
+        "quotes" => Ok(DataSubscription::Quotes),
+        "trades" => Ok(DataSubscription::Trades),
+        _ => Err(WireMappingError::InvalidField { path }),
+    }
+}
+
+fn parse_execution_mode(
+    value: &str,
+    path: &'static str,
+) -> Result<ExecutionMode, WireMappingError> {
+    match value {
+        "sandbox" => Ok(ExecutionMode::Sandbox),
+        _ => Err(WireMappingError::InvalidField { path }),
+    }
+}
+
+const fn venue_to_wire(venue: Venue) -> &'static str {
+    match venue {
+        Venue::Binance => "binance",
+    }
+}
+
+const fn product_to_wire(product: Product) -> &'static str {
+    match product {
+        Product::UsdM => "usd_m",
+        Product::Spot => "spot",
+    }
+}
+
+const fn subscription_to_wire(subscription: DataSubscription) -> &'static str {
+    match subscription {
+        DataSubscription::Quotes => "quotes",
+        DataSubscription::Trades => "trades",
+    }
+}
+
+const fn execution_mode_to_wire(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::Sandbox => "sandbox",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn valid_api_request() -> ApiSubmitRunRequestV1 {
+        ApiSubmitRunRequestV1 {
+            api_schema_version: API_SCHEMA_VERSION_V1,
+            idempotency_key: "idem-paper-btc-1".into(),
+            requested_run: ApiRunInputV1 {
+                run_id: "paper-btc-1".into(),
+                trading_profile: TradingProfile::Paper,
+                strategy: ApiStrategyRefV1 {
+                    key: "smoke.exec-tester".into(),
+                    version: "1.0.0".into(),
+                },
+                data_clients: vec![ApiDataClientInputV1 {
+                    client_id: "binance-md".into(),
+                    venue: "binance".into(),
+                    product: "usd_m".into(),
+                    instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+                    subscriptions: vec!["quotes".into(), "trades".into()],
+                    credential_reference_id: None,
+                }],
+                execution: ApiPaperExecutionInputV1 {
+                    client_id: "binance-paper".into(),
+                    mode: "sandbox".into(),
+                    venue: "binance".into(),
+                    product: "usd_m".into(),
+                    account_binding_id: "paper:btc".into(),
+                },
+                risk_profile: "paper-conservative".into(),
+            },
+        }
+    }
 
     #[test]
     fn api_schema_cannot_represent_secret_material_or_arbitrary_endpoint() {
@@ -154,5 +648,196 @@ mod tests {
         ] {
             assert!(!json.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn maps_valid_v1_api_submission_and_roundtrips_worker_envelope_with_stable_hash() {
+        let submission = valid_api_request().into_validated_submission().unwrap();
+        assert_eq!(submission.idempotency_key, "idem-paper-btc-1");
+        assert_eq!(submission.spec.run_id, RunId("paper-btc-1".into()));
+        assert_eq!(submission.spec.kind, RunKind::Trading);
+        assert_eq!(submission.spec.trading_profile, TradingProfile::Paper);
+        assert_eq!(
+            submission.spec.data_clients[0].market_data_profile,
+            MarketDataProfile::PublicStream
+        );
+        assert_eq!(submission.spec.data_clients[0].credential_ref, None);
+        assert_eq!(submission.spec_hash, canonical_spec_hash(&submission.spec));
+
+        let envelope = submission
+            .to_worker_start_envelope("cmd-1", 4, 1_900_000_000_000, vec!["auth-ref-1".into()])
+            .unwrap();
+        let validated = envelope.into_validated_command().unwrap();
+        assert_eq!(validated.command_id, "cmd-1");
+        assert_eq!(validated.generation, 4);
+        assert_eq!(validated.spec_hash, submission.spec_hash);
+        match validated.action {
+            ValidatedWorkerAction::StartPaperRun {
+                spec,
+                authorization_refs,
+            } => {
+                assert_eq!(*spec, submission.spec);
+                assert_eq!(authorization_refs, vec!["auth-ref-1".to_owned()]);
+            }
+            ValidatedWorkerAction::StopRun { .. } => panic!("expected StartPaperRun"),
+        }
+    }
+
+    #[test]
+    fn maps_authenticated_data_reference_to_authenticated_market_data_profile() {
+        let mut request = valid_api_request();
+        request.requested_run.data_clients[0].credential_reference_id =
+            Some("secret-ref:binance-md-1".into());
+        let submission = request.into_validated_submission().unwrap();
+        assert_eq!(
+            submission.spec.data_clients[0].market_data_profile,
+            MarketDataProfile::AuthenticatedStream
+        );
+        assert_eq!(
+            submission.spec.data_clients[0].credential_ref,
+            Some(SecretRef("secret-ref:binance-md-1".into()))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_api_protocol_and_spec_schema_versions() {
+        let mut api = valid_api_request();
+        api.api_schema_version = 2;
+        assert_eq!(
+            api.into_validated_submission().unwrap_err(),
+            WireMappingError::UnsupportedApiSchemaVersion(2)
+        );
+
+        let submission = valid_api_request().into_validated_submission().unwrap();
+        let mut bad_proto = submission
+            .to_worker_start_envelope("cmd-1", 1, 100, vec![])
+            .unwrap();
+        bad_proto.protocol_version = 9;
+        assert_eq!(
+            bad_proto.into_validated_command().unwrap_err(),
+            WireMappingError::UnsupportedProtocolVersion(9)
+        );
+
+        let mut bad_spec = submission
+            .to_worker_start_envelope("cmd-1", 1, 100, vec![])
+            .unwrap();
+        if let WorkerCommandV1::StartPaperRun {
+            ref mut run_spec, ..
+        } = bad_spec.command
+        {
+            run_spec.spec_schema_version = 3;
+        }
+        assert_eq!(
+            bad_spec.into_validated_command().unwrap_err(),
+            WireMappingError::UnsupportedSpecSchemaVersion(3)
+        );
+    }
+
+    #[test]
+    fn rejects_worker_command_with_mismatched_spec_hash() {
+        let submission = valid_api_request().into_validated_submission().unwrap();
+        let mut envelope = submission
+            .to_worker_start_envelope("cmd-1", 2, 100, vec![])
+            .unwrap();
+        envelope.spec_hash = SpecHash([0xAB; 32]);
+        assert_eq!(
+            envelope.into_validated_command().unwrap_err(),
+            WireMappingError::SpecHashMismatch
+        );
+    }
+
+    #[test]
+    fn canonical_hash_accepts_reordered_subscriptions_in_worker_envelope() {
+        let submission = valid_api_request().into_validated_submission().unwrap();
+        let mut envelope = submission
+            .to_worker_start_envelope("cmd-1", 2, 100, vec![])
+            .unwrap();
+        if let WorkerCommandV1::StartPaperRun {
+            ref mut run_spec, ..
+        } = envelope.command
+        {
+            run_spec.data_clients[0].subscriptions.reverse();
+        }
+        let validated = envelope.into_validated_command().unwrap();
+        assert_eq!(validated.spec_hash, submission.spec_hash);
+    }
+
+    #[test]
+    fn validates_stop_run_envelope_without_requiring_full_run_spec() {
+        let envelope = WorkerCommandEnvelopeV1 {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            command_id: "cmd-stop-1".into(),
+            idempotency_key: "idem-stop-1".into(),
+            run_id: "paper-btc-1".into(),
+            generation: 5,
+            expires_at_unix_ms: 999,
+            spec_hash: SpecHash([1; 32]),
+            command: WorkerCommandV1::StopRun {
+                stop_policy: WorkerStopPolicyV1::Graceful,
+            },
+        };
+        let validated = envelope.into_validated_command().unwrap();
+        assert_eq!(
+            validated.action,
+            ValidatedWorkerAction::StopRun {
+                stop_policy: WorkerStopPolicyV1::Graceful,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_live_profile_duplicate_clients_and_never_echoes_sentinel_inputs() {
+        let mut live_req = valid_api_request();
+        live_req.requested_run.trading_profile = TradingProfile::Live;
+        assert!(matches!(
+            live_req.into_validated_submission(),
+            Err(WireMappingError::StaticValidation(
+                ConfigError::UnsupportedProfileCombination { .. }
+            ))
+        ));
+
+        let mut dup_req = valid_api_request();
+        dup_req.requested_run.execution.client_id = "binance-md".into();
+        assert!(matches!(
+            dup_req.into_validated_submission(),
+            Err(WireMappingError::StaticValidation(
+                ConfigError::DuplicateClientId(_)
+            ))
+        ));
+
+        let sentinel = "WIRE_SENTINEL_SECRET_VALUE";
+        let mut bad_mode = valid_api_request();
+        bad_mode.requested_run.execution.mode = sentinel.into();
+        let err = bad_mode.into_validated_submission().unwrap_err();
+        assert_eq!(
+            err,
+            WireMappingError::InvalidField {
+                path: "execution.mode"
+            }
+        );
+        assert!(!err.to_string().contains(sentinel));
+        assert!(!format!("{err:?}").contains(sentinel));
+
+        let mut bad_cred_ref = valid_api_request();
+        bad_cred_ref.requested_run.data_clients[0].credential_reference_id =
+            Some(format!("{sentinel}\nnewline"));
+        let err = bad_cred_ref.into_validated_submission().unwrap_err();
+        assert_eq!(
+            err,
+            WireMappingError::InvalidField {
+                path: "data_clients.credential_reference_id"
+            }
+        );
+        assert!(!err.to_string().contains(sentinel));
+        assert!(!format!("{err:?}").contains(sentinel));
+
+        let mut empty_idem = valid_api_request();
+        empty_idem.idempotency_key = "   ".into();
+        assert_eq!(
+            empty_idem.into_validated_submission().unwrap_err(),
+            WireMappingError::EmptyField {
+                path: "idempotency_key"
+            }
+        );
     }
 }
