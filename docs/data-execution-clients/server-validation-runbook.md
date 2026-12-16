@@ -263,10 +263,12 @@ cargo test -p mountainsea-worker \
 ```
 
 之后在不会访问公网的 local fixture 中验证实际 callback 到状态推进的对应关系，再更新本手册。上面命令当前不能证明生产 readiness 已接线。
-测试输出：
-running 21 tests
-test readiness::tests::readiness_marks_fatal_failure_and_rejects_later_progress ... ok
+
+第一个测试输出：
+running 22 tests
+test readiness::tests::lifecycle_events_can_arrive_out_of_order_without_skipping_readiness_gates ... ok
 test readiness::tests::readiness_advances_only_through_ordered_observations ... ok
+test readiness::tests::readiness_marks_fatal_failure_and_rejects_later_progress ... ok
 test readiness::tests::readiness_rejects_skipped_or_repeated_phases ... ok
 test readiness::tests::repeated_market_data_is_not_a_ready_transition ... ok
 test readiness::tests::shutdown_timeout_never_reports_stopped ... ok
@@ -287,7 +289,63 @@ test tests::live_assembler::paper_assembler_rejects_non_sandbox_execution ... ok
 test tests::live_assembler::paper_assembler_rejects_unregistered_strategy_version ... ok
 test tests::profile_selection_does_not_change_the_platform_profile ... ok
 
-test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+第二个测试输出：
+running 19 tests
+test task5_tests::authorization_context_cannot_be_reused_for_another_run_or_live_profile ... ok
+test task5_tests::expired_command_is_rejected_before_secret_provider_side_effect ... ok
+test task5_tests::anonymous_paper_run_creates_no_secret_request_or_provider_call ... ok
+test task5_tests::paper_authenticated_data_request_is_scoped_to_market_data_only ... ok
+test task5_tests::missing_client_authorization_is_denied_before_secret_resolution ... ok
+test task5_tests::provider_failure_is_mapped_to_safe_error_and_no_partial_preflight ... ok
+test task5_tests::secret_lease_is_redacted_and_expires_without_serializable_or_clone_contracts ... ok
+test task5_tests::secret_request_carries_deadline_and_opaque_authorization_scope ... ok
+test task5_tests::public_stream_with_credential_reference_is_rejected_without_echo ... ok
+test task5_tests::spec_hash_mismatch_is_rejected_before_secret_provider_side_effect ... ok
+test task5_tests::static_domain_validation_failure_precedes_any_secret_provider_lookup ... ok
+test task5_tests::stale_generation_is_rejected_before_secret_provider_side_effect ... ok
+test task6_tests::stale_generation_stops_before_factory_build_or_secret_resolution ... ok
+test task7_tests::local_paper_prepare_accepts_anonymous_public_sandbox_spec ... ok
+test task6_tests::anonymous_paper_bootstrap_holds_static_registration_without_starting_node_or_resolving_secrets ... ok
+test task7_tests::local_paper_prepare_rejects_any_data_credential_reference ... ok
+test task7_tests::local_paper_prepare_rejects_authenticated_data_profile_without_reading_credentials ... ok
+test task7_tests::local_paper_prepare_rejects_non_paper_execution_before_registration ... ok
+test tests::backtest_and_trading_are_distinct_process_roles ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src/bin/backtest-worker.rs (target/debug/build/mountainsea-worker/e6edd4cbb2dbc348/out/mountainsea_backtest_worker-e6edd4cbb2dbc348)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/trading-worker.rs (target/debug/build/mountainsea-worker/40aecb6bf91c737b/out/mountainsea_trading_worker-40aecb6bf91c737b)
+
+running 3 tests
+test tests::parses_explicit_paper_run_without_starting_it ... ok
+test tests::parses_static_validation_without_runtime_side_effects ... ok
+test tests::rejects_unknown_missing_and_extra_arguments ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/paper_live_node.rs (target/debug/build/mountainsea-worker/7882edd9d6b790a2/out/paper_live_node-7882edd9d6b790a2)
+
+running 5 tests
+test rejects_authenticated_profile_before_building_registrations ... ok
+test rejects_credential_references_without_echoing_the_reference ... ok
+test rejects_non_paper_and_non_sandbox_profiles_before_node_construction ... ok
+test rejects_non_trading_runs_before_node_construction ... ok
+test prepare_exposes_only_public_data_and_simulated_execution_identities ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+Doc-tests mountainsea_worker
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 ## V7. Bounded shutdown 与错误/超时清理（当前未实现）
 
