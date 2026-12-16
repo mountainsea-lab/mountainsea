@@ -1,9 +1,14 @@
 //! Core domain types shared across MountainSea modules.
 
+mod backtest_spec;
 pub mod config;
 mod run;
 mod run_spec;
 
+pub use backtest_spec::{
+    BacktestAccountType, BacktestBookType, BacktestDataFormat, BacktestDataSourceSpec,
+    BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec,
+};
 pub use run::{RunId, RunState, StateTransitionError, StrategyRef, TradingProfile};
 pub use run_spec::RunSpec;
 pub use run_spec::{

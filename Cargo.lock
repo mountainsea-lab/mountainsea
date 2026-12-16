@@ -1296,6 +1296,11 @@ name = "mountainsea-backtest"
 version = "0.1.0"
 dependencies = [
  "mountainsea-core",
+ "mountainsea-nautilus",
+ "mountainsea-strategy",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1339,6 +1344,7 @@ dependencies = [
  "log",
  "mountainsea-core",
  "mountainsea-strategy",
+ "nautilus-backtest",
  "nautilus-binance",
  "nautilus-common",
  "nautilus-core",
@@ -1358,6 +1364,7 @@ name = "mountainsea-strategy"
 version = "0.1.0"
 dependencies = [
  "mountainsea-core",
+ "serde",
  "serde_json",
  "thiserror",
 ]
@@ -1377,8 +1384,10 @@ dependencies = [
 name = "mountainsea-worker"
 version = "0.1.0"
 dependencies = [
+ "mountainsea-backtest",
  "mountainsea-core",
  "mountainsea-trading",
+ "tempfile",
  "thiserror",
  "toml 0.8.23",
  "zeroize",
@@ -1395,6 +1404,36 @@ dependencies = [
  "nautilus-core",
  "nautilus-model",
  "rust_decimal",
+]
+
+[[package]]
+name = "nautilus-backtest"
+version = "0.70.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bon",
+ "indexmap",
+ "jiff",
+ "log",
+ "nautilus-analysis",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-data",
+ "nautilus-execution",
+ "nautilus-model",
+ "nautilus-portfolio",
+ "nautilus-risk",
+ "nautilus-system",
+ "nautilus-trading",
+ "parking_lot 0.13.0",
+ "ruint",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "ustr",
 ]
 
 [[package]]

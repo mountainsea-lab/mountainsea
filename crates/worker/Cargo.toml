@@ -13,18 +13,28 @@ workspace = true
 default = []
 binance-usdm-data = ["dep:mountainsea-trading", "mountainsea-trading/binance-usdm-data"]
 paper-live-node = ["dep:mountainsea-trading", "binance-usdm-data", "mountainsea-trading/paper-live-node"]
+backtest-engine = ["mountainsea-backtest/backtest-engine"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+mountainsea-backtest = { path = "../backtest", default-features = false }
 toml.workspace = true
 mountainsea-trading = { path = "../trading", default-features = false, optional = true }
 thiserror.workspace = true
 zeroize = "1"
 
+[dev-dependencies]
+tempfile = "3"
+
 [[test]]
 name = "paper_live_node"
 path = "tests/paper_live_node.rs"
 required-features = ["paper-live-node"]
+
+[[test]]
+name = "backtest_worker"
+path = "tests/backtest_worker.rs"
+required-features = ["backtest-engine"]
 
 [[bin]]
 name = "mountainsea-backtest-worker"

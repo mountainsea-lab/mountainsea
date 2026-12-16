@@ -18,9 +18,11 @@ log = { version = "0.4", optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["sync", "time", "macros", "signal"], optional = true }
 nautilus-common.workspace = true
+nautilus-core = { workspace = true, optional = true }
 nautilus-model.workspace = true
 nautilus-sandbox.workspace = true
 nautilus-live = { workspace = true, default-features = false, optional = true }
+nautilus-backtest = { workspace = true, default-features = false, optional = true }
 nautilus-trading = { workspace = true, optional = true }
 nautilus-execution.workspace = true
 nautilus-binance = { workspace = true, optional = true }
@@ -33,6 +35,7 @@ default = []
 # currently includes both data and execution implementations and has no data-only feature.
 binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
 paper-live-node = ["dep:async-trait", "dep:nautilus-live", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]
+backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "dep:log"]
 
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }
@@ -49,3 +52,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 [[example]]
 name = "client_build_spike"
 required-features = ["paper-live-node", "binance-usdm-data"]
+
+[[test]]
+name = "backtest_paper_parity"
+path = "tests/backtest_paper_parity.rs"
+required-features = ["paper-live-node", "backtest-engine"]

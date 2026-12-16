@@ -2,6 +2,8 @@
 
 use mountainsea_core::TradingProfile;
 
+#[cfg(feature = "backtest-engine")]
+mod backtest;
 mod builders;
 mod capabilities;
 #[cfg(feature = "paper-live-node")]
@@ -12,9 +14,16 @@ mod observed_client;
 mod readiness;
 #[cfg(feature = "paper-live-node")]
 mod runtime;
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+mod shared_strategy;
 #[cfg(feature = "paper-live-node")]
 mod smoke;
 
+#[cfg(feature = "backtest-engine")]
+pub use backtest::{
+    BacktestEngineError, BacktestExecutionOutput, build_backtest_instrument, load_quote_ticks_csv,
+    parse_quote_ticks_csv, run_backtest_from_spec, run_backtest_with_quotes,
+};
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, DataProxyUrl, DataTransportOptions,
     build_data_client, build_data_client_with_transport, build_paper_execution_client,
@@ -40,6 +49,8 @@ pub use readiness::{
 pub use runtime::{
     PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig, run_paper_node,
 };
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+pub use shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {

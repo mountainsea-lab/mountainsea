@@ -5,6 +5,7 @@ use mountainsea_core::{DataEnvironment, ExecutionMode, Product, Venue};
 pub enum Capability {
     BinanceUsdmPublicData,
     SandboxExecution,
+    BacktestEngine,
     /// Reserved for explicit reporting that the product does not expose this builder.
     BinanceVenueExecution,
 }
@@ -68,6 +69,20 @@ pub fn compiled_capabilities() -> CapabilitySet {
             data_environment: Some(DataEnvironment::Live),
             execution_mode: None,
             required_feature: Some("binance-usdm-data"),
+        });
+        entries
+    };
+
+    #[cfg(feature = "backtest-engine")]
+    let entries = {
+        let mut entries = entries;
+        entries.push(CapabilityInfo {
+            capability: Capability::BacktestEngine,
+            venue: Some(Venue::Binance),
+            product: Some(Product::UsdM),
+            data_environment: None,
+            execution_mode: None,
+            required_feature: Some("backtest-engine"),
         });
         entries
     };

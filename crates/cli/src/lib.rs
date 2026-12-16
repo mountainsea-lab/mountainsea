@@ -153,6 +153,7 @@ fn report_for(spec: &RunSpec, capabilities: &CapabilitySet) -> ValidationReport 
         .map(|entry| match entry.capability {
             Capability::BinanceUsdmPublicData => "binance-usdm-public-data",
             Capability::SandboxExecution => "sandbox-execution",
+            Capability::BacktestEngine => "backtest-engine",
             Capability::BinanceVenueExecution => "binance-venue-execution",
         })
         .collect();
