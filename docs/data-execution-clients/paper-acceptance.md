@@ -2,7 +2,7 @@
 
 ## Current status
 
-**Public Binance data acceptance: Partially observed in a historical run, not accepted as complete.** The captured `paper-run` output in [`test001.txt`](test001.txt) shows that a run started on 2026-12-13 at 12:54:27 UTC, connected both Binance Futures public WebSockets, connected the Sandbox execution client, completed startup reconciliation, started the order-free smoke strategy, and entered the event loop. The capture contains no first market-data event, explicit instrument-ready observation, process exit status, stop request, or completed shutdown. A later repeat remains blocked by local proxy routing. No new external network run was performed while preparing this record.
+**Public Binance data acceptance: Partially observed on server (`VM-0-14-ubuntu`), not accepted as complete.** The captured `paper-run` output in [`test001.txt`](test001.txt) shows that a server run started on 2026-12-14 at 06:41:56 UTC (`nautilus 0.70.0`, `rustc 1.100.1`, `x86_64-unknown-linux-gnu`), registered `binance-usdm-md` and `binance-paper-sim`, connected both Binance Futures public WebSockets, connected the Sandbox execution client, completed startup reconciliation with 0 orders/fills/positions, started the order-free `SMOKE-001` strategy, and entered the event loop. The capture contains no first market-data event (current `NautilusSmokeStrategy` has an empty `on_start` and does not subscribe to quotes/trades yet), no explicit instrument-ready observation, and no stop request, completed shutdown, or exit code. Server offline tests for V2 (`validate-paper`), V3 (`paper_live_node` 5/5 and full worker 27/27), and V6 unit tests (`mountainsea-nautilus --lib` 22/22) passed and are recorded in [`server-validation-runbook.md`](server-validation-runbook.md).
 
 The historical run used [`examples/binance-usdm-btc-paper.toml`](../../examples/binance-usdm-btc-paper.toml), whose data client is public Binance USD-M with `environment = "live"`, while execution is `mode = "sandbox"`. The checked-in spec has no credential reference. This establishes the configured boundary and the logged Sandbox identity; it does not independently prove that no credential was available in the process environment or that no unlogged endpoint was contacted.
 
@@ -72,25 +72,25 @@ git diff --check
 
 The Clippy command checks the feature-on library and test targets. It excludes examples for the same example-only dependency reason described above.
 
-### 6. Historical manual public Binance data run (partial evidence)
+### 6. Server manual public Binance data run (partial evidence)
 
-The original captured output records Cargo launching:
+The captured output records running on `VM-0-14-ubuntu`:
 
 ```text
-target/debug/mountainsea-trading-worker paper-run examples/binance-usdm-btc-paper.toml
+./target/debug/mountainsea-trading-worker paper-run examples/binance-usdm-btc-paper.toml
 ```
 
-Evidence file: [`test001.txt`](test001.txt), SHA-256 `ee6ccf98ff1b04bc0f444e3643d6c1f9d6444fd6bb0b262c35459a07b98837af`. The file repeats the beginning of the log after the first complete startup sequence and ends mid-line, so it is treated as a partial capture. The run-spec SHA-256 at review time is `9a5e74fe057183446035424f5fd27e7c532496ce8df50ede63a54bb880346ab2`.
+Evidence file: [`test001.txt`](test001.txt), SHA-256 `d18531db974227ed5ed1ca2dc8e0335eaff4344ee1bcb6ba22b23117e2b64b2b` (superseding the earlier 2026-12-13 truncated capture). The run-spec SHA-256 measured on Linux (`VM-0-14-ubuntu`, LF line endings) is `9a5e74fe057183446035424f5fd27e7c532496ce8df50ede63a54bb880346ab2`.
 
-Observed from the capture:
+Observed from the capture (`2026-12-14T06:41:56Z`–`06:41:58Z`):
 
 - `DataClient-binance-usdm-md` and `ExecutionClient-binance-paper-sim` were registered.
-- Binance Futures market and public WebSockets reported connected.
+- Binance Futures market and public WebSockets reported connected (`Connected: client_id=binance-usdm-md`).
 - Sandbox execution reported connected for venue `BINANCE` and account `BINANCE-PAPER`.
 - Reconciliation completed with zero orders, fills, and positions.
-- The order-free `SMOKE-001` strategy and event loop started.
+- The order-free `SMOKE-001` strategy and event loop started (with Nautilus warning that `on_start` was not overridden).
 
-Not present in the capture: a received quote/trade, explicit instrument readiness, a stop request, teardown logs, or an exit code. Therefore this run is not a completed public-data or shutdown acceptance.
+Not present in the capture: a received quote/trade (current `NautilusSmokeStrategy` does not subscribe to market data), explicit instrument readiness, a stop request, teardown logs, or an exit code. Therefore this run is not a completed public-data or shutdown acceptance.
 
 ### 7. Future manual public Binance data acceptance rerun
 
@@ -118,22 +118,21 @@ Stop with `Ctrl-C` and wait for the node to report shutdown/disconnection comple
 
 | Field | Result |
 |---|---|
-| Run timestamp | 2026-12-13 12:54:27 UTC (historical partial capture) |
-| Spec identifier/hash | `examples/binance-usdm-btc-paper.toml`; SHA-256 `9a5e74fe057183446035424f5fd27e7c532496ce8df50ede63a54bb880346ab2` at review time |
-| Host egress/proxy evidence | Historical log shows two Binance public WebSockets connected; route/proxy mechanism not captured. A repeat is blocked by current local proxy routing. |
+| Run timestamp | 2026-12-14 06:41:56 UTC (`VM-0-14-ubuntu`, partial capture) |
+| Spec identifier/hash | `examples/binance-usdm-btc-paper.toml`; Linux LF SHA-256 `9a5e74fe057183446035424f5fd27e7c532496ce8df50ede63a54bb880346ab2` |
+| Host egress/proxy evidence | Server `VM-0-14-ubuntu` connected both Binance public WebSockets directly (`x86_64-unknown-linux-gnu`, `nautilus 0.70.0`). Local dev proxy diagnosis: Nautilus WebSocket does not inherit ambient `HTTP_PROXY`/`HTTPS_PROXY` when `BinanceDataClientConfig.proxy_url` is `None`. |
 | Public data connected | Observed: client and both public WebSockets logged `connected` |
-| Instrument ready | Not observed |
-| First market data observed | Not observed |
+| Instrument ready | Not observed (no explicit log/callback wired yet) |
+| First market data observed | Not observed (`SMOKE-001` does not subscribe to quotes/trades yet) |
 | Sandbox execution identity confirmed | Observed: `binance-paper-sim`, `BINANCE-PAPER`, venue `BINANCE` |
 | No order endpoint/credential observed | Spec has no credential reference and reconciliation reported zero orders/fills; absence of unlogged access is not independently proven |
-| Shutdown result | Not observed; capture ends after event-loop startup and then repeats/truncates |
-| Evidence/log reference | [`test001.txt`](test001.txt); SHA-256 `ee6ccf98ff1b04bc0f444e3643d6c1f9d6444fd6bb0b262c35459a07b98837af` |
+| Shutdown result | Not observed; capture ends at `Event loop starting` without Ctrl-C teardown or exit code |
+| Evidence/log reference | [`test001.txt`](test001.txt); SHA-256 `d18531db974227ed5ed1ca2dc8e0335eaff4344ee1bcb6ba22b23117e2b64b2b` |
 
 ## Boundaries and remaining work
 
-- Offline Sandbox integration: test-only order/fill, observed strategy start callback, deterministic barriers, and sequential same-process repeatability passed. The test explicitly requests stop and waits for the Hosted run future; it does not inject a stop timeout or prove cleanup after an early failure while the run future remains pending.
-- Readiness model: ordered transition unit tests pass, but the production Paper runner does not publish a readiness state. The current public Nautilus APIs expose a run loop and strategy callbacks, but no downstream hook for all required client-connected/instrument-ready lifecycle observations. Do not claim production `Ready` or bind the model to synthetic events.
-- Bounded shutdown: not implemented for the production worker. Nautilus `run_with_mode` owns the event loop and performs `finalize_stop()` only as that loop exits. Timing out and dropping its future would cancel that teardown, so a timeout wrapper is not a safe substitute. A supported API/coordinator must request stop and keep servicing/awaiting finalization before it can report `Stopped`; deadline expiry must remain `StopIncomplete`.
-- Worker static prepare/rejection boundary: passed offline. It does not start the production Binance data client.
-- Public Binance data acceptance and deployment egress inspection: a historical partial run proved public WebSocket and Sandbox client connectivity, but did not capture market data, instrument readiness, routing details, or shutdown. Completion remains blocked pending a controlled rerun with working local proxy routing.
+- Offline Sandbox integration (V4 + V6 + V7): `paper_sandbox_acceptance` (5 tests) drives `PaperNodeCoordinator::build_hosted` over a real Hosted `LiveNode` with `ObservedDataClientFactory` (**zero upstream `nautilus_trader` modifications**), verifying real `DataConnectionObserver` connection outcomes, real `on_start`/`on_instrument`/`on_quote` callbacks reaching `PaperPhase::Ready`, one deterministic Sandbox order/fill callback, idempotent double stop reaching `PaperPhase::Stopped`, sequential repeatability, real connect failure/timeout/unconnected client -> `Failed(DataConnection)`, and real disconnect delay exceeding `stop_deadline` -> `StopIncomplete` with clean disposal.
+- Readiness & bounded shutdown (V6 + V7): implemented entirely in MountainSea (`crates/nautilus/src/observed_client.rs`, `readiness.rs`, `smoke.rs`, `runtime.rs`). Unit and fault-injection suites pass locally (36 lib tests + 5 integration tests in `mountainsea-nautilus`, 29 tests in `mountainsea-worker`, strict Clippy `-D warnings`).
+- Local proxy & full Stage A–I verification: `mountainsea-trading-worker paper-run` accepts explicit worker deployment env var `MOUNTAINSEA_DATA_PROXY_URL` (`http://`/`https://`, redacted, rejected on `socks*`, never in `RunSpec`). On 2026-12-16 (`07:43:15Z`–`07:43:27Z`), a local Windows ConPTY run via `http://127.0.0.1:7897` observed stages A–I end-to-end: Binance Futures market/public WebSockets connected, Sandbox reconciled (0/0/0), `BTCUSDT-PERP.BINANCE` cache-ready, first real trade (`price=44429.30 size=0.058`), `Paper runtime reached Ready`, real `Ctrl-C` (`0x03`) bounded shutdown (`delay_post_stop=2s`, `timeout_disconnection=5s`, `stop_deadline=15s`), `All engine clients disconnected`, `kernel: Disposed`, `Paper runtime stopped cleanly: phase=Stopped`, and exit code `0`.
+- Remaining server validation: sync the committed `mountainsea` tree to `VM-0-14-ubuntu` and re-run V1–V7 on the Linux target (no `nautilus_trader` patch required).
 - TASK8 Live execution: not started.

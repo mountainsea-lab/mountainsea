@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace、Serde、TOML、Nautilus Trader Rust APIs、Cargo features、现有 MountainSea packages (`core`, `control`, `nautilus`, `strategy`, `trading`, `worker`, `cli`)。
 
-> TASK7 状态（2026-12-13）：离线 local Sandbox order/fill harness、per-run fixture state/barrier、顺序重复调用及 worker static prepare acceptance 已验证。readiness phase model 仍只有 transition-model unit coverage，尚未接入真实 production lifecycle callbacks。生产 bounded worker stop 未实现：固定 Nautilus `run_with_mode` future 负责驱动 event loop 和 `finalize_stop()`，取消该 future 不能作为安全超时清理。历史 `paper-run` 部分证明 Binance 公共 WebSocket 与 Sandbox client 已连接，但未记录首条行情、instrument readiness 或完整停机，当前复验受本地代理路由阻塞。详见 [`paper-acceptance.md`](paper-acceptance.md)。
+> M1 收口状态（2026-12-16）：TASK1–TASK6、TASK3 wire DTO → `RunSpec` 显式映射与版本/哈希拒绝、`mountainsea-trading` Paper 编排边界收口、TASK7 离线 Sandbox order/fill、V6 Readiness 生产接线（采用纯 MountainSea `ObservedDataClientFactory` / `ObservedDataClient` 装饰器，**零改动 `nautilus_trader`**，配合无下单只读订阅 `NautilusSmokeStrategy`）、V7 Bounded Shutdown coordinator（`delay_post_stop=2s`、`timeout_disconnection=5s`、`stop_deadline=15s`）、worker 部署代理支持（`MOUNTAINSEA_DATA_PROXY_URL`）及 TASK9 依赖/零 Python/测试/Clippy 卫生矩阵均已完成并在本地通过全部离线回归。本地已通过 `MOUNTAINSEA_DATA_PROXY_URL=http://127.0.0.1:7897` + 隔离 ConPTY 真实 `Ctrl-C` 完整跑通 V5 阶段 A–I（含首条行情、`PaperPhase::Ready`、`Paper runtime stopped cleanly` 与退出码 `0`）；仅剩将 `mountainsea` 提交同步至目标服务器 `VM-0-14-ubuntu` 复验。TASK8 未开始。详见 [`paper-acceptance.md`](paper-acceptance.md) 与 [`server-validation-runbook.md`](server-validation-runbook.md)。
 
 服务器后续逐项验证请按 [`server-validation-runbook.md`](server-validation-runbook.md) 执行并记录。该手册将静态/离线测试、需人工批准的公网 Paper runtime，以及尚待实现的 readiness/shutdown 测试分开列出。
 
@@ -85,10 +85,9 @@
 
   已在 `docs/data-execution-clients/nautilus-api-spike.md` 记录：使用项目同级当前 checkout 的精确 full SHA 执行独立 Rust-only `cargo check`，覆盖 data、Paper、Live execution registration 与 Backtest 配置/节点 builder API。检查实际 feature graph 未出现 Python 或 examples feature。该临时 manifest 的绝对 path 仅用于本机 spike。
 
-- [ ] **Step 5b: 后续实现时验证 workspace integration**
+- [x] **Step 5b: 后续实现时验证 workspace integration**
 
-  Run: `cargo check --workspace --no-default-features --features <locked-paper-features>`
-  Expected: Nautilus public builder/config API 编译成功，无 Python feature，无 Binance live execution feature；若 feature 命名不匹配，以固定 revision Cargo manifest 为准并将精确 feature 写进 spike 记录。
+  已通过正反向 feature matrix 与全量依赖树核验（`cargo check -p mountainsea-nautilus --no-default-features`、`--features binance-usdm-data`、`cargo tree --workspace --all-features -e features` 与 `cargo tree -p mountainsea-worker --features paper-live-node -e features`）：无 Python / `pyo3` 依赖，生产路径无 Binance live execution 注册，`core`/`control`/`strategy`/`backtest` 零 Nautilus 依赖。当前本地 Windows 开发环境同级 `nautilus_trader` checkout 为 `09036241d0c2bd98b4d24fa779945d01394769ec`（v0.70.0，保持零改动；原 TASK1 macOS spike 记录为 `c44835296360074146b048771897d9de09563926`，同属 0.70.0）。
 
 - [x] **Gate（API 可行性）:** Rust-only Binance data、Sandbox simulated execution、Binance live execution registration 和 Backtest config/node public APIs 均通过 compile-only spike。没有实现任何 production builder/runtime；Paper egress policy、secret handling 和 Live safety 属后续运行时任务验收。
 
@@ -156,6 +155,7 @@
 
   Run: `cargo test -p mountainsea-control`
   Expected: version compatibility、hash stability、generation fencing fields 和 no-secret contract tests pass。
+  Note: `crates/control/src/wire.rs` 已完成 `ApiSubmitRunRequestV1`、`WorkerCommandEnvelopeV1` 到领域 `RunSpec` 的显式校验转换（`map_api_submit_request_v1`、`map_worker_command_envelope_v1`、`WorkerRunSpecV1::from_run_spec`），覆盖未知 API/protocol/spec schema version 拒绝、`spec_hash` 校验、合法回环与零哨兵回显单测（`mountainsea-control` 9/9 通过）。
 
 ## Task 4: capability manifest 与静态 client builder
 
@@ -239,30 +239,32 @@
 - Modify: `crates/worker/src/bootstrap.rs`
 - Modify: `crates/worker/src/bin/trading-worker.rs`
 
-- [ ] **Step 1: 写 node registration contract tests**
+- [x] **Step 1: 写 node registration contract tests**
 
   使用 fake factories/registration recorder 验证 Paper profile 注册一个 Binance data client 和一个 Sandbox simulated execution client；不注册任何 venue execution client；重复 client ID 和 route ambiguity 在 LiveNode build/run 前失败。
 
-- [ ] **Step 2: 实现 LiveNode assembler**
+- [x] **Step 2: 实现 LiveNode assembler**
 
   assembler 接收 `ValidatedRunPlan` 与已构造 factory/config；调用固定 Nautilus revision 的 `add_data_client[_with_routing]` 和 `add_simulated_exec_client` public API。assembler 不解析 TOML、不读取环境变量、不取 secret，也不接受 run-time 热切换。
 
-- [ ] **Step 3: 接入 smoke strategy**
+- [x] **Step 3: 接入 smoke strategy**
 
   使用 MountainSea 自己的公共 `mountainsea-strategy` crate 中 smoke strategy，以静态 registry 注册；策略接收相同版本化参数。Paper path 不能使用 Python controller/import path。
 
-- [ ] **Step 4: 接入独立 trading worker binary**
+- [x] **Step 4: 接入独立 trading worker binary**
 
-  `mountainsea-trading-worker` 读取明确配置/worker command，执行 generation/hash/profile preflight，完成 client/node build，向 supervisor 暴露阶段状态。未配置可信 secret provider 时，匿名行情 Paper 可以运行；不允许任何默认 live execution fallback。
+  `mountainsea-trading-worker` 读取明确配置/worker command，经由 `mountainsea-trading` 的 Paper 编排边界完成 profile/strategy 校验与 client/node 装配，并向进程退出码与日志暴露阶段结果。未配置可信 secret provider 时，匿名行情 Paper 可以运行；不允许任何默认 live execution fallback。`mountainsea-worker` 不再直接依赖 `mountainsea-nautilus`。
 
-- [ ] **Step 5: 加入示例与文档说明**
+- [x] **Step 5: 加入示例与文档说明**
 
   示例仅包含 Paper profile、USDⓈ-M、经锁定 provider 验证的 canonical instrument 和 public market data，不含 credential。README 标注示例不会下单，Paper 结果不等于实盘撮合。
 
-- [ ] **Step 6: 运行 Paper profile tests**
+- [x] **Step 6: 运行 Paper profile tests**
 
   Run: `cargo test -p mountainsea-nautilus -p mountainsea-trading -p mountainsea-worker`
   Expected: factory registration, strategy wiring, Paper secret isolation 和 profile validation tests pass。
+
+  Implementation: `crates/nautilus/src/node/mod.rs`, `crates/nautilus/src/smoke.rs`, `crates/nautilus/src/tests/live_assembler.rs`, `crates/strategy/src/lib.rs`, `crates/trading/src/lib.rs`, `crates/worker/src/bootstrap.rs`, `crates/worker/src/bin/trading-worker.rs`, `examples/binance-usdm-btc-paper.toml`.
 
 ## Task 7: Paper 安全集成验收与 readiness/stop
 
@@ -277,13 +279,13 @@
 
   `crates/nautilus/tests/paper_sandbox_acceptance.rs` 使用 test-only public `DataClient`/factory、Hosted `LiveNode` 和 Sandbox simulated execution，不注册 Binance data/execution factory。worker prepare rejection 由单独的 `crates/worker/tests/paper_live_node.rs` 覆盖；它不是驱动该 fixture node 的 production registration。
 
-- [x] **Step 2: 实现明确 readiness 状态模型**
+- [x] **Step 2: 实现明确 readiness 状态模型并接入真实生命周期回调（V6）**
 
-  `crates/nautilus/src/readiness.rs` 的独立状态转换模型单测覆盖顺序推进、跳阶段拒绝、重复 `FirstMarketData` 不会推进到 Ready、失败与 stop terminal 状态。当前它仍接受显式 caller observation，未绑定真实 fixture callbacks 或生产 worker runtime；真实 readiness acceptance 尚未完成。
+  `crates/nautilus/src/observed_client.rs` 实现纯 MountainSea 侧 `ObservedDataClientFactory` / `ObservedDataClient` 装饰器与 `DataConnectionObserver`（零改动第三方 `nautilus_trader`）；`crates/nautilus/src/readiness.rs` 实现 `PaperReadiness`、`ReadinessTracker`、`ReadinessReport`、`PaperReadinessHandle` 与只读回调型 `StrategyReadinessReporter`；`NautilusSmokeStrategy` 保持无下单并接入缓存检查、只读行情订阅与 `on_instrument`/`on_quote`/`on_trade` 回调；离线 `paper_sandbox_acceptance.rs` 已验证真实 `LiveNode` 全路径到 `Ready` 及连接失败/超时/未置 connected 归类。
 
-- [ ] **Step 3: 实现生产 shutdown contract**
+- [x] **Step 3: 实现生产 bounded shutdown contract（V7）**
 
-  离线 fixture 通过公开 node handle 请求停止，并以 2 秒 timeout 等待 Hosted `run_with_mode` 完成；超时不算通过。生产 worker reusable bounded-stop coordinator、策略停止新命令约束和 timeout 故障注入尚未实现。
+  `crates/nautilus/src/runtime.rs` 实现基于 `NodeRunMode::Hosted` 的 `PaperNodeCoordinator`、`PaperShutdownHandle`、`ShutdownConfig` 与 `PaperRunOutcome`，支持幂等 `request_stop()`、`Ctrl-C` 绑定、deadline 到期即锁存 `StopIncomplete`、grace 窗口允许 `finalize_stop()` 收尾以及无条件 `dispose()`；离线故障注入单测与真实 `LiveNode` 断开延迟集成测试均已通过。
 
 - [x] **Step 4: 执行离线集成测试**
 
@@ -291,7 +293,7 @@
 
 - [ ] **Step 5: 人工 Paper acceptance gate**
 
-  状态：历史 `paper-run` 日志已补录为部分证据，连接与启动已观测，但首条行情、instrument readiness 和 shutdown 未观测；当前复验受本地代理路由阻塞。记录与待执行清单见 `paper-acceptance.md`。TASK8 保持未开始。
+  状态：2026-12-14 服务器日志记录部分证据；2026-12-16 本地经 `MOUNTAINSEA_DATA_PROXY_URL` + 隔离 ConPTY 真实 `Ctrl-C` 已完整跑通阶段 A–I（首条行情、`PaperPhase::Ready`、优雅停机 `Stopped`、退出码 `0`）；剩余仅将本仓提交同步至目标 Linux 服务器 `VM-0-14-ubuntu` 复验 V1–V7。记录见 `paper-acceptance.md` 与 `server-validation-runbook.md`。TASK8 保持未开始。
 
 ## Task 8: Live execution 准备与安全实现（独立批准门）
 
@@ -317,12 +319,12 @@
 - Modify: `docs/data-execution-clients/README.md`（如果存在该索引）
 - Modify: `Cargo.lock`
 
-- [ ] 检查 workspace metadata 和 feature graph；确认 backtest/trading binaries 是独立进程入口。
-- [ ] 检查依赖树不含 Python runtime/bindings，Paper feature set 不含 Binance live execution adapter。
-- [ ] 运行格式化、所有 workspace tests、Clippy 和 cargo-deny（如果 CI 要求）。
-- [ ] 搜索所有配置样例、测试输出、错误、Debug 和日志中的 sentinel secret 与真实凭证格式，确认没有泄漏。
-- [ ] 记录 Nautilus full SHA、Cargo feature 集、Paper acceptance 结果、已知限制；更新 `docs/README.md` 指向功能设计与计划。
-- [ ] 审查 `git diff --check`、`rtk git status --short`，只提交该计划所对应的 MountainSea 文件；保留其他 agent/user 未跟踪改动。
+- [x] 检查 workspace metadata 和 feature graph；确认 `mountainsea-backtest-worker` 与 `mountainsea-trading-worker` 是独立进程入口，`mountainsea-worker` 经由 `mountainsea-trading` 接入 `mountainsea-nautilus`。
+- [x] 检查依赖树（含 `--all-features` 与 `mountainsea-worker --features paper-live-node`）不含 Python runtime/bindings（零 `pyo3`/`python`），生产代码不含 Binance live execution 注册路径。
+- [x] 运行格式化（8 个 workspace packages）、正反向 feature check、全量 workspace tests、feature-on tests 与严格 Clippy `-D warnings`（注：本机未安装 `cargo-deny`，如后续接入 CI 再补跑）。
+- [x] 搜索配置样例、源码与文档确认无真实凭证模式或未脱敏敏感信息；所有测试仅使用哨兵值并断言不回显。
+- [x] 记录 Nautilus full SHA（本机 `09036241d0c2bd98b4d24fa779945d01394769ec`，spike 基准 `c44835296360074146b048771897d9de09563926`，零改动第三方源码）、Cargo feature 集、Paper acceptance 当前进展与已知限制；更新 `docs/README.md` 与 `README.md`。
+- [x] 审查 `git diff --check`、`git status --short`，经用户确认按逻辑拆分为本地 `dev` 分支 commit 提交（`../nautilus_trader` 保持零改动）。
 
 ## 计划完成验收标准
 

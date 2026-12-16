@@ -25,6 +25,6 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-The initial worker binaries are scaffolds and do not start a trading runtime yet. Nautilus builders and strategy adapters are intentionally gated on a spike against the pinned Nautilus revision. No Python runtime or binding is part of this workspace.
+Current status: `mountainsea-cli validate <path>` provides static Paper configuration validation, `mountainsea-control` provides validated v1 API/worker wire DTO to `RunSpec` mapping, `mountainsea-trading` owns Paper profile validation and runtime orchestration, and `mountainsea-trading-worker` (built with `--features paper-live-node`) supports `validate-paper` and explicit `paper-run` against Binance USDⓈ-M public market data with Nautilus Sandbox simulated execution, lifecycle readiness tracking, bounded shutdown, and optional deployment proxy routing via `MOUNTAINSEA_DATA_PROXY_URL` (no live orders; Paper fills do not equal live exchange execution). `mountainsea-backtest-worker`, `mountainsea-backtest`, control-plane persistence/dispatch, and Live execution (TASK8) remain future milestones. No Python runtime or binding is part of this workspace.
 
 Keep credentials in a secret provider. Do not commit credentials, run data, or local deployment configuration.

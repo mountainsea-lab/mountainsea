@@ -2,11 +2,15 @@
 
 ## 功能设计与实施计划
 
-- [数据客户端与执行客户端：配置驱动构建设计方案](data-execution-clients/config-driven-client-builders.md)（已确认方案）
-- [数据客户端与执行客户端配置驱动构建开发任务计划](data-execution-clients/config-driven-client-builders-implementation-plan.md)（供审查，尚未执行）
-- [TASK1–TASK3 伪代码实现草案](data-execution-clients/config-driven-client-builders-tasks-1-3-pseudocode.md)（供逐项审查，非实现代码）
+- [数据客户端与执行客户端：配置驱动构建设计方案](data-execution-clients/config-driven-client-builders.md)（已确认方案，M1 Paper 垂直切片主体已落地）
+- [数据客户端与执行客户端配置驱动构建开发任务计划](data-execution-clients/config-driven-client-builders-implementation-plan.md)（M1 收口完成，待 V5 人工 Ctrl-C / 服务器复验；TASK8 未开始）
+- [Nautilus Rust API Spike 记录](data-execution-clients/nautilus-api-spike.md)（TASK1 完成）
+- [Paper 验收记录与边界说明](data-execution-clients/paper-acceptance.md)
+- [Paper 服务器逐项验证手册](data-execution-clients/server-validation-runbook.md)
+- [Paper Readiness 生命周期接线设计](superpowers/specs/2026-12-14-paper-readiness-wiring-design.md)（TASK7 V6 纯 MountainSea 零改上游设计）
+- [TASK1–TASK3 伪代码实现草案](data-execution-clients/config-driven-client-builders-tasks-1-3-pseudocode.md)（历史审查草案）
 
 ## 初始架构基线
 - [MountainSea 纯 Rust 交易应用平台：架构基线](trading-platform-architecture.md)
 
-本文档源自已审查的架构提案。提案正文同步时更新了状态说明与阶段一现状：workspace/package 骨架已建立，Nautilus API spike 和交易/回测 runtime 集成仍待实施。该文档描述目标架构，不代表所有目标功能已完成。
+本文档源自已审查的架构提案。当前项目已完成阶段 0 API spike 与 M1 Binance USDⓈ-M Paper 垂直切片收口（版本化配置与 `mountainsea-control` wire DTO 映射、静态客户端构建、`mountainsea-trading` 编排边界、worker secret preflight、零改上游的 V6 readiness 生命周期接线、V7 bounded shutdown coordinator 与离线 Sandbox 故障注入回归）；尚待补录交互式 Ctrl-C 停机证据与目标服务器复验，Backtest（M2）、控制面持久化/调度（M3）与 Live 执行（TASK8）待后续阶段推进。

@@ -6,39 +6,38 @@
 
 ## Current API evidence
 
-当前 sibling Nautilus checkout 为 workspace 实际依赖。`LiveNode` 内部拥有 kernel/data engine，并在 data connection phase 调用真实连接逻辑，但 `run()` 独占可变借用使外层 runtime 无法同时读取 kernel；`LiveNodeHandle::state() == Running` 只表示 node lifecycle 已进入 Running。没有现成 per-client connected push callback/event。因此本设计新增一个最小 Nautilus-owned seam：LiveNode 在自身连接阶段完成后，通过克隆共享的 `LiveNodeHandle` 发布 data-client aggregate connection result 和可等待通知。事件必须只在 `DataEngine::connect` 成功且 `check_connected()` 为 true、失败列表为空时报告 Connected；连接错误/超时发布失败结果。
+当前 sibling Nautilus checkout 为 workspace 实际依赖，且保持第三方源码**零修改**。`LiveNode` 的 `run_with_mode()` 独占可变借用使外层 runtime 无法同时借用 kernel，`LiveNodeHandle::state() == Running` 只表示 node lifecycle 已进入 Running。但 Nautilus `DataClientFactory` 与 `DataClient` 均为公开 Rust trait，`LiveNode`/`DataEngine` 全程通过 `Box<dyn DataClient>` 调用而从不做 `downcast`。因此本设计在 `mountainsea-nautilus` 内部实现薄装饰器 `ObservedDataClientFactory` + `ObservedDataClient`，包装任意上游 `DataClientFactory`（生产 `BinanceDataClientFactory` 或离线 `FixtureFactory`），直接观测每个客户端真实的 `connect().await` 返回值、`is_connected()` 状态以及连接 future 被超时/中止取消时的失败事件，通过 MountainSea 自有的 `DataConnectionObserver`（`tokio::sync::watch`）发布聚合连接结果。
 
-Nautilus `DataActor` 提供真实的 `on_instrument(&InstrumentAny)`、`on_quote(&QuoteTick)`、`on_trade(&TradeTick)` callbacks；这些可用于确认策略实际收到配置 instrument 与第一条市场数据。
+Nautilus `DataActor` 提供真实的 `on_instrument(&InstrumentAny)`、`on_quote(&QuoteTick)`、`on_trade(&TradeTick)` callbacks，且 `DataActor::cache()` 可在 `on_start` 检查启动连接阶段已刷入缓存的合约；这些共同用于确认策略实际拿到配置 instrument 与第一条市场数据。
 
 ## Proposed architecture
 
-1. 将 readiness observation/reporting handle 作为 runtime-owned shared state，由 worker/runtime 建立并传入 Paper strategy adapter。该 handle 仅接收内部 typed observations，不暴露可以由任意外部调用者直接推进状态的通用 API。
-2. 在 Nautilus `LiveNode::connect_data_phase` 的真实连接 Future 完成点，由 LiveNode-owned seam 向克隆共享的 `LiveNodeHandle` 发布一次聚合 data-client connection outcome（包含 configured/connected client IDs 或 safe failure IDs）。只有 connect future 成功、`DataEngine::check_connected()` 为 true 且 failure list 为空时标记 Connected。外层 worker/runtime 通过 handle 的 async wait/state query 获得事件，不并行借用 LiveNode。Connected 描述该次 startup connection barrier 的结果，不承诺未来不会断线；本 seam 不声称提供持续断线通知。
-3. strategy 的 `on_instrument` 仅在收到 RunSpec 请求的 canonical instrument ID 时报告 `InstrumentReady`。未请求的 instrument 不推进状态。
+1. 将 readiness observation/reporting handle 作为 runtime-owned shared state，由 worker/runtime 建立并传入 Paper strategy adapter。策略侧只接收窄接口 `StrategyReadinessReporter`（仅接收 `on_start`/`on_instrument`/`on_quote`/`on_trade` 与回调错误），不暴露可以由任意外部调用者直接推进 `DataConnected` 或 `Ready` 的通用 API。
+2. `assemble_paper_node`（以及离线测试 fixture）使用 `ObservedDataClientFactory::wrap(...)` 装饰每个 data client factory，并将共享 `DataConnectionObserver` 传给 `PaperNodeCoordinator`。只有当所有期望 data client 实际完成 `connect().await` 且 `inner.is_connected() == true`、无失败记录时，才发布 `DataConnectionOutcome::Connected`；连接返回错误、`connect()` future 因超时被 drop（RAII `ConnectCancelGuard`）或启动失败时发布 `Failed`。外层 coordinator 通过 `observer.wait()` 获得事件，不并行借用 LiveNode，也无需修改 `nautilus_trader`。Connected 描述启动连接屏障结果，不承诺未来持续断线通知。
+3. strategy 的 `on_start` 检查 Cache 中已存在的规范 instrument ID 并订阅只读行情流，`on_instrument` 在收到 RunSpec 请求的 canonical instrument ID 时报告 `InstrumentReady`。未请求的 instrument 不推进状态。
 4. strategy `on_quote` 或 `on_trade` 收到请求 instrument 的第一条实际 data callback 时报告 `FirstMarketData`；后续重复事件不重复推进。策略启动使用真实 `on_start` callback 报告 `StrategyStarted`。
 5. `Ready` 仅由内部 orchestrator 在 node constructed、DataConnected、InstrumentReady、StrategyStarted、FirstMarketData 均已实际观测且按状态机顺序成立时发布。现有 `PaperReadiness` 对跳阶段、重复阶段和 terminal failure 的拒绝语义保持。
-6. readiness report 可供 worker/supervisor 查询或接收；本切片只保证本进程 runtime 的状态报告，不承诺远程 API 持久化、跨重启恢复或连接断开后的连续健康监测。
+6. readiness report 可供 worker/supervisor 通过只读 `PaperReadinessHandle` 查询或异步等待；本切片只保证本进程 runtime 的状态报告，不承诺远程 API 持久化、跨重启恢复或连接断开后的连续健康监测。
 
 ## Ordering and failure behavior
 
-Nautilus-owned connection event 来源于 data engine connect future 和实际 client `is_connected()` 状态检查，不是 `NodeState::Running` 推断。handle notification 必须支持在事件先于 waiter 建立时仍可读（watch/state snapshot 或等价不会丢通知的原语）。worker readiness orchestrator 缓存事实并按 PaperReadiness 合法顺序推进，策略 callbacks 可早于/晚于 connection waiter，异步到达不得导致跳阶段或丢失事实。Connected 是 startup barrier snapshot；不将其描述为持续连接健康保证。
+连接事件来源于 `ObservedDataClient` 对真实 `inner.connect().await` 与 `inner.is_connected()` 的观测，不是 `NodeState::Running` 推断。`DataConnectionObserver` 使用 `tokio::sync::watch::Sender::send_replace`，事件先于 waiter 建立时仍可立即读取，不会丢通知。worker readiness orchestrator 缓存事实并按 `PaperReadiness` 合法顺序推进，策略 callbacks 可早于/晚于 connection waiter，异步到达不得导致跳阶段或丢失事实。Connected 是 startup barrier snapshot；不将其描述为持续连接健康保证。
 
-node build/runtime error、data connection error、instrument/data callback error 应向 readiness 记录相应的 fatal phase failure（当状态机允许时），并保持不 Ready。stop/shutdown 生命周期及超时分类不在本设计范围内。
+node build/runtime error、data connection error/timeout、未置 `is_connected() == true` 的客户端、instrument/data callback error 应向 readiness 记录相应的 fatal phase failure（当状态机允许时），并保持不 Ready。
 
 ## Testing
 
-- 单元测试 orchestration：乱序到达时缓存事实并仅按模型顺序推进；缺少任一事实不能 Ready；错误 client/instrument 不推进；失败后拒绝进度；重复 quote/trade 不改变 Ready 语义。
-- Nautilus tests 使用真实 LiveNode + test-only DataClient：验证连接成功时 handle 对 waiter 暴露真实 aggregate Connected，连接失败/超时不发布 Connected，连接完成早于订阅者时不会丢失状态。测试不访问网络。
-- MountainSea 离线 local Sandbox fixture 使用真实 Hosted LiveNode、test-only local DataClient 和 strategy callbacks；从公开 LiveNodeHandle 接收连接事件，通过真实 enqueue/dispatch 的 requested Instrument 与 Quote/Trade callback 完成 readiness，断言合法 phase 顺序和 Ready。fixture 不注册 Binance adapter、不访问网络、不用手工 observation 直接推进生产 wiring。
-- worker tests 验证 readiness state/report 被 runtime 暴露，Paper prepare/rejection 和 secret boundary 不回归。
-- 运行 runbook V6 指定的 Nautilus lib、worker offline tests，以及 sandbox acceptance integration test。未完成公网日志验收时不更新 V5 为 PASS。
+- 单元测试 orchestration 与 observer：乱序到达时缓存事实并仅按模型顺序推进；缺少任一事实不能 Ready；错误 client/instrument 不推进；失败后拒绝进度；重复 quote/trade 不改变 Ready 语义；`ConnectCancelGuard` 在 future drop 时正确记录失败；迟到订阅者不会丢失状态。
+- MountainSea 离线 local Sandbox fixture（`crates/nautilus/tests/paper_sandbox_acceptance.rs`）使用真实 Hosted LiveNode、`ObservedDataClientFactory` 装饰的 test-only local DataClient 和 strategy callbacks，覆盖：正常连接 + instrument + quote 达到 `Ready` + Sandbox fill + 停机、真实连接报错、真实连接超时、返回 `Ok(())` 但 `is_connected() == false` 绝不误报 `DataConnected`、以及真实断开延迟超时。fixture 不注册 Binance adapter、不访问网络、不用手工 observation 直接推进生产 wiring。
+- worker tests 验证 readiness/transport 边界，Paper prepare/rejection 和 secret boundary 不回归。
+- 运行 runbook V6 指定的 Nautilus lib/tests 与 worker offline tests。
 
 ## Risks and explicit limits
 
-- 该 seam 是对 sibling Nautilus checkout 的源码改动，需验证本仓库 sibling path dependency 能编译并实际消费新增公开 API；MountainSea 与 Nautilus 变更应各自在对应 repository 形成可审查提交，不得把其中一个仓库的未提交状态当作已固定的集成依赖。若现有 deployment/build 无法保证 sibling revision 一致，应先记录 revision/lock 策略再宣称可复现。
-- 新增 API 先采用 aggregate startup connection outcome；不新增持续 reconnect/disconnect stream。若 aggregation/event 无法在 Nautilus public API 和离线 tests 中验证，停止该路线并回退到明确命名的 observed-data readiness，绝不冒称 DataConnected。
-- 现有示例 smoke strategy 与 acceptance test strategy 的区别必须保留；测试 fixture 行为不得伪装成 Binance production runtime evidence。
+- 无需修改第三方 `nautilus_trader` 源码，上线与升级只需同步 `mountainsea` 单仓库。
+- `ObservedDataClient` 显式转发 `DataClient` trait 的所有非 defi 默认方法；若未来升级 Nautilus 时 `DataClient` 新增方法且业务需要调用，需在 `crates/nautilus/src/observed_client.rs` 同步补一行转发。
+- 现有示例 smoke strategy 与 acceptance test strategy 的区别必须保留；生产 `NautilusSmokeStrategy` 保持只读、无下单；测试 fixture 行为不得伪装成 Binance production runtime evidence。
 
 ## Approval gate
 
-本设计仅覆盖 TASK7 readiness wiring。用户审阅并批准本文档后才开始实现。该批准不包含 bounded shutdown、联网验收或 Live execution。
+本设计已按用户确认切换为零改动第三方库 `nautilus_trader` 的 `ObservedDataClient` 装饰器方案并完成实现与离线验证。该批准不包含 Live execution（TASK8）。
