@@ -1,5 +1,12 @@
 use crate::{RunId, StrategyRef, TradingProfile};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Returns an empty JSON object (`{}`) for runs whose strategy accepts no parameters.
+#[must_use]
+pub fn empty_strategy_parameters() -> Value {
+    Value::Object(Map::new())
+}
 
 /// Execution intent category. A kind/profile can be represented before its runtime is enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -98,6 +105,8 @@ pub struct RunSpec {
     pub kind: RunKind,
     pub trading_profile: TradingProfile,
     pub strategy: StrategyRef,
+    #[serde(default = "empty_strategy_parameters")]
+    pub strategy_parameters: Value,
     pub data_clients: Vec<DataClientSpec>,
     pub execution: ExecutionSpec,
     pub risk_profile: String,

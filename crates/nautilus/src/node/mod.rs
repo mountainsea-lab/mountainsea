@@ -119,11 +119,36 @@ pub fn build_paper_clients_with_transport(
             value: "static validation failed",
         },
     })?;
-    if spec.strategy.key != "smoke.exec-tester" || spec.strategy.version != "1.0.0" {
-        return Err(BuilderError::Unsupported {
+    let mut strategy =
+        mountainsea_strategy::static_strategy(&spec.strategy.key, &spec.strategy.version).map_err(
+            |_| BuilderError::Unsupported {
+                path: "strategy",
+                value: "no static implementation is registered",
+            },
+        )?;
+    strategy
+        .configure(spec, spec.strategy_parameters.clone())
+        .map_err(|_| BuilderError::Unsupported {
+            path: "strategy.parameters",
+            value: "strategy parameters or profile are incompatible",
+        })?;
+    if spec.strategy.key != mountainsea_strategy::SMOKE_STRATEGY_KEY {
+        let _ = mountainsea_strategy::static_signal_strategy(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            &spec.strategy_parameters,
+        )
+        .map_err(|_| BuilderError::Unsupported {
             path: "strategy",
-            value: "no static implementation is registered",
-        });
+            value: "shared signal strategy is unavailable",
+        })?;
+        let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
+        if total_instruments != 1 {
+            return Err(BuilderError::Unsupported {
+                path: "clients.data.instruments",
+                value: "shared Paper signal strategies require exactly one instrument in V1",
+            });
+        }
     }
     let data_clients = spec
         .data_clients
@@ -190,8 +215,26 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     let spec = build.spec;
     let strategy_key = spec.strategy.key.clone();
     let strategy_version = spec.strategy.version.clone();
-    let _strategy =
-        crate::smoke::NautilusSmokeStrategy::new(StrategyId::from("SMOKE-001"), &spec, None)?;
+    if strategy_key == mountainsea_strategy::SMOKE_STRATEGY_KEY {
+        let _strategy =
+            crate::smoke::NautilusSmokeStrategy::new(StrategyId::from("SMOKE-001"), &spec, None)?;
+    } else {
+        let _signal = mountainsea_strategy::static_signal_strategy(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            &spec.strategy_parameters,
+        )
+        .map_err(|_| anyhow::anyhow!("shared Paper strategy parameters are invalid"))?;
+        let raw_instrument = spec
+            .data_clients
+            .first()
+            .and_then(|client| client.instruments.first())
+            .ok_or_else(|| anyhow::anyhow!("shared Paper strategy requires an instrument"))?;
+        let _instrument_id: nautilus_model::identifiers::InstrumentId =
+            raw_instrument.0.parse().map_err(|_| {
+                anyhow::anyhow!("invalid canonical instrument ID for shared Paper strategy")
+            })?;
+    }
     Ok(PaperNodeRegistrations {
         builder,
         spec,

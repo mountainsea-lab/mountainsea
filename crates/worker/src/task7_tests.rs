@@ -16,6 +16,7 @@ fn paper_spec() -> RunSpec {
             key: "smoke.exec-tester".into(),
             version: "1.0.0".into(),
         },
+        strategy_parameters: mountainsea_core::empty_strategy_parameters(),
         data_clients: vec![DataClientSpec {
             id: ClientId("binance-md".into()),
             venue: Venue::Binance,

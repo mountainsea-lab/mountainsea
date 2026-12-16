@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{
     AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
     ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef,
-    StrategyRef, TradingProfile, Venue,
+    StrategyRef, TradingProfile, Venue, empty_strategy_parameters,
 };
 
 use super::migration::canonical_spec_hash;
@@ -42,6 +43,8 @@ pub struct LocalRunFileV1 {
 pub struct StrategyFileV1 {
     pub key: String,
     pub version: String,
+    #[serde(default = "empty_strategy_parameters")]
+    pub parameters: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +136,7 @@ fn map_v1_to_runspec(input: LocalRunFileV1) -> Result<RunSpec, ConfigError> {
             key: input.strategy.key,
             version: input.strategy.version,
         },
+        strategy_parameters: input.strategy.parameters,
         data_clients,
         execution,
         risk_profile: input.risk.profile,
@@ -223,6 +227,12 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
         return Err(ConfigError::UnsupportedProfileCombination {
             path: "clients.execution.mode".to_owned(),
             reason: "Paper requires Sandbox execution".to_owned(),
+        });
+    }
+    if !spec.strategy_parameters.is_object() {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "strategy.parameters".to_owned(),
+            reason: "strategy parameters must be a JSON/TOML object".to_owned(),
         });
     }
     if spec.data_clients.is_empty() {

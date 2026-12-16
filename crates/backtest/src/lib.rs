@@ -29,6 +29,18 @@ pub enum BacktestOrchestrationError {
     Io(String),
 }
 
+/// Deterministic execution fill record embedded in [`BacktestReportV1`] and CSV exports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacktestFillRecord {
+    pub instrument_id: String,
+    pub side: OrderSide,
+    pub quantity: String,
+    pub price: String,
+    pub commission: String,
+    pub liquidity_side: String,
+    pub ts_event_ns: u64,
+}
+
 /// Versioned, self-contained offline backtest report suitable for JSON artifact export and
 /// reproducibility comparison.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +68,8 @@ pub struct BacktestReportV1 {
     pub total_positions: usize,
     pub fills_observed: usize,
     pub filled_sides: Vec<OrderSide>,
+    #[serde(default)]
+    pub fills: Vec<BacktestFillRecord>,
     pub summary: BTreeMap<String, String>,
     pub stats_pnls: BTreeMap<String, BTreeMap<String, Option<f64>>>,
     pub stats_returns: BTreeMap<String, Option<f64>>,
@@ -107,9 +121,192 @@ impl BacktestReportV1 {
             self.fills_observed,
             self.total_positions
         ));
+        if !self.fills.is_empty() {
+            out.push_str("\n## Fills\n\n");
+            out.push_str(
+                "| # | ts_event_ns | instrument | side | qty | price | commission | liquidity |\n",
+            );
+            out.push_str("|---|---|---|---|---|---|---|---|\n");
+            for (idx, fill) in self.fills.iter().enumerate() {
+                let side = match fill.side {
+                    OrderSide::Buy => "buy",
+                    OrderSide::Sell => "sell",
+                };
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                    idx + 1,
+                    fill.ts_event_ns,
+                    fill.instrument_id,
+                    side,
+                    fill.quantity,
+                    fill.price,
+                    fill.commission,
+                    fill.liquidity_side
+                ));
+            }
+        }
         out.push_str(&format!("\n> {}\n", self.simulation_notice));
         out
     }
+
+    /// Exports deterministic per-fill records as RFC-4180-compatible UTF-8 CSV.
+    #[must_use]
+    pub fn render_fills_csv(&self) -> String {
+        let mut out = String::from(
+            "ts_event_ns,instrument_id,side,quantity,price,commission,liquidity_side\n",
+        );
+        for fill in &self.fills {
+            let side = match fill.side {
+                OrderSide::Buy => "buy",
+                OrderSide::Sell => "sell",
+            };
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{}\n",
+                fill.ts_event_ns,
+                fill.instrument_id,
+                side,
+                fill.quantity,
+                fill.price,
+                fill.commission,
+                fill.liquidity_side
+            ));
+        }
+        out
+    }
+}
+
+/// Structured metric delta between two [`BacktestReportV1`] artifacts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetricDelta {
+    pub baseline: Option<f64>,
+    pub candidate: Option<f64>,
+    pub delta: Option<f64>,
+}
+
+/// Structured comparison between a baseline and candidate [`BacktestReportV1`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BacktestReportDiff {
+    pub baseline_run_id: String,
+    pub candidate_run_id: String,
+    pub spec_hash_match: bool,
+    pub canonical_digest_match: bool,
+    pub fills_sequence_match: bool,
+    pub quotes_delta: isize,
+    pub orders_delta: isize,
+    pub fills_delta: isize,
+    pub positions_delta: isize,
+    pub general_stat_deltas: BTreeMap<String, MetricDelta>,
+    pub return_stat_deltas: BTreeMap<String, MetricDelta>,
+}
+
+impl BacktestReportDiff {
+    /// Returns `true` when both runs share the same spec hash, canonical BLAKE3 digest, and fill
+    /// records.
+    #[must_use]
+    pub const fn is_identical(&self) -> bool {
+        self.spec_hash_match && self.canonical_digest_match && self.fills_sequence_match
+    }
+
+    #[must_use]
+    pub fn render_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# Backtest Report Diff: `{}` vs `{}`\n\n",
+            self.baseline_run_id, self.candidate_run_id
+        ));
+        out.push_str(&format!(
+            "- Identical Reproducibility: `{}`\n",
+            self.is_identical()
+        ));
+        out.push_str(&format!("- Spec Hash Match: `{}`\n", self.spec_hash_match));
+        out.push_str(&format!(
+            "- Canonical Digest Match: `{}`\n",
+            self.canonical_digest_match
+        ));
+        out.push_str(&format!(
+            "- Fills Sequence Match: `{}`\n",
+            self.fills_sequence_match
+        ));
+        out.push_str(&format!(
+            "- Count Deltas (candidate - baseline): quotes={:+}, orders={:+}, fills={:+}, positions={:+}\n",
+            self.quotes_delta, self.orders_delta, self.fills_delta, self.positions_delta
+        ));
+        if !self.return_stat_deltas.is_empty() {
+            out.push_str("\n## Return Stat Differences\n\n");
+            for (name, delta) in &self.return_stat_deltas {
+                out.push_str(&format!(
+                    "- `{name}`: baseline={:?}, candidate={:?}, delta={:?}\n",
+                    delta.baseline, delta.candidate, delta.delta
+                ));
+            }
+        }
+        if !self.general_stat_deltas.is_empty() {
+            out.push_str("\n## General Stat Differences\n\n");
+            for (name, delta) in &self.general_stat_deltas {
+                out.push_str(&format!(
+                    "- `{name}`: baseline={:?}, candidate={:?}, delta={:?}\n",
+                    delta.baseline, delta.candidate, delta.delta
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Computes a deterministic structured diff between two [`BacktestReportV1`] artifacts.
+#[must_use]
+pub fn diff_backtest_reports(
+    baseline: &BacktestReportV1,
+    candidate: &BacktestReportV1,
+) -> BacktestReportDiff {
+    BacktestReportDiff {
+        baseline_run_id: baseline.run_id.clone(),
+        candidate_run_id: candidate.run_id.clone(),
+        spec_hash_match: baseline.spec_hash_hex == candidate.spec_hash_hex,
+        canonical_digest_match: baseline.canonical_result_digest
+            == candidate.canonical_result_digest,
+        fills_sequence_match: baseline.fills == candidate.fills,
+        quotes_delta: candidate.quotes_processed as isize - baseline.quotes_processed as isize,
+        orders_delta: candidate.total_orders as isize - baseline.total_orders as isize,
+        fills_delta: candidate.fills_observed as isize - baseline.fills_observed as isize,
+        positions_delta: candidate.total_positions as isize - baseline.total_positions as isize,
+        general_stat_deltas: diff_stat_maps(&baseline.stats_general, &candidate.stats_general),
+        return_stat_deltas: diff_stat_maps(&baseline.stats_returns, &candidate.stats_returns),
+    }
+}
+
+fn diff_stat_maps(
+    baseline: &BTreeMap<String, Option<f64>>,
+    candidate: &BTreeMap<String, Option<f64>>,
+) -> BTreeMap<String, MetricDelta> {
+    let mut keys = std::collections::BTreeSet::new();
+    keys.extend(baseline.keys().cloned());
+    keys.extend(candidate.keys().cloned());
+    let mut diffs = BTreeMap::new();
+    for key in keys {
+        let base = baseline.get(&key).copied().flatten();
+        let cand = candidate.get(&key).copied().flatten();
+        let differs = match (base, cand) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 1e-12,
+            _ => true,
+        };
+        if differs {
+            let delta = match (base, cand) {
+                (Some(a), Some(b)) => Some(b - a),
+                _ => None,
+            };
+            diffs.insert(
+                key,
+                MetricDelta {
+                    baseline: base,
+                    candidate: cand,
+                    delta,
+                },
+            );
+        }
+    }
+    diffs
 }
 
 /// Validates a [`BacktestRunSpec`] statically (domain rules + shared strategy registry + parameter
@@ -145,8 +342,8 @@ mod engine_runner {
     use mountainsea_nautilus::{BacktestExecutionOutput, run_backtest_from_spec};
 
     use crate::{
-        BACKTEST_REPORT_SCHEMA_VERSION_V1, BacktestOrchestrationError, BacktestReportV1,
-        format_spec_hash_hex, product_label, validate_backtest_spec, venue_label,
+        BACKTEST_REPORT_SCHEMA_VERSION_V1, BacktestFillRecord, BacktestOrchestrationError,
+        BacktestReportV1, format_spec_hash_hex, product_label, validate_backtest_spec, venue_label,
     };
 
     const SIMULATION_NOTICE: &str = "Offline simulated backtest using Nautilus BacktestEngine. \
@@ -206,6 +403,19 @@ mod engine_runner {
             total_positions: output.total_positions,
             fills_observed: output.fills_observed,
             filled_sides: output.filled_sides,
+            fills: output
+                .fills
+                .into_iter()
+                .map(|fill| BacktestFillRecord {
+                    instrument_id: fill.instrument_id,
+                    side: fill.side,
+                    quantity: fill.quantity,
+                    price: fill.price,
+                    commission: fill.commission,
+                    liquidity_side: fill.liquidity_side,
+                    ts_event_ns: fill.ts_event_ns,
+                })
+                .collect(),
             summary: output.summary,
             stats_pnls: output
                 .stats_pnls
@@ -322,5 +532,69 @@ profile = "backtest-default"
         let hex = format_spec_hash_hex(SpecHash([0x0a; 32]));
         assert_eq!(hex.len(), 64);
         assert!(hex.chars().all(|c| c == '0' || c == 'a'));
+    }
+
+    #[test]
+    fn renders_fills_csv_and_computes_deterministic_report_diff() {
+        let base = BacktestReportV1 {
+            report_schema_version: BACKTEST_REPORT_SCHEMA_VERSION_V1,
+            run_id: "bt-1".into(),
+            spec_hash_hex: "aa".repeat(32),
+            canonical_result_digest: "blake3:1111".into(),
+            strategy_key: "trend.ema-cross".into(),
+            strategy_version: "1.0.0".into(),
+            strategy_parameters: serde_json::json!({"fast_period": 5, "slow_period": 15, "trade_size": "0.010"}),
+            venue: "binance".into(),
+            product: "usd_m".into(),
+            instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+            starting_balance: "10000.00".into(),
+            base_currency: "USDT".into(),
+            maker_fee_bps: "2".into(),
+            taker_fee_bps: "5".into(),
+            backtest_start_ns: Some(1_000),
+            backtest_end_ns: Some(2_000),
+            iterations: 40,
+            quotes_processed: 40,
+            total_events: 4,
+            total_orders: 2,
+            total_positions: 1,
+            fills_observed: 2,
+            filled_sides: vec![OrderSide::Buy, OrderSide::Sell],
+            fills: vec![BacktestFillRecord {
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                side: OrderSide::Buy,
+                quantity: "0.010".into(),
+                price: "50100.50".into(),
+                commission: "0.25050250 USDT".into(),
+                liquidity_side: "TAKER".into(),
+                ts_event_ns: 1_500,
+            }],
+            summary: BTreeMap::new(),
+            stats_pnls: BTreeMap::new(),
+            stats_returns: BTreeMap::from([("Sharpe Ratio".into(), Some(1.25))]),
+            stats_general: BTreeMap::from([("Win Rate".into(), Some(0.5))]),
+            simulation_notice: "offline simulation".into(),
+        };
+
+        let csv = base.render_fills_csv();
+        assert!(csv.contains("1500,BTCUSDT-PERP.BINANCE,buy,0.010,50100.50,0.25050250 USDT,TAKER"));
+        assert!(base.render_markdown_summary().contains("## Fills"));
+
+        let same_diff = diff_backtest_reports(&base, &base);
+        assert!(same_diff.is_identical());
+        assert!(same_diff.return_stat_deltas.is_empty());
+
+        let mut candidate = base.clone();
+        candidate.run_id = "bt-2".into();
+        candidate.canonical_result_digest = "blake3:2222".into();
+        candidate.total_orders = 4;
+        candidate
+            .stats_returns
+            .insert("Sharpe Ratio".into(), Some(1.75));
+        let changed = diff_backtest_reports(&base, &candidate);
+        assert!(!changed.is_identical());
+        assert_eq!(changed.orders_delta, 2);
+        assert_eq!(changed.return_stat_deltas["Sharpe Ratio"].delta, Some(0.5));
+        assert!(changed.render_markdown().contains("Sharpe Ratio"));
     }
 }

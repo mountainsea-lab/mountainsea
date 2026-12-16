@@ -1,13 +1,16 @@
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{DataClientSpec, DataSubscription, RunSpec, SpecHash};
 
 /// Computes a stable digest for a domain spec without mutating the caller's value.
-/// Client, instrument, and subscription vectors are order-insensitive here and are sorted;
-/// repeated instrument/subscription values are collapsed. Scalar fields remain significant.
-/// Opaque secret references are included as identifiers, but never resolved or dereferenced.
+/// Client, instrument, subscription vectors, and strategy parameter object keys are
+/// order-insensitive here and are sorted; repeated instrument/subscription values are collapsed.
+/// Scalar fields remain significant. Opaque secret references are included as identifiers,
+/// but never resolved or dereferenced.
 pub fn canonical_spec_hash(spec: &RunSpec) -> SpecHash {
     let mut normalized = spec.clone();
+    normalized.strategy_parameters = canonicalize_json_value(&normalized.strategy_parameters);
     normalized
         .data_clients
         .sort_by(|left, right| left.id.0.cmp(&right.id.0));
@@ -20,6 +23,22 @@ pub fn canonical_spec_hash(spec: &RunSpec) -> SpecHash {
     let mut hash = [0_u8; 32];
     hash.copy_from_slice(&digest);
     SpecHash(hash)
+}
+
+pub(crate) fn canonicalize_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut sorted = Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
 }
 
 fn normalize_client(client: &mut DataClientSpec) {

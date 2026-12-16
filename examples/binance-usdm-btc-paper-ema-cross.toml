@@ -1,0 +1,39 @@
+# Example Paper/Sandbox trading specification running the shared `trend.ema-cross@1.0.0`
+# strategy against Binance USD-M BTCUSDT-PERP public market data with local Sandbox execution.
+#
+# Safety boundaries:
+# - Uses public Binance USD-M market data only (no credentials).
+# - Execution is Nautilus Sandbox (local simulated matching engine only; NO live exchange orders).
+# - Simulated Paper fills do not equal live exchange execution quality.
+
+schema_version = 1
+run_id = "example-btc-paper-ema"
+trading_profile = "paper"
+
+[strategy]
+key = "trend.ema-cross"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+
+[clients]
+[[clients.data]]
+id = "binance-usdm-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes"]
+
+[clients.execution]
+id = "binance-paper-sim"
+mode = "sandbox"
+venue = "binance"
+product = "usd_m"
+account_binding = "paper:btc"
+
+[risk]
+profile = "paper-conservative"

@@ -38,6 +38,7 @@ fn paper_spec(profile: MarketDataProfile, credential_ref: Option<SecretRef>) -> 
             key: "smoke".into(),
             version: "1".into(),
         },
+        strategy_parameters: mountainsea_core::empty_strategy_parameters(),
         data_clients: vec![DataClientSpec {
             id: ClientId("market-data".into()),
             venue: Venue::Binance,

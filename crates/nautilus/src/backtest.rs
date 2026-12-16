@@ -35,7 +35,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics};
+use crate::shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};
 
 const MAX_DATA_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const EXPECTED_QUOTE_CSV_HEADER: &str = "ts_event_ns,bid_price,ask_price,bid_size,ask_size";
@@ -77,6 +77,7 @@ pub struct BacktestExecutionOutput {
     pub total_positions: usize,
     pub fills_observed: usize,
     pub filled_sides: Vec<DomainOrderSide>,
+    pub fills: Vec<RecordedFill>,
     pub summary: BTreeMap<String, String>,
     pub stats_pnls: BTreeMap<String, BTreeMap<String, f64>>,
     pub stats_returns: BTreeMap<String, f64>,
@@ -423,6 +424,7 @@ pub fn run_backtest_with_quotes(
         total_positions: result.total_positions,
         fills_observed: metrics.fills_observed(),
         filled_sides: metrics.filled_sides(),
+        fills: metrics.fills(),
         summary,
         stats_pnls,
         stats_returns,
@@ -618,10 +620,50 @@ mod tests {
             first.filled_sides,
             vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
         );
+        assert_eq!(first.fills.len(), 2);
+        assert_eq!(first.fills, second.fills);
+        assert_eq!(first.fills[0].instrument_id, "BTCUSDT-PERP.BINANCE");
+        assert_eq!(first.fills[0].quantity, "0.010");
         assert!(first.canonical_result_digest.starts_with("blake3:"));
         assert_eq!(
             first.canonical_result_digest,
             second.canonical_result_digest
         );
+    }
+
+    #[test]
+    fn backtest_respects_time_window_filtering_deterministically() {
+        let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let quotes = synthetic_quotes(id);
+        let mut windowed = sample_spec();
+        windowed.start_ts_ns = Some(quotes[0].ts_event.as_u64());
+        windowed.end_ts_ns = Some(quotes[21].ts_event.as_u64());
+
+        let first = run_backtest_with_quotes(&windowed, quotes.clone()).unwrap();
+        let second = run_backtest_with_quotes(&windowed, quotes).unwrap();
+        assert_eq!(first.quotes_processed, 22);
+        assert_eq!(first.filled_sides, vec![DomainOrderSide::Buy]);
+        assert_eq!(first.fills.len(), 1);
+        assert_eq!(
+            first.canonical_result_digest,
+            second.canonical_result_digest
+        );
+    }
+
+    #[test]
+    fn smoke_strategy_backtest_processes_all_quotes_with_zero_orders() {
+        let mut spec = sample_spec();
+        spec.strategy = StrategyRef {
+            key: "smoke.exec-tester".into(),
+            version: "1.0.0".into(),
+        };
+        spec.strategy_parameters = json!({});
+        let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let output = run_backtest_with_quotes(&spec, synthetic_quotes(id)).unwrap();
+        assert_eq!(output.quotes_processed, 40);
+        assert_eq!(output.total_orders, 0);
+        assert_eq!(output.fills_observed, 0);
+        assert!(output.fills.is_empty());
+        assert!(output.canonical_result_digest.starts_with("blake3:"));
     }
 }

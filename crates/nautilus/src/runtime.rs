@@ -1,7 +1,9 @@
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 
 use nautilus_live::node::{LiveNode, LiveNodeBuilder, NodeRunMode};
-use nautilus_model::identifiers::StrategyId;
+use nautilus_model::identifiers::{
+    ClientId as NautilusClientId, InstrumentId as NautilusInstrumentId, StrategyId,
+};
 use tokio::sync::watch;
 
 use crate::{
@@ -11,6 +13,7 @@ use crate::{
         PaperPhase, PaperReadinessHandle, PaperReadinessSink, ReadinessFailure, ReadinessReport,
         StrategyReadinessReporter,
     },
+    shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics},
     smoke::NautilusSmokeStrategy,
 };
 
@@ -189,12 +192,43 @@ impl PaperNodeCoordinator {
             expected_instruments,
             shutdown_config,
             move |node, reporter| {
-                let strategy = NautilusSmokeStrategy::new(
-                    StrategyId::from("SMOKE-001"),
-                    &run_spec,
-                    Some(reporter),
-                )?;
-                node.add_strategy(strategy)
+                if run_spec.strategy.key == mountainsea_strategy::SMOKE_STRATEGY_KEY {
+                    let strategy = NautilusSmokeStrategy::new(
+                        StrategyId::from("SMOKE-001"),
+                        &run_spec,
+                        Some(reporter),
+                    )?;
+                    node.add_strategy(strategy)
+                } else {
+                    let signal_strategy = mountainsea_strategy::static_signal_strategy(
+                        &run_spec.strategy.key,
+                        &run_spec.strategy.version,
+                        &run_spec.strategy_parameters,
+                    )?;
+                    let data_client = run_spec
+                        .data_clients
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("Paper run requires a data client"))?;
+                    let raw_instrument = data_client.instruments.first().ok_or_else(|| {
+                        anyhow::anyhow!("shared Paper strategy requires an instrument")
+                    })?;
+                    let instrument_id =
+                        NautilusInstrumentId::from_str(&raw_instrument.0).map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid canonical instrument ID for shared Paper strategy"
+                            )
+                        })?;
+                    let client_id = NautilusClientId::from(data_client.id.0.as_str());
+                    let strategy = NautilusSharedStrategy::new(
+                        StrategyId::from("SHARED-001"),
+                        instrument_id,
+                        Some(client_id),
+                        signal_strategy,
+                        Arc::new(SharedStrategyMetrics::default()),
+                    )
+                    .with_readiness(reporter);
+                    node.add_strategy(strategy)
+                }
             },
         )
     }

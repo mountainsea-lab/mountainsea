@@ -73,11 +73,14 @@ fn backtest_worker_binary_validates_and_runs_example_with_report_output() {
 
     let dir = tempfile::tempdir().unwrap();
     let report_path = dir.path().join("worker-report.json");
+    let fills_csv_path = dir.path().join("worker-fills.csv");
     let run = Command::new(bin)
         .arg("run-backtest")
         .arg(&spec_path)
         .arg("--report")
         .arg(&report_path)
+        .arg("--fills-csv")
+        .arg(&fills_csv_path)
         .output()
         .unwrap();
     assert!(
@@ -93,4 +96,13 @@ fn backtest_worker_binary_validates_and_runs_example_with_report_output() {
         BacktestReportV1::from_json(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report.run_id, "example-btc-backtest");
     assert!(report.fills_observed >= 2);
+    assert_eq!(report.fills.len(), report.fills_observed);
+
+    let csv = std::fs::read_to_string(&fills_csv_path).unwrap();
+    assert!(
+        csv.starts_with(
+            "ts_event_ns,instrument_id,side,quantity,price,commission,liquidity_side\n"
+        )
+    );
+    assert_eq!(csv.lines().count(), report.fills.len() + 1);
 }

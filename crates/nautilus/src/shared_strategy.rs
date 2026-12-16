@@ -32,6 +32,19 @@ use nautilus_trading::{
 #[cfg(feature = "paper-live-node")]
 use crate::readiness::StrategyReadinessReporter;
 
+/// Deterministic execution fill fact captured from Nautilus `OrderFilled` callbacks without
+/// host- or run-specific UUID noise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedFill {
+    pub instrument_id: String,
+    pub side: DomainOrderSide,
+    pub quantity: String,
+    pub price: String,
+    pub commission: String,
+    pub liquidity_side: String,
+    pub ts_event_ns: u64,
+}
+
 /// Thread-safe observation counters shared with callers/tests without mutating Nautilus state.
 #[derive(Debug, Default)]
 pub struct SharedStrategyMetrics {
@@ -39,6 +52,7 @@ pub struct SharedStrategyMetrics {
     orders_submitted: AtomicUsize,
     fills_observed: AtomicUsize,
     filled_sides: Mutex<Vec<DomainOrderSide>>,
+    fills: Mutex<Vec<RecordedFill>>,
 }
 
 impl SharedStrategyMetrics {
@@ -65,6 +79,14 @@ impl SharedStrategyMetrics {
             .unwrap_or_default()
     }
 
+    #[must_use]
+    pub fn fills(&self) -> Vec<RecordedFill> {
+        self.fills
+            .lock()
+            .map(|fills| fills.clone())
+            .unwrap_or_default()
+    }
+
     fn record_quote(&self) {
         self.quotes_received.fetch_add(1, Ordering::SeqCst);
     }
@@ -73,10 +95,14 @@ impl SharedStrategyMetrics {
         self.orders_submitted.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn record_fill(&self, side: DomainOrderSide) {
+    fn record_fill(&self, fill: RecordedFill) {
+        let side = fill.side;
         self.fills_observed.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut sides) = self.filled_sides.lock() {
             sides.push(side);
+        }
+        if let Ok(mut fills) = self.fills.lock() {
+            fills.push(fill);
         }
     }
 }
@@ -167,7 +193,18 @@ nautilus_strategy!(NautilusSharedStrategy, {
             NautilusOrderSide::Buy => DomainOrderSide::Buy,
             NautilusOrderSide::Sell => DomainOrderSide::Sell,
         };
-        self.metrics.record_fill(side);
+        let commission = event
+            .commission
+            .map_or_else(|| "0".to_owned(), |money| money.to_string());
+        self.metrics.record_fill(RecordedFill {
+            instrument_id: event.instrument_id.to_string(),
+            side,
+            quantity: event.last_qty.to_string(),
+            price: event.last_px.to_string(),
+            commission,
+            liquidity_side: event.liquidity_side.to_string(),
+            ts_event_ns: event.ts_event.as_u64(),
+        });
     }
 });
 

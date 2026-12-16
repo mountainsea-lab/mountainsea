@@ -9,6 +9,7 @@ fn run_spec(strategy: StrategyRef) -> RunSpec {
         kind: RunKind::Trading,
         trading_profile: TradingProfile::Paper,
         strategy,
+        strategy_parameters: mountainsea_core::empty_strategy_parameters(),
         data_clients: Vec::new(),
         execution: mountainsea_core::ExecutionSpec {
             id: mountainsea_core::ClientId("paper".into()),

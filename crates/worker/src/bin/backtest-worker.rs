@@ -10,6 +10,7 @@ enum Command {
     RunBacktest {
         spec_path: PathBuf,
         report_path: Option<PathBuf>,
+        fills_csv_path: Option<PathBuf>,
     },
 }
 
@@ -29,22 +30,35 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
             Ok(Command::ValidateBacktest(PathBuf::from(path)))
         }
         Some("run-backtest") => {
-            let report_path = match args.next() {
-                None => None,
-                Some(flag) if flag.to_str() == Some("--report") => {
-                    let Some(output) = args.next() else {
-                        return Err("missing path after --report");
-                    };
-                    if args.next().is_some() {
-                        return Err("unexpected argument");
+            let mut report_path = None;
+            let mut fills_csv_path = None;
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--report") => {
+                        if report_path.is_some() {
+                            return Err("duplicate --report argument");
+                        }
+                        let Some(output) = args.next() else {
+                            return Err("missing path after --report");
+                        };
+                        report_path = Some(PathBuf::from(output));
                     }
-                    Some(PathBuf::from(output))
+                    Some("--fills-csv") => {
+                        if fills_csv_path.is_some() {
+                            return Err("duplicate --fills-csv argument");
+                        }
+                        let Some(output) = args.next() else {
+                            return Err("missing path after --fills-csv");
+                        };
+                        fills_csv_path = Some(PathBuf::from(output));
+                    }
+                    _ => return Err("unexpected argument"),
                 }
-                Some(_) => return Err("unexpected argument"),
-            };
+            }
             Ok(Command::RunBacktest {
                 spec_path: PathBuf::from(path),
                 report_path,
+                fills_csv_path,
             })
         }
         _ => Err("unknown command"),
@@ -63,7 +77,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let command = parse_args(args).map_err(|_| {
-        "usage: mountainsea-backtest-worker <validate-backtest|run-backtest> <backtest-spec.toml> [--report <output.json>]"
+        "usage: mountainsea-backtest-worker <validate-backtest|run-backtest> <backtest-spec.toml> [--report <output.json>] [--fills-csv <fills.csv>]"
     })?;
     match command {
         Command::ValidateBacktest(path) => {
@@ -80,7 +94,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::RunBacktest {
             spec_path,
             report_path,
-        } => run_backtest(spec_path, report_path),
+            fills_csv_path,
+        } => run_backtest(spec_path, report_path, fills_csv_path),
     }
 }
 
@@ -88,16 +103,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn run_backtest(
     spec_path: PathBuf,
     report_path: Option<PathBuf>,
+    fills_csv_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let report = mountainsea_backtest::execute_backtest_file(&spec_path)?;
     if let Some(output_path) = report_path {
         let json = report.to_pretty_json()?;
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&output_path, json)?;
+        write_artifact(&output_path, &json)?;
+    }
+    if let Some(csv_path) = fills_csv_path {
+        let csv = report.render_fills_csv();
+        write_artifact(&csv_path, &csv)?;
     }
     println!(
         "backtest completed: run_id={} strategy={}@{} quotes={} orders={} fills={} spec_hash={} canonical_digest={}",
@@ -113,10 +128,21 @@ fn run_backtest(
     Ok(())
 }
 
+#[cfg(feature = "backtest-engine")]
+fn write_artifact(path: &std::path::Path, content: &str) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+}
+
 #[cfg(not(feature = "backtest-engine"))]
 fn run_backtest(
     _spec_path: PathBuf,
     _report_path: Option<PathBuf>,
+    _fills_csv_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err(
         "backtest-engine feature is not compiled; rebuild mountainsea-worker with --features backtest-engine"
@@ -144,13 +170,22 @@ mod tests {
             Ok(Command::RunBacktest {
                 spec_path: PathBuf::from("bt.toml"),
                 report_path: None,
+                fills_csv_path: None,
             })
         );
         assert_eq!(
-            parse_args(args(&["run-backtest", "bt.toml", "--report", "out.json"])),
+            parse_args(args(&[
+                "run-backtest",
+                "bt.toml",
+                "--report",
+                "out.json",
+                "--fills-csv",
+                "fills.csv"
+            ])),
             Ok(Command::RunBacktest {
                 spec_path: PathBuf::from("bt.toml"),
                 report_path: Some(PathBuf::from("out.json")),
+                fills_csv_path: Some(PathBuf::from("fills.csv")),
             })
         );
     }
@@ -161,6 +196,7 @@ mod tests {
         assert!(parse_args(args(&["live", "bt.toml"])).is_err());
         assert!(parse_args(args(&["validate-backtest", "bt.toml", "--report", "x"])).is_err());
         assert!(parse_args(args(&["run-backtest", "bt.toml", "--report"])).is_err());
+        assert!(parse_args(args(&["run-backtest", "bt.toml", "--fills-csv"])).is_err());
         assert!(parse_args(args(&["run-backtest"])).is_err());
     }
 }

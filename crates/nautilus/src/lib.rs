@@ -50,7 +50,7 @@ pub use runtime::{
     PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig, run_paper_node,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
-pub use shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics};
+pub use shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {

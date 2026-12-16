@@ -114,3 +114,153 @@ profile = "paper-default"
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("binance-usdm-data"));
 }
+
+const VALID_BACKTEST_TOML: &str = r#"
+schema_version = 1
+run_id = "cli-backtest-check"
+trading_profile = "backtest"
+
+[strategy]
+key = "trend.ema-cross"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+
+[venue]
+venue = "binance"
+product = "usd_m"
+starting_balance = "10000.00"
+base_currency = "USDT"
+maker_fee_bps = "2"
+taker_fee_bps = "5"
+
+[instrument]
+id = "BTCUSDT-PERP.BINANCE"
+raw_symbol = "BTCUSDT"
+base_currency = "BTC"
+quote_currency = "USDT"
+settlement_currency = "USDT"
+price_precision = 2
+size_precision = 3
+price_increment = "0.10"
+size_increment = "0.001"
+
+[data]
+format = "quote_csv"
+path = "does-not-need-to-exist-for-static-validate.csv"
+
+[risk]
+profile = "backtest-default"
+"#;
+
+#[cfg(feature = "backtest-engine")]
+#[test]
+fn validate_backtest_command_succeeds_statically_without_touching_dataset_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("backtest.toml");
+    fs::write(&path, VALID_BACKTEST_TOML).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate-backtest")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Static backtest validation passed"));
+    assert!(stdout.contains("static validation only"));
+}
+
+#[cfg(not(feature = "backtest-engine"))]
+#[test]
+fn validate_backtest_without_feature_reports_required_backtest_engine_feature() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("backtest.toml");
+    fs::write(&path, VALID_BACKTEST_TOML).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate-backtest")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("backtest-engine"));
+}
+
+#[test]
+fn report_summary_and_diff_reports_commands_work_offline_without_engine_features() {
+    let directory = tempfile::tempdir().unwrap();
+    let report_a = directory.path().join("report-a.json");
+    let report_b = directory.path().join("report-b.json");
+    let json_a = r#"{
+  "report_schema_version": 1,
+  "run_id": "run-a",
+  "spec_hash_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "canonical_result_digest": "blake3:1111",
+  "strategy_key": "trend.ema-cross",
+  "strategy_version": "1.0.0",
+  "strategy_parameters": {"fast_period": 5, "slow_period": 15, "trade_size": "0.010"},
+  "venue": "binance",
+  "product": "usd_m",
+  "instrument_id": "BTCUSDT-PERP.BINANCE",
+  "starting_balance": "10000.00",
+  "base_currency": "USDT",
+  "maker_fee_bps": "2",
+  "taker_fee_bps": "5",
+  "backtest_start_ns": 1000,
+  "backtest_end_ns": 2000,
+  "iterations": 40,
+  "quotes_processed": 40,
+  "total_events": 4,
+  "total_orders": 2,
+  "total_positions": 1,
+  "fills_observed": 2,
+  "filled_sides": ["buy", "sell"],
+  "fills": [],
+  "summary": {},
+  "stats_pnls": {},
+  "stats_returns": {"Sharpe Ratio": 1.0},
+  "stats_general": {},
+  "simulation_notice": "offline simulation"
+}"#;
+    let json_b = json_a
+        .replace("\"run-a\"", "\"run-b\"")
+        .replace("\"blake3:1111\"", "\"blake3:2222\"")
+        .replace("\"total_orders\": 2", "\"total_orders\": 4");
+    fs::write(&report_a, json_a).unwrap();
+    fs::write(&report_b, json_b).unwrap();
+
+    let summary = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("report-summary")
+        .arg(&report_a)
+        .output()
+        .unwrap();
+    assert!(
+        summary.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&summary.stderr)
+    );
+    assert!(String::from_utf8_lossy(&summary.stdout).contains("# Backtest Report: run-a"));
+
+    let diff = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("diff-reports")
+        .arg(&report_a)
+        .arg(&report_b)
+        .output()
+        .unwrap();
+    assert!(
+        diff.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let diff_stdout = String::from_utf8_lossy(&diff.stdout);
+    assert!(diff_stdout.contains("Identical Reproducibility: `false`"));
+    assert!(diff_stdout.contains("orders=+2"));
+}

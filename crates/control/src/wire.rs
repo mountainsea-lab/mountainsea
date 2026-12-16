@@ -5,8 +5,10 @@ use mountainsea_core::{
     ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef,
     SpecHash, StrategyRef, TradingProfile, Venue,
     config::{ConfigError, canonical_spec_hash, validate_static},
+    empty_strategy_parameters,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::StartRunCommand;
 
@@ -60,6 +62,8 @@ pub struct ApiRunInputV1 {
 pub struct ApiStrategyRefV1 {
     pub key: String,
     pub version: String,
+    #[serde(default = "empty_strategy_parameters")]
+    pub parameters: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +282,7 @@ impl WorkerRunSpecV1 {
             strategy: ApiStrategyRefV1 {
                 key: require_non_empty(spec.strategy.key.clone(), "strategy.key")?,
                 version: require_non_empty(spec.strategy.version.clone(), "strategy.version")?,
+                parameters: spec.strategy_parameters.clone(),
             },
             data_clients,
             execution: ApiPaperExecutionInputV1 {
@@ -386,6 +391,12 @@ fn map_common_run_fields(
     risk_profile: String,
 ) -> Result<RunSpec, WireMappingError> {
     let run_id = RunId(require_non_empty(run_id, "run_id")?);
+    if !strategy.parameters.is_object() {
+        return Err(WireMappingError::InvalidField {
+            path: "strategy.parameters",
+        });
+    }
+    let strategy_parameters = strategy.parameters;
     let strategy = StrategyRef {
         key: require_non_empty(strategy.key, "strategy.key")?,
         version: require_non_empty(strategy.version, "strategy.version")?,
@@ -403,6 +414,7 @@ fn map_common_run_fields(
         kind: RunKind::Trading,
         trading_profile,
         strategy,
+        strategy_parameters,
         data_clients,
         execution,
         risk_profile,
@@ -576,6 +588,7 @@ mod tests {
                 strategy: ApiStrategyRefV1 {
                     key: "smoke.exec-tester".into(),
                     version: "1.0.0".into(),
+                    parameters: empty_strategy_parameters(),
                 },
                 data_clients: vec![ApiDataClientInputV1 {
                     client_id: "binance-md".into(),
@@ -622,6 +635,7 @@ mod tests {
                     strategy: ApiStrategyRefV1 {
                         key: "s".into(),
                         version: "1".into(),
+                        parameters: empty_strategy_parameters(),
                     },
                     data_clients: vec![],
                     execution: ApiPaperExecutionInputV1 {

@@ -5,7 +5,6 @@ use mountainsea_core::{
     TradingProfile, Venue, config::validate_static,
 };
 use mountainsea_strategy::static_strategy;
-use serde_json::json;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TradingRequest {
@@ -54,7 +53,7 @@ pub fn validate_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestrationEr
     let mut strategy = static_strategy(&spec.strategy.key, &spec.strategy.version)
         .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
     strategy
-        .configure(spec, json!({}))
+        .configure(spec, spec.strategy_parameters.clone())
         .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
     Ok(())
 }
@@ -80,7 +79,7 @@ pub fn validate_local_public_paper_profile(spec: &RunSpec) -> Result<(), PaperOr
     let mut strategy = static_strategy(&spec.strategy.key, &spec.strategy.version)
         .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
     strategy
-        .configure(spec, json!({}))
+        .configure(spec, spec.strategy_parameters.clone())
         .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
     validate_static(spec).map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
     Ok(())
@@ -210,6 +209,7 @@ mod tests {
                 key: "smoke.exec-tester".into(),
                 version: "1.0.0".into(),
             },
+            strategy_parameters: mountainsea_core::empty_strategy_parameters(),
             data_clients: vec![DataClientSpec {
                 id: ClientId("binance-md".into()),
                 venue: Venue::Binance,
@@ -256,6 +256,29 @@ mod tests {
         );
         assert_eq!(
             validate_local_public_paper_profile(&bad_strategy),
+            Err(PaperOrchestrationError::UnsupportedStrategy)
+        );
+
+        let mut ema = paper_spec();
+        ema.strategy = StrategyRef {
+            key: "trend.ema-cross".into(),
+            version: "1.0.0".into(),
+        };
+        ema.strategy_parameters = serde_json::json!({
+            "fast_period": 5,
+            "slow_period": 15,
+            "trade_size": "0.010"
+        });
+        assert_eq!(validate_paper_profile(&ema), Ok(()));
+        assert_eq!(validate_local_public_paper_profile(&ema), Ok(()));
+
+        ema.strategy_parameters = serde_json::json!({
+            "fast_period": 15,
+            "slow_period": 5,
+            "trade_size": "0.010"
+        });
+        assert_eq!(
+            validate_local_public_paper_profile(&ema),
             Err(PaperOrchestrationError::UnsupportedStrategy)
         );
     }

@@ -8,7 +8,7 @@ use crate::{
     Product, RunId, RunKind, SpecHash, StrategyRef, TradingProfile, Venue,
 };
 
-use super::ConfigError;
+use super::{ConfigError, migration::canonicalize_json_value};
 
 /// Strict local TOML schema for offline backtest runs. Kept completely separate from
 /// [`super::LocalRunFileV1`] (Paper/Trading) and control-plane wire DTOs.
@@ -314,22 +314,6 @@ pub fn canonical_backtest_spec_hash(spec: &BacktestRunSpec) -> SpecHash {
     let mut hash = [0_u8; 32];
     hash.copy_from_slice(&digest);
     SpecHash(hash)
-}
-
-fn canonicalize_json_value(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(a, _)| *a);
-            let mut sorted = Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                sorted.insert(k.clone(), canonicalize_json_value(v));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
-        other => other.clone(),
-    }
 }
 
 fn require_non_empty(value: &str, path: &str) -> Result<(), ConfigError> {

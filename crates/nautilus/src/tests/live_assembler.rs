@@ -15,6 +15,7 @@ fn paper_spec() -> RunSpec {
             key: "smoke.exec-tester".into(),
             version: "1.0.0".into(),
         },
+        strategy_parameters: mountainsea_core::empty_strategy_parameters(),
         data_clients: vec![DataClientSpec {
             id: ClientId("binance-md".into()),
             venue: Venue::Binance,
@@ -96,6 +97,37 @@ fn paper_assembler_rejects_unregistered_strategy_version() {
         build_paper_clients(&spec),
         Err(BuilderError::Unsupported {
             path: "strategy",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn paper_assembler_accepts_shared_ema_cross_strategy_and_rejects_bad_parameters() {
+    let mut spec = paper_spec();
+    spec.strategy = StrategyRef {
+        key: "trend.ema-cross".into(),
+        version: "1.0.0".into(),
+    };
+    spec.strategy_parameters = serde_json::json!({
+        "fast_period": 5,
+        "slow_period": 15,
+        "trade_size": "0.010"
+    });
+    let plan = build_paper_clients(&spec).unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.strategy_key(), "trend.ema-cross");
+    assert!(!registrations.is_built());
+
+    spec.strategy_parameters = serde_json::json!({
+        "fast_period": 20,
+        "slow_period": 10,
+        "trade_size": "0.010"
+    });
+    assert!(matches!(
+        build_paper_clients(&spec),
+        Err(BuilderError::Unsupported {
+            path: "strategy.parameters",
             ..
         })
     ));

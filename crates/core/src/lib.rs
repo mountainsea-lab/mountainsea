@@ -14,4 +14,5 @@ pub use run_spec::RunSpec;
 pub use run_spec::{
     AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
     ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunKind, SecretRef, SpecHash, Venue,
+    empty_strategy_parameters,
 };

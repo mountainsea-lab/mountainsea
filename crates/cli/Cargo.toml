@@ -12,9 +12,11 @@ workspace = true
 [features]
 default = []
 binance-usdm-data = ["mountainsea-nautilus/binance-usdm-data"]
+backtest-engine = ["mountainsea-nautilus/backtest-engine"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+mountainsea-backtest = { path = "../backtest", default-features = false }
 mountainsea-nautilus = { path = "../nautilus" }
 thiserror.workspace = true
 toml.workspace = true

@@ -18,5 +18,7 @@ paper-live-node = ["dep:mountainsea-nautilus", "binance-usdm-data", "mountainsea
 mountainsea-core = { path = "../core" }
 mountainsea-strategy = { path = "../strategy" }
 mountainsea-nautilus = { path = "../nautilus", default-features = false, optional = true }
-serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

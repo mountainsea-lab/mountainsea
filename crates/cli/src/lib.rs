@@ -2,15 +2,22 @@
 
 use std::{fs, io::Read, path::Path};
 
+use mountainsea_backtest::{
+    BacktestOrchestrationError, BacktestReportDiff, BacktestReportV1, diff_backtest_reports,
+    format_spec_hash_hex, validate_backtest_spec,
+};
 use mountainsea_core::{
     DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunSpec, Venue,
-    config::ConfigError,
-    config::{parse_local_run_file_safe, validate_static},
+    config::{
+        ConfigError, canonical_backtest_spec_hash, parse_backtest_run_file_safe,
+        parse_local_run_file_safe, validate_static,
+    },
 };
 use mountainsea_nautilus::{Capability, CapabilitySet, compiled_capabilities};
 use thiserror::Error;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationReport {
@@ -18,6 +25,19 @@ pub struct ValidationReport {
     pub profile: &'static str,
     pub data_client_ids: Vec<String>,
     pub execution_client_id: String,
+    pub capabilities: Vec<&'static str>,
+    pub static_only: bool,
+    pub notice: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BacktestValidationReport {
+    pub run_id: String,
+    pub profile: &'static str,
+    pub strategy_key: String,
+    pub strategy_version: String,
+    pub instrument_id: String,
+    pub spec_hash_hex: String,
     pub capabilities: Vec<&'static str>,
     pub static_only: bool,
     pub notice: &'static str,
@@ -42,7 +62,11 @@ pub enum CliError {
     },
     #[error("unsupported run configuration")]
     UnsupportedConfiguration,
-    #[error("invalid command; usage: mountainsea-cli validate <path>")]
+    #[error("invalid backtest report artifact: {reason}")]
+    InvalidReport { reason: String },
+    #[error(
+        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|diff-reports> ..."
+    )]
     InvalidArguments,
 }
 
@@ -70,33 +94,116 @@ impl From<ConfigError> for CliError {
 }
 
 pub fn validate_file(path: &Path) -> Result<ValidationReport, CliError> {
+    let text = read_bounded_utf8_file(path, MAX_CONFIG_BYTES)?;
+    validate_text(&text)
+}
+
+/// Validates an offline backtest TOML specification purely statically (no dataset I/O, no
+/// credentials, no network, no engine initialization).
+pub fn validate_backtest_file(path: &Path) -> Result<BacktestValidationReport, CliError> {
+    let text = read_bounded_utf8_file(path, MAX_CONFIG_BYTES)?;
+    validate_backtest_text(&text)
+}
+
+pub fn validate_backtest_text(text: &str) -> Result<BacktestValidationReport, CliError> {
+    let capabilities = compiled_capabilities();
+    let spec = parse_backtest_run_file_safe(text).map_err(|error| match error {
+        ConfigError::Toml(_) => {
+            let (line, column) = find_toml_syntax_location(text);
+            CliError::TomlSyntax { line, column }
+        }
+        other => CliError::from(other),
+    })?;
+    validate_backtest_spec(&spec).map_err(|error| match error {
+        BacktestOrchestrationError::InvalidSpec(reason) => CliError::DomainValidation {
+            path: "backtest".into(),
+            reason,
+        },
+        BacktestOrchestrationError::UnsupportedStrategy(reason) => CliError::DomainValidation {
+            path: "strategy".into(),
+            reason,
+        },
+        BacktestOrchestrationError::Execution(reason) | BacktestOrchestrationError::Io(reason) => {
+            CliError::DomainValidation {
+                path: "backtest".into(),
+                reason,
+            }
+        }
+    })?;
+    if !capabilities.contains(Capability::BacktestEngine) {
+        return Err(CliError::FeatureUnavailable {
+            capability: "Offline Backtest engine",
+            required_feature: "backtest-engine",
+        });
+    }
+    let capability_names = capability_labels(&capabilities);
+    Ok(BacktestValidationReport {
+        run_id: spec.run_id.0.clone(),
+        profile: "backtest",
+        strategy_key: spec.strategy.key.clone(),
+        strategy_version: spec.strategy.version.clone(),
+        instrument_id: spec.instrument.id.0.clone(),
+        spec_hash_hex: format_spec_hash_hex(canonical_backtest_spec_hash(&spec)),
+        capabilities: capability_names,
+        static_only: true,
+        notice: "static validation only; dataset files, fills, and engine execution were not run",
+    })
+}
+
+/// Reads a versioned [`BacktestReportV1`] JSON artifact and renders a human-readable Markdown
+/// summary.
+pub fn render_report_summary_file(path: &Path) -> Result<String, CliError> {
+    let text = read_bounded_utf8_file(path, MAX_REPORT_BYTES)?;
+    let report = BacktestReportV1::from_json(&text).map_err(|_| CliError::InvalidReport {
+        reason: "failed to parse BacktestReportV1 JSON".into(),
+    })?;
+    Ok(report.render_markdown_summary())
+}
+
+/// Compares two versioned [`BacktestReportV1`] JSON artifacts offline and returns both the
+/// structured diff and its Markdown rendering.
+pub fn diff_report_files(
+    baseline_path: &Path,
+    candidate_path: &Path,
+) -> Result<(BacktestReportDiff, String), CliError> {
+    let baseline_text = read_bounded_utf8_file(baseline_path, MAX_REPORT_BYTES)?;
+    let candidate_text = read_bounded_utf8_file(candidate_path, MAX_REPORT_BYTES)?;
+    let baseline =
+        BacktestReportV1::from_json(&baseline_text).map_err(|_| CliError::InvalidReport {
+            reason: "failed to parse baseline BacktestReportV1 JSON".into(),
+        })?;
+    let candidate =
+        BacktestReportV1::from_json(&candidate_text).map_err(|_| CliError::InvalidReport {
+            reason: "failed to parse candidate BacktestReportV1 JSON".into(),
+        })?;
+    let diff = diff_backtest_reports(&baseline, &candidate);
+    let markdown = diff.render_markdown();
+    Ok((diff, markdown))
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, CliError> {
     let metadata = fs::metadata(path).map_err(|error| CliError::ConfigRead {
         kind: classify_io_error(&error),
     })?;
-    if metadata.len() > MAX_CONFIG_BYTES {
-        return Err(CliError::ConfigTooLarge {
-            limit: MAX_CONFIG_BYTES,
-        });
+    if metadata.len() > max_bytes {
+        return Err(CliError::ConfigTooLarge { limit: max_bytes });
     }
     let mut file = fs::File::open(path).map_err(|error| CliError::ConfigRead {
         kind: classify_io_error(&error),
     })?;
-    let mut bytes = Vec::with_capacity(MAX_CONFIG_BYTES as usize);
+    let mut bytes = Vec::with_capacity(metadata.len().min(max_bytes) as usize);
     (&mut file)
-        .take(MAX_CONFIG_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| CliError::ConfigRead {
             kind: classify_io_error(&error),
         })?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(CliError::ConfigTooLarge {
-            limit: MAX_CONFIG_BYTES,
-        });
+    if bytes.len() as u64 > max_bytes {
+        return Err(CliError::ConfigTooLarge { limit: max_bytes });
     }
-    let text = String::from_utf8(bytes).map_err(|_| CliError::ConfigRead {
+    String::from_utf8(bytes).map_err(|_| CliError::ConfigRead {
         kind: "invalid text encoding",
-    })?;
-    validate_text(&text)
+    })
 }
 
 pub fn validate_text(text: &str) -> Result<ValidationReport, CliError> {
@@ -146,8 +253,8 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
     Ok(())
 }
 
-fn report_for(spec: &RunSpec, capabilities: &CapabilitySet) -> ValidationReport {
-    let capability_names = capabilities
+fn capability_labels(capabilities: &CapabilitySet) -> Vec<&'static str> {
+    capabilities
         .entries()
         .iter()
         .map(|entry| match entry.capability {
@@ -156,7 +263,11 @@ fn report_for(spec: &RunSpec, capabilities: &CapabilitySet) -> ValidationReport 
             Capability::BacktestEngine => "backtest-engine",
             Capability::BinanceVenueExecution => "binance-venue-execution",
         })
-        .collect();
+        .collect()
+}
+
+fn report_for(spec: &RunSpec, capabilities: &CapabilitySet) -> ValidationReport {
+    let capability_names = capability_labels(capabilities);
     ValidationReport {
         run_id: spec.run_id.0.clone(),
         profile: "paper",
