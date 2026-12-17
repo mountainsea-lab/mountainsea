@@ -66,7 +66,9 @@ STATE_DIR="${TMP_DIR}/control-state"
 
 ./target/debug/mountainsea-cli validate examples/binance-usdm-btc-paper.toml
 ./target/debug/mountainsea-cli validate examples/binance-usdm-btc-paper-ema-cross.toml
+./target/debug/mountainsea-cli validate examples/binance-usdm-multi-paper.toml
 ./target/debug/mountainsea-cli validate-backtest examples/binance-usdm-btc-backtest.toml
+./target/debug/mountainsea-cli validate-backtest examples/binance-usdm-btc-backtest-bars.toml
 ./target/debug/mountainsea-cli control submit-backtest \
   examples/binance-usdm-btc-backtest.toml \
   --idempotency-key linux-verify-bt-1 \

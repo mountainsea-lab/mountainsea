@@ -1,6 +1,6 @@
 # M4 开发任务规划：策略、数据与风控产品化
 
-> 状态：已确认启动 M4.1（M4.2 首个业务策略待用户提供具体规则后再锁定）。  
+> 状态：M4.1 已完成并验证通过；待进入 M4.2（M4.2 首个业务策略待用户提供具体规则后再锁定，或先推进 M4.3 平台风控/运行期命令）。  
 > 创建日期：2026-12-17  
 > 架构依据：[trading-platform-architecture.md](trading-platform-architecture.md)  
 > 硬红线（全程不可破坏）：
@@ -56,9 +56,9 @@ flowchart LR
 - `examples/`：新增多标的/Bar 示例配置与小样本 `bar_csv` fixture。
 
 **验收标准**：
-- [ ] `mountainsea-core` / `mountainsea-control` 覆盖多标的与 `Bars` 合法/非法解析、去重、schema 与 `spec_hash` 单测；
-- [ ] `mountainsea-nautilus` 新增 **Bar 级 Backtest/Paper Parity** 集成测试（同策略在 `BacktestEngine` 与 Sandbox `LiveNode` 收到相同 Bar 序列产出一致成交）；
-- [ ] 本地代理实网验证同时订阅 `BTCUSDT-PERP.BINANCE` 与 `ETHUSDT-PERP.BINANCE`（含 `1m` K 线与报价）正常就绪并优雅停机（`exit_code=0`）。
+- [x] `mountainsea-core` / `mountainsea-control` 覆盖多标的与 `Bars` 合法/非法解析、去重、schema 与 `spec_hash` 单测；
+- [x] `mountainsea-nautilus` 新增 **Bar 级 Backtest/Paper Parity** 集成测试（同策略在 `BacktestEngine` 与 Sandbox `LiveNode` 收到相同 Bar 序列产出一致成交）；
+- [x] 本地代理实网验证同时订阅 `BTCUSDT-PERP.BINANCE` 与 `ETHUSDT-PERP.BINANCE`（含 `1m` K 线与报价）正常就绪、接收实时闭合 `1m` K 线（`bars=2`）并优雅停机（`exit_code=0`）。
 
 ---
 
@@ -185,7 +185,7 @@ flowchart LR
 
 | 子阶段 | 核心交付 | 依赖前置 | 状态 |
 |---|---|---|---|
-| **M4.1** | 多标的 + Bar K 线数据管线（Backtest/Paper 双端） | MVP v1 | 🚧 进行中 |
+| **M4.1** | 多标的 + Bar K 线数据管线（Backtest/Paper 双端） | MVP v1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.2** | 意图扩展（Limit/`reduce_only`/撤单/平仓）+ 首个真实业务策略（策略规格待用户提供） | M4.1 | ⏳ 待启动 |
 | **M4.3** | 平台级硬风控护栏 + `Pause`/`Resume`/`Cancel`/`Flatten` 运行期命令 | M4.2 | ⏳ 待启动 |
 | **M4.4** | `parquet-catalog` 特性 + `BacktestNode` 分块回测 + `cli catalog` | M4.1 | ⏳ 待启动 |
