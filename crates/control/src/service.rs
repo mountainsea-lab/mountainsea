@@ -11,7 +11,7 @@ use std::{
 };
 
 use mountainsea_core::{
-    BacktestRunSpec, RunId, RunKind, RunState, SpecHash, TradingProfile,
+    BacktestRunSpec, RunId, RunKind, RunSpec, RunState, SpecHash, TradingProfile,
     config::{
         canonical_backtest_spec_hash, canonical_spec_hash, validate_backtest_static,
         validate_static,
@@ -31,9 +31,9 @@ use crate::{
         OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
     },
     wire::{
-        ApiSubmitRunRequestV1, WORKER_PROTOCOL_VERSION_V1, WorkerCommandEnvelopeV1,
-        WorkerCommandV1, WorkerRunSpecV1, WorkerStopPolicyV1, map_api_submit_request_v1,
-        map_worker_command_envelope_v1,
+        ApiSubmitRunRequestV1, ValidatedWorkerAction, WORKER_PROTOCOL_VERSION_V1,
+        WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1, WorkerStopPolicyV1,
+        map_api_submit_request_v1, map_worker_command_envelope_v1,
     },
 };
 
@@ -89,6 +89,41 @@ pub struct SubmitBacktestCommand {
     pub idempotency_key: String,
     pub generation: u64,
     pub spec: BacktestRunSpec,
+    pub data_base_dir: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedPaperCommand {
+    pub command_id: String,
+    pub idempotency_key: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub expires_at_unix_ms: u64,
+    pub spec_hash: SpecHash,
+    pub spec: Box<RunSpec>,
+    pub authorization_refs: Vec<String>,
+    pub record: RunRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedBacktestJob {
+    pub command_id: String,
+    pub idempotency_key: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub expires_at_unix_ms: u64,
+    pub spec_hash: SpecHash,
+    pub data_base_dir: Option<String>,
+    pub spec: Box<BacktestRunSpec>,
+    pub record: RunRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedStopCommand {
+    pub command_id: Option<String>,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub stop_policy: WorkerStopPolicyV1,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,6 +584,11 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             strategy_version: command.spec.strategy.version.clone(),
             instrument_id: command.spec.instrument.id.0.clone(),
             data_path: command.spec.data.path.clone(),
+            data_base_dir: command
+                .data_base_dir
+                .as_deref()
+                .map(|dir| sanitize_free_text(dir, MAX_DETAIL_CHARS))
+                .filter(|dir| !dir.is_empty()),
         };
         let outbox_entry = CommandOutboxEntry {
             command_id: command_id.clone(),
@@ -1199,6 +1239,543 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         Ok(updated)
     }
 
+    /// Claims the oldest valid pending `StartPaperRun` outbox command (optionally scoped to a
+    /// specific `run_id`), expiring stale commands and rejecting commands whose run is no longer
+    /// `Queued` / `Running` or fails v1 wire + `spec_hash` verification.
+    pub fn claim_paper_start(
+        &self,
+        target_run_id: Option<&RunId>,
+    ) -> Result<Option<ClaimedPaperCommand>, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+        let mut dirty = false;
+        let mut pending_audits = Vec::new();
+        let mut claimed = None;
+
+        for entry in &mut snapshot.outbox {
+            if entry.status != OutboxCommandStatus::Pending {
+                continue;
+            }
+            if let Some(target) = target_run_id
+                && entry.run_id != *target
+            {
+                continue;
+            }
+            let OutboxPayload::PaperWorker(ref envelope) = entry.payload else {
+                continue;
+            };
+            if !matches!(envelope.command, WorkerCommandV1::StartPaperRun { .. }) {
+                continue;
+            }
+
+            if now_ms > envelope.expires_at_unix_ms {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::WorkerCommandExpired,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(envelope.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "expired pending StartPaperRun command before worker claim".into(),
+                });
+                continue;
+            }
+
+            let Some(record) = snapshot.runs.get_mut(&entry.run_id.0) else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(envelope.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "rejected StartPaperRun command for missing run record".into(),
+                });
+                continue;
+            };
+
+            if record.generation != entry.generation
+                || record.desired_state != DesiredRunState::Running
+                || record.observed_state != RunState::Queued
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected StartPaperRun command superseded by generation or stop state"
+                        .into(),
+                });
+                continue;
+            }
+
+            let Ok(validated) = map_worker_command_envelope_v1((**envelope).clone()) else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected StartPaperRun command failing v1 wire validation".into(),
+                });
+                continue;
+            };
+
+            let ValidatedWorkerAction::StartPaperRun {
+                spec,
+                authorization_refs,
+            } = validated.action
+            else {
+                continue;
+            };
+
+            if validated.spec_hash != record.spec_hash || validated.generation != record.generation
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected StartPaperRun command failing spec_hash/generation fence"
+                        .into(),
+                });
+                continue;
+            }
+
+            let previous_state = record.observed_state;
+            record.observed_state =
+                previous_state
+                    .transition(RunState::Configuring)
+                    .map_err(|_| ControlError::InvalidStateTransition {
+                        run_id: record.run_id.0.clone(),
+                        from: previous_state,
+                        to: RunState::Configuring,
+                    })?;
+            record.updated_at_unix_ms = now_ms;
+            record.last_command_id = Some(entry.command_id.clone());
+            entry.status = OutboxCommandStatus::Acknowledged;
+            entry.updated_at_unix_ms = now_ms;
+            dirty = true;
+
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerCommandAcknowledged,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: "worker claimed fenced StartPaperRun command".into(),
+            });
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunStateTransitioned,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: "worker transitioned queued -> configuring".into(),
+            });
+
+            claimed = Some(ClaimedPaperCommand {
+                command_id: validated.command_id,
+                idempotency_key: validated.idempotency_key,
+                run_id: validated.run_id,
+                generation: validated.generation,
+                expires_at_unix_ms: validated.expires_at_unix_ms,
+                spec_hash: validated.spec_hash,
+                spec,
+                authorization_refs,
+                record: record.clone(),
+            });
+            break;
+        }
+
+        if dirty {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Claims the oldest valid pending `BacktestJobCommandV1` outbox command (optionally scoped to
+    /// a specific `run_id`), enforcing expiration, generation fencing, desired state, and
+    /// `spec_hash` integrity before transitioning `Queued -> Configuring`.
+    pub fn claim_backtest_job(
+        &self,
+        target_run_id: Option<&RunId>,
+    ) -> Result<Option<ClaimedBacktestJob>, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+        let mut dirty = false;
+        let mut pending_audits = Vec::new();
+        let mut claimed = None;
+
+        for entry in &mut snapshot.outbox {
+            if entry.status != OutboxCommandStatus::Pending {
+                continue;
+            }
+            if let Some(target) = target_run_id
+                && entry.run_id != *target
+            {
+                continue;
+            }
+            let OutboxPayload::BacktestJob(ref job) = entry.payload else {
+                continue;
+            };
+
+            if now_ms > job.expires_at_unix_ms {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::WorkerCommandExpired,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(job.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "expired pending BacktestJob command before worker claim".into(),
+                });
+                continue;
+            }
+
+            let Some(record) = snapshot.runs.get_mut(&entry.run_id.0) else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(job.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "rejected BacktestJob command for missing run record".into(),
+                });
+                continue;
+            };
+
+            if record.kind != RunKind::Backtest
+                || record.generation != entry.generation
+                || record.desired_state != DesiredRunState::Running
+                || record.observed_state != RunState::Queued
+                || job.spec_hash != record.spec_hash
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected BacktestJob command superseded by generation, hash, or stop"
+                        .into(),
+                });
+                continue;
+            }
+
+            let StoredRunSpec::Backtest(ref spec) = record.spec else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected BacktestJob command with mismatched stored spec kind".into(),
+                });
+                continue;
+            };
+
+            if validate_backtest_static(spec).is_err()
+                || canonical_backtest_spec_hash(spec) != job.spec_hash
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected BacktestJob command failing spec hash re-verification".into(),
+                });
+                continue;
+            }
+
+            let previous_state = record.observed_state;
+            record.observed_state =
+                previous_state
+                    .transition(RunState::Configuring)
+                    .map_err(|_| ControlError::InvalidStateTransition {
+                        run_id: record.run_id.0.clone(),
+                        from: previous_state,
+                        to: RunState::Configuring,
+                    })?;
+            record.updated_at_unix_ms = now_ms;
+            record.last_command_id = Some(entry.command_id.clone());
+            entry.status = OutboxCommandStatus::Acknowledged;
+            entry.updated_at_unix_ms = now_ms;
+            dirty = true;
+
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerCommandAcknowledged,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: "worker claimed fenced BacktestJob command".into(),
+            });
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunStateTransitioned,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: "worker transitioned queued -> configuring".into(),
+            });
+
+            claimed = Some(ClaimedBacktestJob {
+                command_id: job.command_id.clone(),
+                idempotency_key: job.idempotency_key.clone(),
+                run_id: record.run_id.clone(),
+                generation: record.generation,
+                expires_at_unix_ms: job.expires_at_unix_ms,
+                spec_hash: job.spec_hash,
+                data_base_dir: job.data_base_dir.clone(),
+                spec: spec.clone(),
+                record: record.clone(),
+            });
+            break;
+        }
+
+        if dirty {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Polls for a fenced stop request targeting `(run_id, generation)`.
+    /// Returns `Err(ControlError::StaleGeneration)` if the run has already moved to another
+    /// generation so a stale worker immediately fences itself off.
+    pub fn poll_stop_command(
+        &self,
+        run_id: &RunId,
+        generation: u64,
+    ) -> Result<Option<ClaimedStopCommand>, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: run_id.0.clone(),
+            });
+        };
+        if existing.generation != generation {
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: generation,
+            });
+        }
+
+        let mut dirty = false;
+        let mut pending_audits = Vec::new();
+        let mut claimed_stop: Option<ClaimedStopCommand> = None;
+
+        for entry in &mut snapshot.outbox {
+            if entry.status != OutboxCommandStatus::Pending
+                || entry.run_id != *run_id
+                || entry.generation != generation
+            {
+                continue;
+            }
+            let OutboxPayload::PaperWorker(ref envelope) = entry.payload else {
+                continue;
+            };
+            let WorkerCommandV1::StopRun { stop_policy } = envelope.command else {
+                continue;
+            };
+
+            if now_ms > envelope.expires_at_unix_ms {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::WorkerCommandExpired,
+                    run_id: run_id.0.clone(),
+                    generation,
+                    spec_hash_hex: Some(existing.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(existing.observed_state),
+                    to_state: Some(existing.observed_state),
+                    detail: "expired pending StopRun envelope".into(),
+                });
+                continue;
+            }
+
+            if map_worker_command_envelope_v1((**envelope).clone()).is_err()
+                || envelope.spec_hash != existing.spec_hash
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: run_id.0.clone(),
+                    generation,
+                    spec_hash_hex: Some(existing.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(existing.observed_state),
+                    to_state: Some(existing.observed_state),
+                    detail: "rejected StopRun envelope failing v1 wire or spec_hash check".into(),
+                });
+                continue;
+            }
+
+            entry.status = OutboxCommandStatus::Acknowledged;
+            entry.updated_at_unix_ms = now_ms;
+            dirty = true;
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerCommandAcknowledged,
+                run_id: run_id.0.clone(),
+                generation,
+                spec_hash_hex: Some(existing.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(existing.observed_state),
+                to_state: Some(existing.observed_state),
+                detail: "worker acknowledged fenced StopRun command".into(),
+            });
+            claimed_stop = Some(ClaimedStopCommand {
+                command_id: Some(entry.command_id.clone()),
+                run_id: run_id.clone(),
+                generation,
+                stop_policy,
+            });
+            break;
+        }
+
+        if claimed_stop.is_none()
+            && existing.desired_state == DesiredRunState::Stopped
+            && !existing.observed_state.is_terminal()
+        {
+            claimed_stop = Some(ClaimedStopCommand {
+                command_id: existing.last_command_id.clone(),
+                run_id: run_id.clone(),
+                generation,
+                stop_policy: existing.stop_policy.unwrap_or(WorkerStopPolicyV1::Graceful),
+            });
+        }
+
+        if let Some(ref stop) = claimed_stop
+            && let Some(record) = snapshot.runs.get_mut(&run_id.0)
+            && !record.observed_state.is_terminal()
+            && record.observed_state != RunState::Draining
+        {
+            let previous_state = record.observed_state;
+            let next_state = match previous_state {
+                RunState::StopRequested => previous_state.transition(RunState::Draining),
+                other => other
+                    .transition(RunState::StopRequested)
+                    .and_then(|state| state.transition(RunState::Draining)),
+            };
+            if let Ok(draining) = next_state {
+                record.observed_state = draining;
+                record.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::RunStateTransitioned,
+                    run_id: record.run_id.0.clone(),
+                    generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: stop.command_id.clone(),
+                    from_state: Some(previous_state),
+                    to_state: Some(draining),
+                    detail: "worker entered draining after fenced stop".into(),
+                });
+            }
+        }
+
+        if dirty {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+
+        Ok(claimed_stop)
+    }
+
     /// Marks an outbox command acknowledged using generation fencing.
     pub fn acknowledge_command(
         &self,
@@ -1836,6 +2413,7 @@ mod tests {
                 idempotency_key: "idem-bt-1".into(),
                 generation: 0,
                 spec,
+                data_base_dir: Some("examples".into()),
             })
             .unwrap();
         assert_eq!(submitted.accepted.generation, 1);
@@ -1980,5 +2558,170 @@ mod tests {
         let acked = control.acknowledge_command(&result.command_id, 1).unwrap();
         assert_eq!(acked.status, OutboxCommandStatus::Acknowledged);
         assert!(control.list_outbox(None, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claim_paper_start_expires_stale_commands_skips_stopped_and_claims_valid_command() {
+        let clock = FixedClock::new(1_000);
+        let control = LocalRunControl::new(InMemoryRunStore::new(), InMemoryAuditLog::new(), clock)
+            .with_command_ttl_ms(100);
+
+        // 1. Submit run A that will expire before being claimed.
+        let run_a = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-expire-a".into(),
+                    generation: 1,
+                    spec: sample_paper_spec("paper-expired"),
+                },
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(run_a.accepted.generation, 1);
+
+        // Advance past run A's TTL (1_100).
+        control.clock.advance_ms(200);
+
+        // 2. Submit run B, then stop it before any worker claims it.
+        control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-stop-b".into(),
+                    generation: 1,
+                    spec: sample_paper_spec("paper-stopped-before-claim"),
+                },
+                vec![],
+            )
+            .unwrap();
+        control
+            .request_stop(StopRunCommand {
+                idempotency_key: "stop-before-claim".into(),
+                run_id: RunId("paper-stopped-before-claim".into()),
+                expected_generation: 1,
+                stop_policy: WorkerStopPolicyV1::Immediate,
+                reason: Some("cancelled while queued".into()),
+            })
+            .unwrap();
+
+        // 3. Submit valid run C.
+        let run_c = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-valid-c".into(),
+                    generation: 1,
+                    spec: sample_paper_spec("paper-valid-c"),
+                },
+                vec!["auth-c".into()],
+            )
+            .unwrap();
+
+        // Claim must expire A, reject B's superseded start command, and claim C.
+        let claimed = control.claim_paper_start(None).unwrap().unwrap();
+        assert_eq!(claimed.run_id, RunId("paper-valid-c".into()));
+        assert_eq!(claimed.command_id, run_c.command_id);
+        assert_eq!(claimed.authorization_refs, vec!["auth-c".to_owned()]);
+        assert_eq!(claimed.record.observed_state, RunState::Configuring);
+
+        // Second claim returns None.
+        assert!(control.claim_paper_start(None).unwrap().is_none());
+
+        // Verify outbox statuses reflect expired + rejected + acknowledged.
+        let outbox = control.list_outbox(None, false).unwrap();
+        assert_eq!(outbox[0].status, OutboxCommandStatus::Expired);
+        assert_eq!(outbox[1].status, OutboxCommandStatus::Rejected);
+        assert_eq!(outbox[3].status, OutboxCommandStatus::Acknowledged);
+    }
+
+    #[test]
+    fn claim_backtest_job_and_poll_stop_enforce_fencing_and_transitions() {
+        let clock = FixedClock::new(10_000);
+        let control = LocalRunControl::new(InMemoryRunStore::new(), InMemoryAuditLog::new(), clock)
+            .with_command_ttl_ms(1_000);
+
+        let bt = control
+            .submit_backtest_run(SubmitBacktestCommand {
+                idempotency_key: "bt-claim-1".into(),
+                generation: 1,
+                spec: sample_backtest_spec("bt-claimable"),
+                data_base_dir: Some("examples".into()),
+            })
+            .unwrap();
+        let claimed_bt = control
+            .claim_backtest_job(Some(&RunId("bt-claimable".into())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_bt.command_id, bt.command_id);
+        assert_eq!(claimed_bt.data_base_dir.as_deref(), Some("examples"));
+        assert_eq!(claimed_bt.record.observed_state, RunState::Configuring);
+        assert!(control.claim_backtest_job(None).unwrap().is_none());
+
+        // Paper run + poll_stop_command.
+        let paper = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "paper-poll-1".into(),
+                    generation: 1,
+                    spec: sample_paper_spec("paper-poll"),
+                },
+                vec![],
+            )
+            .unwrap();
+        let claimed = control
+            .claim_paper_start(Some(&RunId("paper-poll".into())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.generation, 1);
+        for state in [RunState::Starting, RunState::Ready, RunState::Running] {
+            control
+                .record_worker_state(WorkerStateProjection {
+                    run_id: RunId("paper-poll".into()),
+                    generation: 1,
+                    spec_hash: paper.spec_hash,
+                    next_state: state,
+                    detail: None,
+                    failure_reason: None,
+                })
+                .unwrap();
+        }
+        assert!(
+            control
+                .poll_stop_command(&RunId("paper-poll".into()), 1)
+                .unwrap()
+                .is_none()
+        );
+        // Stale generation poll immediately fails with StaleGeneration.
+        assert_eq!(
+            control
+                .poll_stop_command(&RunId("paper-poll".into()), 99)
+                .unwrap_err(),
+            ControlError::StaleGeneration {
+                run_id: "paper-poll".into(),
+                expected: 1,
+                got: 99
+            }
+        );
+
+        // Request stop and poll -> acknowledges stop command and enters Draining.
+        control
+            .request_stop(StopRunCommand {
+                idempotency_key: "stop-poll-1".into(),
+                run_id: RunId("paper-poll".into()),
+                expected_generation: 1,
+                stop_policy: WorkerStopPolicyV1::Graceful,
+                reason: Some("test stop".into()),
+            })
+            .unwrap();
+        let stop = control
+            .poll_stop_command(&RunId("paper-poll".into()), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stop.stop_policy, WorkerStopPolicyV1::Graceful);
+        assert_eq!(
+            control
+                .get_run(&RunId("paper-poll".into()))
+                .unwrap()
+                .observed_state,
+            RunState::Draining
+        );
     }
 }

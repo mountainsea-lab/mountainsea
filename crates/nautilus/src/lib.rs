@@ -47,7 +47,8 @@ pub use readiness::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use runtime::{
-    PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig, run_paper_node,
+    PaperControlHooks, PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig,
+    run_paper_node, run_paper_node_with_hooks,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
 pub use shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};

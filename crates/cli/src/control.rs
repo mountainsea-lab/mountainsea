@@ -52,11 +52,22 @@ pub fn submit_backtest_run_file(
     let spec =
         parse_backtest_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
     validate_backtest_spec(&spec).map_err(map_backtest_validation_error)?;
+    let data_base_dir = spec_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| {
+            parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf())
+                .display()
+                .to_string()
+        });
     let control = LocalRunControl::in_state_dir(state_dir);
     let result = control.submit_backtest_run(SubmitBacktestCommand {
         idempotency_key,
         generation,
         spec,
+        data_base_dir,
     })?;
     Ok(result)
 }

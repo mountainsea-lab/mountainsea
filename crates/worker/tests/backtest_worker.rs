@@ -106,3 +106,125 @@ fn backtest_worker_binary_validates_and_runs_example_with_report_output() {
     );
     assert_eq!(csv.lines().count(), report.fills.len() + 1);
 }
+
+#[test]
+fn backtest_worker_run_control_job_claims_executes_writes_artifacts_and_projects_audit() {
+    use mountainsea_control::{AuditEventKind, AuditQuery, LocalRunControl, SubmitBacktestCommand};
+    use mountainsea_core::{RunId, RunState, config::parse_backtest_run_file_safe};
+
+    let bin = env!("CARGO_BIN_EXE_mountainsea-backtest-worker");
+    let spec_path = workspace_example_spec();
+    let spec_text = std::fs::read_to_string(&spec_path).unwrap();
+    let spec = parse_backtest_run_file_safe(&spec_text).unwrap();
+    let data_base_dir = spec_path.parent().unwrap().display().to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("control-state");
+    let control = LocalRunControl::in_state_dir(&state_dir);
+    control
+        .submit_backtest_run(SubmitBacktestCommand {
+            idempotency_key: "worker-control-bt-1".into(),
+            generation: 0,
+            spec,
+            data_base_dir: Some(data_base_dir),
+        })
+        .unwrap();
+
+    let run = Command::new(bin)
+        .args(["run-control-job", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "run-control-job failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("control backtest completed:"));
+    assert!(stdout.contains("state=stopped"));
+    assert!(stdout.contains("blake3:"));
+
+    let record = control
+        .get_run(&RunId("example-btc-backtest".into()))
+        .unwrap();
+    assert_eq!(record.observed_state, RunState::Stopped);
+    let outcome = record.backtest_outcome.unwrap();
+    assert!(outcome.canonical_result_digest.starts_with("blake3:"));
+    assert!(outcome.fills_observed >= 2);
+    let report_path = PathBuf::from(outcome.report_path.unwrap());
+    let fills_csv_path = PathBuf::from(outcome.fills_csv_path.unwrap());
+    assert!(report_path.exists());
+    assert!(fills_csv_path.exists());
+    let decoded =
+        BacktestReportV1::from_json(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(
+        decoded.canonical_result_digest,
+        outcome.canonical_result_digest
+    );
+
+    assert!(control.list_outbox(None, true).unwrap().is_empty());
+    let audit = control
+        .list_audit(&AuditQuery {
+            run_id: Some("example-btc-backtest".into()),
+            limit: None,
+        })
+        .unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.kind == AuditEventKind::WorkerCommandAcknowledged)
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.kind == AuditEventKind::BacktestOutcomeRecorded)
+    );
+
+    // Second invocation finds no pending jobs cleanly.
+    let second = Command::new(bin)
+        .args(["run-control-job", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    assert!(String::from_utf8_lossy(&second.stdout).contains("no pending backtest job"));
+}
+
+#[test]
+fn backtest_worker_run_control_job_records_failed_state_when_dataset_missing() {
+    use mountainsea_control::{LocalRunControl, SubmitBacktestCommand};
+    use mountainsea_core::{RunId, RunState, config::parse_backtest_run_file_safe};
+
+    let bin = env!("CARGO_BIN_EXE_mountainsea-backtest-worker");
+    let spec_path = workspace_example_spec();
+    let spec_text = std::fs::read_to_string(&spec_path).unwrap();
+    let mut spec = parse_backtest_run_file_safe(&spec_text).unwrap();
+    spec.run_id = RunId("missing-csv-control-bt".into());
+    spec.data.path = "definitely-missing-quotes.csv".into();
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("control-state");
+    let control = LocalRunControl::in_state_dir(&state_dir);
+    control
+        .submit_backtest_run(SubmitBacktestCommand {
+            idempotency_key: "worker-control-bt-fail".into(),
+            generation: 1,
+            spec,
+            data_base_dir: Some(dir.path().display().to_string()),
+        })
+        .unwrap();
+
+    let run = Command::new(bin)
+        .args(["run-control-job", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+
+    let record = control
+        .get_run(&RunId("missing-csv-control-bt".into()))
+        .unwrap();
+    assert_eq!(record.observed_state, RunState::Failed);
+    assert!(record.failure_reason.is_some());
+}

@@ -455,7 +455,31 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
     }
 }
 
-/// Build the registered Paper node, attach the native smoke strategy while Idle, wire readiness
+pub type ReadyCallback = Box<dyn Fn(&ReadinessReport) + Send + Sync>;
+pub type StopCallback = Box<dyn Fn() + Send + Sync>;
+pub type StopPollCallback = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Optional lifecycle hooks for control-plane-driven Paper workers without exposing `tokio` or
+/// Nautilus runtime types across crate boundaries.
+pub struct PaperControlHooks {
+    pub on_ready: Option<ReadyCallback>,
+    pub on_stop_requested: Option<StopCallback>,
+    pub poll_stop: Option<StopPollCallback>,
+    pub poll_interval: Duration,
+}
+
+impl Default for PaperControlHooks {
+    fn default() -> Self {
+        Self {
+            on_ready: None,
+            on_stop_requested: None,
+            poll_stop: None,
+            poll_interval: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Build the registered Paper node, attach the native strategy while Idle, wire readiness
 /// and Ctrl-C bounded shutdown, and run it until stopped or failed.
 ///
 /// This is the only API that starts the Paper node or opens configured public market-data
@@ -463,17 +487,59 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
 pub async fn run_paper_node(
     registrations: PaperNodeRegistrations,
 ) -> anyhow::Result<PaperRunOutcome> {
-    let coordinator = PaperNodeCoordinator::prepare(registrations, ShutdownConfig::default())?;
+    run_paper_node_with_hooks(
+        registrations,
+        ShutdownConfig::default(),
+        PaperControlHooks::default(),
+    )
+    .await
+}
+
+/// Build and run the registered Paper node with optional control-plane readiness callbacks and
+/// stop polling alongside Ctrl-C bounded shutdown.
+pub async fn run_paper_node_with_hooks(
+    registrations: PaperNodeRegistrations,
+    shutdown_config: ShutdownConfig,
+    hooks: PaperControlHooks,
+) -> anyhow::Result<PaperRunOutcome> {
+    let coordinator = PaperNodeCoordinator::prepare(registrations, shutdown_config)?;
     let readiness = coordinator.readiness();
     let shutdown = coordinator.shutdown_handle();
+    let outcome = drive_run_with_hooks(coordinator.run(), readiness, shutdown, hooks).await;
+    Ok(outcome)
+}
 
-    let mut run_fut = Box::pin(coordinator.run());
+async fn next_poll_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(ticker) => {
+            ticker.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn drive_run_with_hooks<F>(
+    run_fut: F,
+    readiness: PaperReadinessHandle,
+    shutdown: PaperShutdownHandle,
+    hooks: PaperControlHooks,
+) -> PaperRunOutcome
+where
+    F: Future<Output = PaperRunOutcome>,
+{
+    let mut run_fut = Box::pin(run_fut);
     let mut ready_logged = false;
     let mut ready_fut = Box::pin(readiness.wait_for_ready_or_terminal());
     let mut ctrl_c_fut = Box::pin(tokio::signal::ctrl_c());
     let mut ctrl_c_armed = true;
+    let mut stop_notified = false;
+    let mut poll_interval = hooks.poll_stop.as_ref().map(|_| {
+        let mut ticker = tokio::time::interval(hooks.poll_interval.max(Duration::from_millis(10)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker
+    });
 
-    let outcome = loop {
+    loop {
         tokio::select! {
             biased;
 
@@ -482,6 +548,27 @@ pub async fn run_paper_node(
                 ctrl_c_armed = false;
                 if signal.is_ok() {
                     log::info!("Received Ctrl-C; requesting bounded Paper node shutdown...");
+                    if !stop_notified {
+                        stop_notified = true;
+                        if let Some(ref on_stop) = hooks.on_stop_requested {
+                            on_stop();
+                        }
+                    }
+                    shutdown.request_stop();
+                }
+            }
+            () = next_poll_tick(&mut poll_interval), if poll_interval.is_some() => {
+                if let Some(ref poll_stop) = hooks.poll_stop
+                    && poll_stop()
+                {
+                    poll_interval = None;
+                    log::info!("Received control-plane stop request; requesting bounded Paper node shutdown...");
+                    if !stop_notified {
+                        stop_notified = true;
+                        if let Some(ref on_stop) = hooks.on_stop_requested {
+                            on_stop();
+                        }
+                    }
                     shutdown.request_stop();
                 }
             }
@@ -493,12 +580,13 @@ pub async fn run_paper_node(
                         report.connected_data_clients,
                         report.ready_instruments
                     );
+                    if let Some(ref on_ready) = hooks.on_ready {
+                        on_ready(&report);
+                    }
                 }
             }
         }
-    };
-
-    Ok(outcome)
+    }
 }
 
 #[cfg(test)]
@@ -517,8 +605,8 @@ mod tests {
     use tokio::sync::watch;
 
     use super::{
-        HostedLifecycle, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig,
-        drive_hosted_lifecycle, run_lifecycle,
+        HostedLifecycle, PaperControlHooks, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig,
+        drive_hosted_lifecycle, drive_run_with_hooks, run_lifecycle,
     };
     use crate::{
         observed_client::DataConnectionOutcome,
@@ -896,6 +984,56 @@ mod tests {
 
         assert!(matches!(outcome, PaperRunOutcome::Failed { .. }));
         assert!(matches!(handle.phase(), PaperPhase::Failed(_)));
+        assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn control_hooks_poll_stop_triggers_bounded_shutdown_and_callbacks() {
+        let (sink, handle) = PaperReadinessSink::new(
+            vec!["binance-usdm-md".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let shutdown = PaperShutdownHandle::new();
+        let mut node = FakeHostedNode::new(FakeBehavior::CleanStop {
+            stop_delay: Duration::from_millis(15),
+        });
+        let disposed = Arc::clone(&node.disposed);
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_count_hook = Arc::clone(&poll_count);
+        let stop_notified = Arc::new(AtomicUsize::new(0));
+        let stop_notified_hook = Arc::clone(&stop_notified);
+
+        let hooks = PaperControlHooks {
+            on_ready: None,
+            on_stop_requested: Some(Box::new(move || {
+                stop_notified_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            poll_stop: Some(Box::new(move || {
+                poll_count_hook.fetch_add(1, Ordering::SeqCst) >= 2
+            })),
+            poll_interval: Duration::from_millis(15),
+        };
+
+        let outcome = drive_run_with_hooks(
+            drive_hosted_lifecycle(
+                &mut node,
+                &sink,
+                &shutdown,
+                ShutdownConfig {
+                    stop_deadline: Duration::from_millis(300),
+                    finalization_grace: Duration::from_millis(100),
+                },
+            ),
+            handle.clone(),
+            shutdown.clone(),
+            hooks,
+        )
+        .await;
+
+        assert!(matches!(outcome, PaperRunOutcome::Stopped { .. }));
+        assert_eq!(handle.phase(), PaperPhase::Stopped);
+        assert_eq!(stop_notified.load(Ordering::SeqCst), 1);
+        assert!(poll_count.load(Ordering::SeqCst) >= 2);
         assert_eq!(disposed.load(Ordering::SeqCst), 1);
     }
 }

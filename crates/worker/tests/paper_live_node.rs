@@ -108,3 +108,66 @@ fn rejects_non_trading_runs_before_node_construction() {
         LocalPaperPrepareError::UnsupportedProfile
     );
 }
+
+#[test]
+fn trading_worker_control_run_handles_empty_outbox_and_fails_authenticated_spec_without_echo() {
+    use std::process::Command;
+
+    use mountainsea_control::{LocalRunControl, StartRunCommand};
+    use mountainsea_core::{RunState, SecretRef};
+
+    let bin = env!("CARGO_BIN_EXE_mountainsea-trading-worker");
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("control-state");
+
+    // 1. Empty outbox exits cleanly without starting any runtime or network connection.
+    let empty = Command::new(bin)
+        .args(["control-run", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        empty.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("no pending Paper start command"));
+
+    // 2. Authenticated stream spec with sentinel credential_ref is rejected before node start,
+    //    recorded durably as Failed, and never leaks the sentinel into stderr or audit.jsonl.
+    let sentinel = "WORKER_CONTROL_CRED_SENTINEL_777";
+    let mut auth_spec = public_paper_spec();
+    auth_spec.run_id = RunId("paper-auth-rejected".into());
+    auth_spec.data_clients[0].market_data_profile = MarketDataProfile::AuthenticatedStream;
+    auth_spec.data_clients[0].credential_ref = Some(SecretRef(sentinel.into()));
+
+    let control = LocalRunControl::in_state_dir(&state_dir);
+    control
+        .submit_paper_run(
+            StartRunCommand {
+                idempotency_key: "paper-auth-fail-1".into(),
+                generation: 1,
+                spec: auth_spec,
+            },
+            vec![],
+        )
+        .unwrap();
+
+    let failed = Command::new(bin)
+        .args(["control-run", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!stderr.contains(sentinel));
+
+    let record = control
+        .get_run(&RunId("paper-auth-rejected".into()))
+        .unwrap();
+    assert_eq!(record.observed_state, RunState::Failed);
+    assert!(record.failure_reason.is_some());
+
+    let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert!(!audit_raw.contains(sentinel));
+}

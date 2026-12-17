@@ -1389,6 +1389,7 @@ name = "mountainsea-worker"
 version = "0.1.0"
 dependencies = [
  "mountainsea-backtest",
+ "mountainsea-control",
  "mountainsea-core",
  "mountainsea-trading",
  "tempfile",

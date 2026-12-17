@@ -13,9 +13,9 @@ pub use audit::{
     InMemoryAuditLog, JsonlAuditLog,
 };
 pub use service::{
-    BacktestOutcomeProjection, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl,
-    PaperOutcomeProjection, StopRunAccepted, StopRunCommand, SubmitBacktestCommand,
-    SubmitRunResult, SystemClock, WorkerStateProjection,
+    BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedStopCommand, Clock,
+    DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl, PaperOutcomeProjection, StopRunAccepted,
+    StopRunCommand, SubmitBacktestCommand, SubmitRunResult, SystemClock, WorkerStateProjection,
 };
 pub use store::{
     BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,

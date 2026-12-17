@@ -12,6 +12,12 @@ enum Command {
         report_path: Option<PathBuf>,
         fills_csv_path: Option<PathBuf>,
     },
+    RunControlJob {
+        state_dir: PathBuf,
+        run_id: Option<String>,
+        data_base_dir: Option<PathBuf>,
+        artifact_dir: Option<PathBuf>,
+    },
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'static str> {
@@ -19,17 +25,20 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
     let Some(command) = args.next() else {
         return Err("missing command");
     };
-    let Some(path) = args.next() else {
-        return Err("missing backtest-spec path");
-    };
     match command.to_str() {
         Some("validate-backtest") => {
+            let Some(path) = args.next() else {
+                return Err("missing backtest-spec path");
+            };
             if args.next().is_some() {
                 return Err("unexpected argument");
             }
             Ok(Command::ValidateBacktest(PathBuf::from(path)))
         }
         Some("run-backtest") => {
+            let Some(path) = args.next() else {
+                return Err("missing backtest-spec path");
+            };
             let mut report_path = None;
             let mut fills_csv_path = None;
             while let Some(flag) = args.next() {
@@ -61,6 +70,66 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                 fills_csv_path,
             })
         }
+        Some("run-control-job") => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut run_id: Option<String> = None;
+            let mut data_base_dir: Option<PathBuf> = None;
+            let mut artifact_dir: Option<PathBuf> = None;
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--state-dir") => {
+                        if state_dir.is_some() {
+                            return Err("duplicate --state-dir argument");
+                        }
+                        let Some(dir) = args.next() else {
+                            return Err("missing path after --state-dir");
+                        };
+                        state_dir = Some(PathBuf::from(dir));
+                    }
+                    Some("--run-id") => {
+                        if run_id.is_some() {
+                            return Err("duplicate --run-id argument");
+                        }
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --run-id");
+                        };
+                        let value = value.into_string().map_err(|_| "non-utf8 --run-id")?;
+                        if value.trim().is_empty() {
+                            return Err("empty --run-id");
+                        }
+                        run_id = Some(value);
+                    }
+                    Some("--data-base-dir") => {
+                        if data_base_dir.is_some() {
+                            return Err("duplicate --data-base-dir argument");
+                        }
+                        let Some(dir) = args.next() else {
+                            return Err("missing path after --data-base-dir");
+                        };
+                        data_base_dir = Some(PathBuf::from(dir));
+                    }
+                    Some("--artifact-dir") => {
+                        if artifact_dir.is_some() {
+                            return Err("duplicate --artifact-dir argument");
+                        }
+                        let Some(dir) = args.next() else {
+                            return Err("missing path after --artifact-dir");
+                        };
+                        artifact_dir = Some(PathBuf::from(dir));
+                    }
+                    _ => return Err("unexpected argument"),
+                }
+            }
+            let Some(state_dir) = state_dir else {
+                return Err("missing required --state-dir");
+            };
+            Ok(Command::RunControlJob {
+                state_dir,
+                run_id,
+                data_base_dir,
+                artifact_dir,
+            })
+        }
         _ => Err("unknown command"),
     }
 }
@@ -77,7 +146,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let command = parse_args(args).map_err(|_| {
-        "usage: mountainsea-backtest-worker <validate-backtest|run-backtest> <backtest-spec.toml> [--report <output.json>] [--fills-csv <fills.csv>]"
+        "usage:\n  mountainsea-backtest-worker validate-backtest <backtest-spec.toml>\n  mountainsea-backtest-worker run-backtest <backtest-spec.toml> [--report <output.json>] [--fills-csv <fills.csv>]\n  mountainsea-backtest-worker run-control-job --state-dir <dir> [--run-id <id>] [--data-base-dir <dir>] [--artifact-dir <dir>]"
     })?;
     match command {
         Command::ValidateBacktest(path) => {
@@ -96,6 +165,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report_path,
             fills_csv_path,
         } => run_backtest(spec_path, report_path, fills_csv_path),
+        Command::RunControlJob {
+            state_dir,
+            run_id,
+            data_base_dir,
+            artifact_dir,
+        } => run_control_job(state_dir, run_id, data_base_dir, artifact_dir),
     }
 }
 
@@ -129,6 +204,103 @@ fn run_backtest(
 }
 
 #[cfg(feature = "backtest-engine")]
+fn run_control_job(
+    state_dir: PathBuf,
+    run_id: Option<String>,
+    data_base_dir: Option<PathBuf>,
+    artifact_dir: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mountainsea_control::{BacktestOutcomeProjection, LocalRunControl, WorkerStateProjection};
+    use mountainsea_core::{RunId, RunState};
+
+    let control = LocalRunControl::in_state_dir(&state_dir);
+    let target = run_id.map(RunId);
+    let Some(claimed) = control.claim_backtest_job(target.as_ref())? else {
+        println!("no pending backtest job to claim in control state");
+        return Ok(());
+    };
+
+    let base_dir = data_base_dir.unwrap_or_else(|| {
+        claimed
+            .data_base_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
+    let output_dir = artifact_dir.unwrap_or_else(|| {
+        state_dir
+            .join("artifacts")
+            .join(&claimed.run_id.0)
+            .join(format!("gen-{}", claimed.generation))
+    });
+
+    for (next_state, detail) in [
+        (RunState::Starting, "initializing backtest engine"),
+        (RunState::Ready, "backtest engine inputs validated"),
+        (
+            RunState::Running,
+            "executing offline deterministic backtest",
+        ),
+    ] {
+        control.record_worker_state(WorkerStateProjection {
+            run_id: claimed.run_id.clone(),
+            generation: claimed.generation,
+            spec_hash: claimed.spec_hash,
+            next_state,
+            detail: Some(detail.into()),
+            failure_reason: None,
+        })?;
+    }
+
+    match mountainsea_backtest::execute_backtest_spec(&claimed.spec, &base_dir) {
+        Ok(report) => {
+            let report_path = output_dir.join("report.json");
+            let fills_csv_path = output_dir.join("fills.csv");
+            write_artifact(&report_path, &report.to_pretty_json()?)?;
+            write_artifact(&fills_csv_path, &report.render_fills_csv())?;
+
+            let record = control.record_backtest_outcome(BacktestOutcomeProjection {
+                run_id: claimed.run_id.clone(),
+                generation: claimed.generation,
+                spec_hash: claimed.spec_hash,
+                canonical_result_digest: report.canonical_result_digest.clone(),
+                report_path: Some(report_path.display().to_string()),
+                fills_csv_path: Some(fills_csv_path.display().to_string()),
+                quotes_processed: report.quotes_processed,
+                total_orders: report.total_orders,
+                fills_observed: report.fills_observed,
+            })?;
+            println!(
+                "control backtest completed: run_id={} generation={} command_id={} state={} quotes={} orders={} fills={} canonical_digest={} report_path={} fills_csv_path={}",
+                record.run_id.0,
+                record.generation,
+                claimed.command_id,
+                record.observed_state.as_str(),
+                report.quotes_processed,
+                report.total_orders,
+                report.fills_observed,
+                report.canonical_result_digest,
+                report_path.display(),
+                fills_csv_path.display()
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            let _ = control.record_worker_state(WorkerStateProjection {
+                run_id: claimed.run_id.clone(),
+                generation: claimed.generation,
+                spec_hash: claimed.spec_hash,
+                next_state: RunState::Failed,
+                detail: Some("offline backtest execution failed".into()),
+                failure_reason: Some(reason.clone()),
+            });
+            Err(reason.into())
+        }
+    }
+}
+
+#[cfg(feature = "backtest-engine")]
 fn write_artifact(path: &std::path::Path, content: &str) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -150,6 +322,19 @@ fn run_backtest(
     )
 }
 
+#[cfg(not(feature = "backtest-engine"))]
+fn run_control_job(
+    _state_dir: PathBuf,
+    _run_id: Option<String>,
+    _data_base_dir: Option<PathBuf>,
+    _artifact_dir: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err(
+        "backtest-engine feature is not compiled; rebuild mountainsea-worker with --features backtest-engine"
+            .into(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Command, parse_args};
@@ -160,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_validate_and_run_commands_with_optional_report() {
+    fn parses_validate_run_and_control_job_commands() {
         assert_eq!(
             parse_args(args(&["validate-backtest", "bt.toml"])),
             Ok(Command::ValidateBacktest(PathBuf::from("bt.toml")))
@@ -188,6 +373,25 @@ mod tests {
                 fills_csv_path: Some(PathBuf::from("fills.csv")),
             })
         );
+        assert_eq!(
+            parse_args(args(&[
+                "run-control-job",
+                "--state-dir",
+                "state",
+                "--run-id",
+                "bt-1",
+                "--data-base-dir",
+                "examples",
+                "--artifact-dir",
+                "artifacts"
+            ])),
+            Ok(Command::RunControlJob {
+                state_dir: PathBuf::from("state"),
+                run_id: Some("bt-1".into()),
+                data_base_dir: Some(PathBuf::from("examples")),
+                artifact_dir: Some(PathBuf::from("artifacts")),
+            })
+        );
     }
 
     #[test]
@@ -198,5 +402,17 @@ mod tests {
         assert!(parse_args(args(&["run-backtest", "bt.toml", "--report"])).is_err());
         assert!(parse_args(args(&["run-backtest", "bt.toml", "--fills-csv"])).is_err());
         assert!(parse_args(args(&["run-backtest"])).is_err());
+        assert!(parse_args(args(&["run-control-job"])).is_err());
+        assert!(parse_args(args(&["run-control-job", "--state-dir"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "run-control-job",
+                "--state-dir",
+                "s",
+                "--run-id",
+                ""
+            ]))
+            .is_err()
+        );
     }
 }

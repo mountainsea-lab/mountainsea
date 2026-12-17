@@ -89,9 +89,9 @@ pub fn validate_local_public_paper_profile(spec: &RunSpec) -> Result<(), PaperOr
 mod paper_runtime {
     use mountainsea_core::RunSpec;
     use mountainsea_nautilus::{
-        DataTransportOptions, PaperNodeCoordinator, PaperNodeRegistrations, PaperRunOutcome,
-        ShutdownConfig, assemble_paper_node, build_paper_clients_with_transport,
-        get_nautilus_runtime, run_paper_node,
+        DataTransportOptions, PaperControlHooks, PaperNodeCoordinator, PaperNodeRegistrations,
+        PaperRunOutcome, ShutdownConfig, assemble_paper_node, build_paper_clients_with_transport,
+        get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
     };
 
     use crate::{
@@ -140,6 +140,23 @@ mod paper_runtime {
                 .block_on(run_paper_node(self.registrations))
                 .map_err(|error| PaperRuntimeError(error.to_string()))
         }
+
+        /// Runs the prepared Paper node with optional control-plane readiness callbacks and
+        /// stop-command polling alongside Ctrl-C bounded shutdown.
+        pub fn run_blocking_with_hooks(
+            self,
+            shutdown_config: ShutdownConfig,
+            hooks: PaperControlHooks,
+        ) -> Result<PaperRunOutcome, PaperRuntimeError> {
+            let runtime = get_nautilus_runtime();
+            runtime
+                .block_on(run_paper_node_with_hooks(
+                    self.registrations,
+                    shutdown_config,
+                    hooks,
+                ))
+                .map_err(|error| PaperRuntimeError(error.to_string()))
+        }
     }
 
     /// Validates a local anonymous public-data Paper spec and prepares static Nautilus
@@ -184,9 +201,9 @@ pub use mountainsea_nautilus::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use mountainsea_nautilus::{
-    PaperNodeCoordinator, PaperNodeRegistrations, PaperPhase, PaperReadinessHandle,
-    PaperRunOutcome, PaperShutdownHandle, ReadinessFailure, ReadinessReport, ShutdownConfig,
-    get_nautilus_runtime, run_paper_node,
+    PaperControlHooks, PaperNodeCoordinator, PaperNodeRegistrations, PaperPhase,
+    PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle, ReadinessFailure, ReadinessReport,
+    ShutdownConfig, get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
 };
 #[cfg(feature = "paper-live-node")]
 pub use paper_runtime::{PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run};

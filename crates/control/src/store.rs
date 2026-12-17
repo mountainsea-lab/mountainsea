@@ -107,6 +107,8 @@ pub struct BacktestJobCommandV1 {
     pub strategy_version: String,
     pub instrument_id: String,
     pub data_path: String,
+    #[serde(default)]
+    pub data_base_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
