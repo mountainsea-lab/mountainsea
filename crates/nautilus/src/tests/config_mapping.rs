@@ -237,3 +237,34 @@ fn data_builder_with_transport_wires_explicit_proxy_url_into_binance_config() {
         Some("http://127.0.0.1:7897")
     );
 }
+
+#[cfg(feature = "binance-usdm-data")]
+#[test]
+fn data_builder_accepts_multiple_canonical_binance_usdm_instruments_and_bar_subscriptions() {
+    let mut spec = data_spec();
+    spec.instruments = vec![
+        InstrumentId("BTCUSDT-PERP.BINANCE".into()),
+        InstrumentId("ETHUSDT-PERP.BINANCE".into()),
+    ];
+    spec.subscriptions = vec![
+        DataSubscription::Quotes,
+        DataSubscription::Bars(mountainsea_core::BarInterval::Minute1),
+    ];
+    let built = build_data_client(&spec).unwrap();
+    let config = built
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert_eq!(
+        config.instrument_provider.load_ids.as_deref(),
+        Some(
+            [
+                "BTCUSDT-PERP.BINANCE".to_owned(),
+                "ETHUSDT-PERP.BINANCE".to_owned(),
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(built.subscriptions.len(), 2);
+}

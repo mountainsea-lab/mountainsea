@@ -270,7 +270,7 @@ impl WorkerRunSpecV1 {
                     subscriptions: client
                         .subscriptions
                         .iter()
-                        .map(|subscription| subscription_to_wire(*subscription).to_owned())
+                        .map(|subscription| subscription_to_wire(*subscription))
                         .collect(),
                     credential_reference_id,
                 })
@@ -531,11 +531,7 @@ fn parse_subscription(
     value: &str,
     path: &'static str,
 ) -> Result<DataSubscription, WireMappingError> {
-    match value {
-        "quotes" => Ok(DataSubscription::Quotes),
-        "trades" => Ok(DataSubscription::Trades),
-        _ => Err(WireMappingError::InvalidField { path }),
-    }
+    DataSubscription::parse_wire_label(value).ok_or(WireMappingError::InvalidField { path })
 }
 
 fn parse_execution_mode(
@@ -561,11 +557,8 @@ const fn product_to_wire(product: Product) -> &'static str {
     }
 }
 
-const fn subscription_to_wire(subscription: DataSubscription) -> &'static str {
-    match subscription {
-        DataSubscription::Quotes => "quotes",
-        DataSubscription::Trades => "trades",
-    }
+fn subscription_to_wire(subscription: DataSubscription) -> String {
+    subscription.to_wire_label()
 }
 
 const fn execution_mode_to_wire(mode: ExecutionMode) -> &'static str {
@@ -851,6 +844,51 @@ mod tests {
             empty_idem.into_validated_submission().unwrap_err(),
             WireMappingError::EmptyField {
                 path: "idempotency_key"
+            }
+        );
+    }
+
+    #[test]
+    fn wire_roundtrip_supports_multi_instrument_and_bar_subscriptions() {
+        let mut req = valid_api_request();
+        req.requested_run.data_clients[0].instruments =
+            vec!["BTCUSDT-PERP.BINANCE".into(), "ETHUSDT-PERP.BINANCE".into()];
+        req.requested_run.data_clients[0].subscriptions =
+            vec!["quotes".into(), "bars:1m".into(), "bars:15m".into()];
+
+        let validated = req.into_validated_submission().unwrap();
+        assert_eq!(validated.spec.data_clients[0].instruments.len(), 2);
+        assert_eq!(
+            validated.spec.data_clients[0].subscriptions,
+            vec![
+                DataSubscription::Quotes,
+                DataSubscription::Bars(mountainsea_core::BarInterval::Minute1),
+                DataSubscription::Bars(mountainsea_core::BarInterval::Minute15),
+            ]
+        );
+
+        let envelope = validated
+            .to_worker_start_envelope("cmd-multi-1", 1, 9_999_999, vec![])
+            .unwrap();
+        let command = envelope.into_validated_command().unwrap();
+        match command.action {
+            ValidatedWorkerAction::StartPaperRun { spec, .. } => {
+                assert_eq!(spec.data_clients[0].instruments.len(), 2);
+                assert_eq!(
+                    spec.data_clients[0].subscriptions,
+                    validated.spec.data_clients[0].subscriptions
+                );
+            }
+            ValidatedWorkerAction::StopRun { .. } => panic!("expected StartPaperRun"),
+        }
+
+        // Second-level bars must be rejected on wire boundary.
+        let mut bad_bar = valid_api_request();
+        bad_bar.requested_run.data_clients[0].subscriptions = vec!["bars:1s".into()];
+        assert_eq!(
+            bad_bar.into_validated_submission().unwrap_err(),
+            WireMappingError::InvalidField {
+                path: "data_clients.subscriptions"
             }
         );
     }

@@ -140,6 +140,8 @@ pub struct BacktestOutcomeRecord {
     pub report_path: Option<String>,
     pub fills_csv_path: Option<String>,
     pub quotes_processed: usize,
+    #[serde(default)]
+    pub bars_processed: usize,
     pub total_orders: usize,
     pub fills_observed: usize,
     pub recorded_at_unix_ms: u64,

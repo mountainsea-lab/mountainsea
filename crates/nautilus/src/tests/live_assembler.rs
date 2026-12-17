@@ -132,3 +132,31 @@ fn paper_assembler_accepts_shared_ema_cross_strategy_and_rejects_bad_parameters(
         })
     ));
 }
+
+#[test]
+fn paper_assembler_accepts_multi_instrument_and_bar_subscriptions() {
+    let mut spec = paper_spec();
+    spec.strategy = StrategyRef {
+        key: "trend.ema-cross".into(),
+        version: "1.0.0".into(),
+    };
+    spec.strategy_parameters = serde_json::json!({
+        "fast_period": 5,
+        "slow_period": 15,
+        "trade_size": "0.010",
+        "price_source": "bar_close"
+    });
+    spec.data_clients[0].instruments = vec![
+        InstrumentId("BTCUSDT-PERP.BINANCE".into()),
+        InstrumentId("ETHUSDT-PERP.BINANCE".into()),
+    ];
+    spec.data_clients[0].subscriptions = vec![
+        DataSubscription::Quotes,
+        DataSubscription::Bars(mountainsea_core::BarInterval::Minute1),
+    ];
+    let plan = build_paper_clients(&spec).unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.strategy_key(), "trend.ema-cross");
+    assert_eq!(registrations.data_client_ids(), ["binance-md"]);
+    assert!(!registrations.is_built());
+}

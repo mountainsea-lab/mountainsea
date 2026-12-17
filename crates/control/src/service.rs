@@ -179,6 +179,7 @@ pub struct BacktestOutcomeProjection {
     pub report_path: Option<String>,
     pub fills_csv_path: Option<String>,
     pub quotes_processed: usize,
+    pub bars_processed: usize,
     pub total_orders: usize,
     pub fills_observed: usize,
 }
@@ -204,6 +205,7 @@ pub struct PaperTelemetryProjection {
     pub spec_hash: SpecHash,
     pub quotes_received: u64,
     pub trades_received: u64,
+    pub bars_received: u64,
     pub orders_submitted: u64,
     pub orders_accepted: u64,
     pub orders_rejected: u64,
@@ -212,6 +214,7 @@ pub struct PaperTelemetryProjection {
     pub last_quote_bid: Option<String>,
     pub last_quote_ask: Option<String>,
     pub last_trade_price: Option<String>,
+    pub last_bar_close: Option<String>,
     pub last_market_data_ts_ns: Option<u64>,
     pub account: Option<ControlAccountSnapshot>,
     pub positions: Vec<ControlPositionSnapshot>,
@@ -1119,6 +1122,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
                 .as_deref()
                 .map(|path| sanitize_free_text(path, MAX_DETAIL_CHARS)),
             quotes_processed: update.quotes_processed,
+            bars_processed: update.bars_processed,
             total_orders: update.total_orders,
             fills_observed: update.fills_observed,
             recorded_at_unix_ms: now_ms,
@@ -1145,10 +1149,20 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             command_id: updated.last_command_id.clone(),
             from_state: Some(previous_state),
             to_state: Some(final_state),
-            detail: format!(
-                "backtest completed: quotes={} orders={} fills={} digest={digest}",
-                update.quotes_processed, update.total_orders, update.fills_observed
-            ),
+            detail: if update.bars_processed > 0 {
+                format!(
+                    "backtest completed: quotes={} bars={} orders={} fills={} digest={digest}",
+                    update.quotes_processed,
+                    update.bars_processed,
+                    update.total_orders,
+                    update.fills_observed
+                )
+            } else {
+                format!(
+                    "backtest completed: quotes={} orders={} fills={} digest={digest}",
+                    update.quotes_processed, update.total_orders, update.fills_observed
+                )
+            },
         })?;
 
         Ok(updated)
@@ -1986,6 +2000,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         updated.telemetry = Some(ControlTelemetrySummary {
             quotes_received: update.quotes_received,
             trades_received: update.trades_received,
+            bars_received: update.bars_received,
             orders_submitted: update.orders_submitted,
             orders_accepted: update.orders_accepted,
             orders_rejected: update.orders_rejected,
@@ -1994,6 +2009,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             last_quote_bid: update.last_quote_bid,
             last_quote_ask: update.last_quote_ask,
             last_trade_price: update.last_trade_price,
+            last_bar_close: update.last_bar_close,
             last_market_data_ts_ns: update.last_market_data_ts_ns,
             account: update.account,
             positions: update.positions,
@@ -2314,6 +2330,7 @@ mod tests {
             data: BacktestDataSourceSpec {
                 format: BacktestDataFormat::QuoteCsv,
                 path: "examples/data/btcusdt-perp-sample-quotes.csv".into(),
+                bar_interval: None,
             },
             start_ts_ns: None,
             end_ts_ns: None,
@@ -2598,6 +2615,7 @@ mod tests {
                     report_path: Some("report.json".into()),
                     fills_csv_path: None,
                     quotes_processed: 110,
+                    bars_processed: 0,
                     total_orders: 4,
                     fills_observed: 4,
                 })
@@ -2616,6 +2634,7 @@ mod tests {
                 report_path: Some("out/report.json".into()),
                 fills_csv_path: Some("out/fills.csv".into()),
                 quotes_processed: 110,
+                bars_processed: 0,
                 total_orders: 4,
                 fills_observed: 4,
             })

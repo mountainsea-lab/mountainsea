@@ -63,6 +63,8 @@ pub struct BacktestReportV1 {
     pub backtest_end_ns: Option<u64>,
     pub iterations: usize,
     pub quotes_processed: usize,
+    #[serde(default)]
+    pub bars_processed: usize,
     pub total_events: usize,
     pub total_orders: usize,
     pub total_positions: usize,
@@ -112,15 +114,28 @@ impl BacktestReportV1 {
             "- Simulation Account: `{} {}` (maker={} bps, taker={} bps)\n",
             self.starting_balance, self.base_currency, self.maker_fee_bps, self.taker_fee_bps
         ));
-        out.push_str(&format!(
-            "- Counts: quotes={}, iterations={}, events={}, orders={}, fills={}, positions={}\n",
-            self.quotes_processed,
-            self.iterations,
-            self.total_events,
-            self.total_orders,
-            self.fills_observed,
-            self.total_positions
-        ));
+        if self.bars_processed > 0 {
+            out.push_str(&format!(
+                "- Counts: quotes={}, bars={}, iterations={}, events={}, orders={}, fills={}, positions={}\n",
+                self.quotes_processed,
+                self.bars_processed,
+                self.iterations,
+                self.total_events,
+                self.total_orders,
+                self.fills_observed,
+                self.total_positions
+            ));
+        } else {
+            out.push_str(&format!(
+                "- Counts: quotes={}, iterations={}, events={}, orders={}, fills={}, positions={}\n",
+                self.quotes_processed,
+                self.iterations,
+                self.total_events,
+                self.total_orders,
+                self.fills_observed,
+                self.total_positions
+            ));
+        }
         if !self.fills.is_empty() {
             out.push_str("\n## Fills\n\n");
             out.push_str(
@@ -192,6 +207,8 @@ pub struct BacktestReportDiff {
     pub canonical_digest_match: bool,
     pub fills_sequence_match: bool,
     pub quotes_delta: isize,
+    #[serde(default)]
+    pub bars_delta: isize,
     pub orders_delta: isize,
     pub fills_delta: isize,
     pub positions_delta: isize,
@@ -267,6 +284,7 @@ pub fn diff_backtest_reports(
             == candidate.canonical_result_digest,
         fills_sequence_match: baseline.fills == candidate.fills,
         quotes_delta: candidate.quotes_processed as isize - baseline.quotes_processed as isize,
+        bars_delta: candidate.bars_processed as isize - baseline.bars_processed as isize,
         orders_delta: candidate.total_orders as isize - baseline.total_orders as isize,
         fills_delta: candidate.fills_observed as isize - baseline.fills_observed as isize,
         positions_delta: candidate.total_positions as isize - baseline.total_positions as isize,
@@ -393,6 +411,7 @@ mod engine_runner {
             backtest_end_ns: output.backtest_end_ns,
             iterations: output.iterations,
             quotes_processed: output.quotes_processed,
+            bars_processed: output.bars_processed,
             total_events: output.total_events,
             total_orders: output.total_orders,
             total_positions: output.total_positions,
@@ -550,6 +569,7 @@ profile = "backtest-default"
             backtest_end_ns: Some(2_000),
             iterations: 40,
             quotes_processed: 40,
+            bars_processed: 0,
             total_events: 4,
             total_orders: 2,
             total_positions: 1,

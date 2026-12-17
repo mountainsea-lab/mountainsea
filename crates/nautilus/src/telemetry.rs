@@ -62,6 +62,7 @@ pub struct PaperAccountSnapshot {
 pub struct PaperTelemetrySnapshot {
     pub quotes_received: u64,
     pub trades_received: u64,
+    pub bars_received: u64,
     pub orders_submitted: u64,
     pub orders_accepted: u64,
     pub orders_rejected: u64,
@@ -70,6 +71,7 @@ pub struct PaperTelemetrySnapshot {
     pub last_quote_bid: Option<String>,
     pub last_quote_ask: Option<String>,
     pub last_trade_price: Option<String>,
+    pub last_bar_close: Option<String>,
     pub last_market_data_ts_ns: Option<u64>,
     pub account: Option<PaperAccountSnapshot>,
     pub positions: Vec<PaperPositionSnapshot>,
@@ -134,6 +136,15 @@ impl PaperTelemetrySink {
         if let Ok(mut guard) = self.state.lock() {
             guard.snapshot.trades_received = guard.snapshot.trades_received.saturating_add(1);
             guard.snapshot.last_trade_price = Some(price);
+            guard.snapshot.last_market_data_ts_ns = Some(ts_event_ns);
+            guard.version = guard.version.saturating_add(1);
+        }
+    }
+
+    pub fn record_bar(&self, close: String, ts_event_ns: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.snapshot.bars_received = guard.snapshot.bars_received.saturating_add(1);
+            guard.snapshot.last_bar_close = Some(close);
             guard.snapshot.last_market_data_ts_ns = Some(ts_event_ns);
             guard.version = guard.version.saturating_add(1);
         }

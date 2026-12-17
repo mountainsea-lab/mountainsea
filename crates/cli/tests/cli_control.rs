@@ -400,6 +400,7 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
             spec_hash: record.spec_hash,
             quotes_received: 12,
             trades_received: 4,
+            bars_received: 2,
             orders_submitted: 1,
             orders_accepted: 1,
             orders_rejected: 0,
@@ -408,6 +409,7 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
             last_quote_bid: Some("50100.00".into()),
             last_quote_ask: Some("50100.50".into()),
             last_trade_price: Some("50100.20".into()),
+            last_bar_close: Some("50105.00".into()),
             last_market_data_ts_ns: Some(1_700_000_000_000_000_000),
             account: Some(ControlAccountSnapshot {
                 venue: "BINANCE".into(),
@@ -459,6 +461,7 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
     assert!(telem.status.success());
     let telem_stdout = String::from_utf8_lossy(&telem.stdout);
     assert!(telem_stdout.contains("quotes=12"));
+    assert!(telem_stdout.contains("bars=2"));
     assert!(telem_stdout.contains("10000.00 USDT"));
     assert!(telem_stdout.contains("net_position=0.010"));
 

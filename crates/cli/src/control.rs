@@ -145,6 +145,7 @@ pub fn record_backtest_report_file(
         report_path: Some(report_path.display().to_string()),
         fills_csv_path: fills_csv_path.map(|path| path.display().to_string()),
         quotes_processed: report.quotes_processed,
+        bars_processed: report.bars_processed,
         total_orders: report.total_orders,
         fills_observed: report.fills_observed,
     })?)
@@ -263,11 +264,23 @@ pub fn format_run_record_text(record: &RunRecord) -> String {
         let _ = writeln!(out, "failure_reason: {reason}");
     }
     if let Some(ref bt) = record.backtest_outcome {
-        let _ = writeln!(
-            out,
-            "backtest_outcome: quotes={} orders={} fills={} digest={}",
-            bt.quotes_processed, bt.total_orders, bt.fills_observed, bt.canonical_result_digest
-        );
+        if bt.bars_processed > 0 {
+            let _ = writeln!(
+                out,
+                "backtest_outcome: quotes={} bars={} orders={} fills={} digest={}",
+                bt.quotes_processed,
+                bt.bars_processed,
+                bt.total_orders,
+                bt.fills_observed,
+                bt.canonical_result_digest
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "backtest_outcome: quotes={} orders={} fills={} digest={}",
+                bt.quotes_processed, bt.total_orders, bt.fills_observed, bt.canonical_result_digest
+            );
+        }
         if let Some(ref path) = bt.report_path {
             let _ = writeln!(out, "report_path: {path}");
         }
@@ -287,9 +300,10 @@ pub fn format_run_record_text(record: &RunRecord) -> String {
     if let Some(ref telemetry) = record.telemetry {
         let _ = writeln!(
             out,
-            "telemetry: quotes={} trades={} orders_submitted={} accepted={} rejected={} canceled={} fills={}",
+            "telemetry: quotes={} trades={} bars={} orders_submitted={} accepted={} rejected={} canceled={} fills={}",
             telemetry.quotes_received,
             telemetry.trades_received,
+            telemetry.bars_received,
             telemetry.orders_submitted,
             telemetry.orders_accepted,
             telemetry.orders_rejected,
@@ -334,12 +348,14 @@ pub fn format_telemetry_text(record: &RunRecord) -> String {
     );
     let _ = writeln!(
         out,
-        "market_data: quotes={} trades={} last_bid={:?} last_ask={:?} last_trade={:?}",
+        "market_data: quotes={} trades={} bars={} last_bid={:?} last_ask={:?} last_trade={:?} last_bar_close={:?}",
         telemetry.quotes_received,
         telemetry.trades_received,
+        telemetry.bars_received,
         telemetry.last_quote_bid,
         telemetry.last_quote_ask,
-        telemetry.last_trade_price
+        telemetry.last_trade_price,
+        telemetry.last_bar_close
     );
     let _ = writeln!(
         out,

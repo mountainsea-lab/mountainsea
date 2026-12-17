@@ -15,7 +15,7 @@ use std::{
 
 use mountainsea_core::{
     BacktestAccountType, BacktestBookType, BacktestDataFormat, BacktestInstrumentSpec,
-    BacktestOmsType, BacktestRunSpec, SpecHash, Venue as DomainVenue,
+    BacktestOmsType, BacktestRunSpec, DataSubscription, SpecHash, Venue as DomainVenue,
     config::{canonical_backtest_spec_hash, validate_backtest_static},
 };
 use mountainsea_strategy::{OrderSide as DomainOrderSide, static_signal_strategy};
@@ -26,7 +26,7 @@ use nautilus_backtest::{
 use nautilus_core::UnixNanos;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
-    data::{Data, QuoteTick},
+    data::{Bar, BarType, Data, QuoteTick},
     enums::{AccountType, BookType, OmsType},
     identifiers::{InstrumentId, StrategyId, Symbol, TraderId, Venue},
     instruments::{CryptoPerpetual, InstrumentAny},
@@ -35,10 +35,14 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};
+use crate::{
+    builders::to_nautilus_bar_type,
+    shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics},
+};
 
 const MAX_DATA_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const EXPECTED_QUOTE_CSV_HEADER: &str = "ts_event_ns,bid_price,ask_price,bid_size,ask_size";
+const EXPECTED_BAR_CSV_HEADER: &str = "ts_event_ns,open,high,low,close,volume";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BacktestEngineError {
@@ -72,6 +76,7 @@ pub struct BacktestExecutionOutput {
     pub backtest_end_ns: Option<u64>,
     pub iterations: usize,
     pub quotes_processed: usize,
+    pub bars_processed: usize,
     pub total_events: usize,
     pub total_orders: usize,
     pub total_positions: usize,
@@ -290,6 +295,123 @@ pub fn parse_quote_ticks_csv(
     Ok(quotes)
 }
 
+/// Loads historical [`Bar`] rows from a local CSV file.
+///
+/// Expected header: `ts_event_ns,open,high,low,close,volume`.
+pub fn load_bars_csv(path: &Path, bar_type: BarType) -> Result<Vec<Bar>, BacktestEngineError> {
+    let metadata = fs::metadata(path).map_err(|err| {
+        BacktestEngineError::DataLoad(format!("cannot stat dataset: {}", err.kind()))
+    })?;
+    if metadata.len() > MAX_DATA_FILE_BYTES {
+        return Err(BacktestEngineError::DataLoad(format!(
+            "dataset exceeds maximum size of {MAX_DATA_FILE_BYTES} bytes"
+        )));
+    }
+    let mut file = fs::File::open(path).map_err(|err| {
+        BacktestEngineError::DataLoad(format!("cannot open dataset: {}", err.kind()))
+    })?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    (&mut file)
+        .take(MAX_DATA_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            BacktestEngineError::DataLoad(format!("cannot read dataset: {}", err.kind()))
+        })?;
+    if bytes.len() as u64 > MAX_DATA_FILE_BYTES {
+        return Err(BacktestEngineError::DataLoad(format!(
+            "dataset exceeds maximum size of {MAX_DATA_FILE_BYTES} bytes"
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| BacktestEngineError::DataLoad("dataset is not valid UTF-8".into()))?;
+    parse_bars_csv(&text, bar_type)
+}
+
+/// Parses historical [`Bar`] rows from UTF-8 CSV text.
+pub fn parse_bars_csv(text: &str, bar_type: BarType) -> Result<Vec<Bar>, BacktestEngineError> {
+    let mut lines = text.lines().enumerate();
+    let Some((_, header)) = lines.next() else {
+        return Err(BacktestEngineError::DataLoad("dataset CSV is empty".into()));
+    };
+    if header.trim().trim_start_matches('\u{feff}') != EXPECTED_BAR_CSV_HEADER {
+        return Err(BacktestEngineError::InvalidCsvRow {
+            line: 1,
+            reason: "unexpected CSV header (expected ts_event_ns,open,high,low,close,volume)",
+        });
+    }
+
+    let mut bars = Vec::new();
+    let mut last_ts: Option<u64> = None;
+
+    for (idx, raw_line) in lines {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if cols.len() != 6 {
+            return Err(BacktestEngineError::InvalidCsvRow {
+                line: line_no,
+                reason: "expected exactly 6 columns",
+            });
+        }
+        let ts_ns: u64 = cols[0]
+            .parse()
+            .map_err(|_| BacktestEngineError::InvalidCsvRow {
+                line: line_no,
+                reason: "invalid ts_event_ns integer",
+            })?;
+        if let Some(prev) = last_ts
+            && ts_ns < prev
+        {
+            return Err(BacktestEngineError::InvalidCsvRow {
+                line: line_no,
+                reason: "timestamps must be non-decreasing",
+            });
+        }
+        last_ts = Some(ts_ns);
+
+        let open = Price::from_str(cols[1]).map_err(|_| BacktestEngineError::InvalidCsvRow {
+            line: line_no,
+            reason: "invalid open price",
+        })?;
+        let high = Price::from_str(cols[2]).map_err(|_| BacktestEngineError::InvalidCsvRow {
+            line: line_no,
+            reason: "invalid high price",
+        })?;
+        let low = Price::from_str(cols[3]).map_err(|_| BacktestEngineError::InvalidCsvRow {
+            line: line_no,
+            reason: "invalid low price",
+        })?;
+        let close = Price::from_str(cols[4]).map_err(|_| BacktestEngineError::InvalidCsvRow {
+            line: line_no,
+            reason: "invalid close price",
+        })?;
+        let volume =
+            Quantity::from_str(cols[5]).map_err(|_| BacktestEngineError::InvalidCsvRow {
+                line: line_no,
+                reason: "invalid bar volume",
+            })?;
+        let ts = UnixNanos::from(ts_ns);
+        let bar =
+            Bar::new_checked(bar_type, open, high, low, close, volume, ts, ts).map_err(|_| {
+                BacktestEngineError::InvalidCsvRow {
+                    line: line_no,
+                    reason: "invalid OHLC bar prices (require low <= open/close <= high)",
+                }
+            })?;
+        bars.push(bar);
+    }
+
+    if bars.is_empty() {
+        return Err(BacktestEngineError::DataLoad(
+            "dataset CSV contains no bar rows".into(),
+        ));
+    }
+    Ok(bars)
+}
+
 /// Executes an offline deterministic backtest from a validated [`BacktestRunSpec`] and its
 /// referenced dataset resolved relative to `base_dir`.
 pub fn run_backtest_from_spec(
@@ -305,10 +427,22 @@ pub fn run_backtest_from_spec(
     })?;
 
     let dataset_path = resolve_dataset_path(&spec.data.path, base_dir);
-    let quotes = match spec.data.format {
-        BacktestDataFormat::QuoteCsv => load_quote_ticks_csv(&dataset_path, instrument_id)?,
-    };
-    run_backtest_with_quotes(spec, quotes)
+    match spec.data.format {
+        BacktestDataFormat::QuoteCsv => {
+            let quotes = load_quote_ticks_csv(&dataset_path, instrument_id)?;
+            run_backtest_with_quotes(spec, quotes)
+        }
+        BacktestDataFormat::BarCsv => {
+            let interval = spec.data.bar_interval.ok_or_else(|| {
+                BacktestEngineError::InvalidSpec(
+                    "bar_interval is required for bar_csv backtests".into(),
+                )
+            })?;
+            let bar_type = to_nautilus_bar_type(instrument_id, interval);
+            let bars = load_bars_csv(&dataset_path, bar_type)?;
+            run_backtest_with_bars(spec, bars)
+        }
+    }
 }
 
 /// Executes an offline deterministic backtest using in-memory [`QuoteTick`] rows.
@@ -323,7 +457,34 @@ pub fn run_backtest_with_quotes(
             "at least one quote tick is required for backtest execution".into(),
         ));
     }
+    let data: Vec<Data> = quotes.into_iter().map(Data::Quote).collect();
+    run_backtest_engine_data(spec, vec![DataSubscription::Quotes], data)
+}
 
+/// Executes an offline deterministic backtest using in-memory [`Bar`] rows.
+pub fn run_backtest_with_bars(
+    spec: &BacktestRunSpec,
+    bars: Vec<Bar>,
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    validate_backtest_static(spec)
+        .map_err(|err| BacktestEngineError::InvalidSpec(err.to_string()))?;
+    if bars.is_empty() {
+        return Err(BacktestEngineError::DataLoad(
+            "at least one bar is required for backtest execution".into(),
+        ));
+    }
+    let interval = spec.data.bar_interval.ok_or_else(|| {
+        BacktestEngineError::InvalidSpec("bar_interval is required for bar_csv backtests".into())
+    })?;
+    let data: Vec<Data> = bars.into_iter().map(Data::Bar).collect();
+    run_backtest_engine_data(spec, vec![DataSubscription::Bars(interval)], data)
+}
+
+fn run_backtest_engine_data(
+    spec: &BacktestRunSpec,
+    subscriptions: Vec<DataSubscription>,
+    data: Vec<Data>,
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
     let spec_hash = canonical_backtest_spec_hash(spec);
     let signal_strategy = static_signal_strategy(
         &spec.strategy.key,
@@ -360,9 +521,10 @@ pub fn run_backtest_with_quotes(
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
     let metrics = Arc::new(SharedStrategyMetrics::default());
-    let strategy = NautilusSharedStrategy::new(
+    let strategy = NautilusSharedStrategy::new_multi(
         StrategyId::from("BACKTEST-001"),
-        instrument_id,
+        vec![instrument_id],
+        subscriptions,
         None,
         signal_strategy,
         Arc::clone(&metrics),
@@ -372,7 +534,6 @@ pub fn run_backtest_with_quotes(
         .add_strategy(strategy)
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
-    let data: Vec<Data> = quotes.into_iter().map(Data::Quote).collect();
     guard
         .0
         .add_data(data, None, true, true)
@@ -419,6 +580,7 @@ pub fn run_backtest_with_quotes(
         backtest_end_ns: result.backtest_end.map(|ts| ts.as_u64()),
         iterations: result.iterations,
         quotes_processed: metrics.quotes_received(),
+        bars_processed: metrics.bars_received(),
         total_events: result.total_events,
         total_orders: result.total_orders,
         total_positions: result.total_positions,
@@ -547,6 +709,7 @@ mod tests {
             data: BacktestDataSourceSpec {
                 format: BacktestDataFormat::QuoteCsv,
                 path: "synthetic.csv".into(),
+                bar_interval: None,
             },
             start_ts_ns: None,
             end_ts_ns: None,
@@ -661,9 +824,86 @@ mod tests {
         let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
         let output = run_backtest_with_quotes(&spec, synthetic_quotes(id)).unwrap();
         assert_eq!(output.quotes_processed, 40);
+        assert_eq!(output.bars_processed, 0);
         assert_eq!(output.total_orders, 0);
         assert_eq!(output.fills_observed, 0);
         assert!(output.fills.is_empty());
         assert!(output.canonical_result_digest.starts_with("blake3:"));
+    }
+
+    #[test]
+    fn bar_csv_parser_and_bar_driven_backtest_produce_deterministic_fills() {
+        let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let bar_type = to_nautilus_bar_type(id, mountainsea_core::BarInterval::Minute1);
+        let valid_csv = "ts_event_ns,open,high,low,close,volume\n\
+                         60000000000,50000.00,50050.00,49950.00,50020.00,12.500\n\
+                         120000000000,50020.00,50100.00,50000.00,50080.00,15.000\n";
+        let parsed = parse_bars_csv(valid_csv, bar_type).unwrap();
+        assert_eq!(parsed.len(), 2);
+
+        // High below close must be rejected.
+        let invalid_ohlc = "ts_event_ns,open,high,low,close,volume\n\
+                            60000000000,50000.00,49900.00,49800.00,50020.00,12.500\n";
+        assert!(matches!(
+            parse_bars_csv(invalid_ohlc, bar_type),
+            Err(BacktestEngineError::InvalidCsvRow { line: 2, .. })
+        ));
+
+        let mut bar_spec = sample_spec();
+        bar_spec.run_id = RunId("unit-bt-btc-bars".into());
+        bar_spec.strategy_parameters = json!({
+            "fast_period": 3,
+            "slow_period": 6,
+            "trade_size": "0.010",
+            "price_source": "bar_close"
+        });
+        bar_spec.data = BacktestDataSourceSpec {
+            format: BacktestDataFormat::BarCsv,
+            path: "synthetic-bars.csv".into(),
+            bar_interval: Some(mountainsea_core::BarInterval::Minute1),
+        };
+
+        let base_ts: u64 = 1_735_689_600_000_000_000;
+        let step_ns: u64 = 60_000_000_000;
+        let mut closes = vec![50_000.0; 8];
+        for i in 1..=14 {
+            closes.push(50_000.0 + f64::from(i) * 80.0);
+        }
+        for i in 1..=18 {
+            closes.push(51_120.0 - f64::from(i) * 80.0);
+        }
+        let bars: Vec<Bar> = closes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, close)| {
+                let ts = UnixNanos::from(base_ts + (idx as u64) * step_ns);
+                Bar::new(
+                    bar_type,
+                    Price::from(format!("{close:.2}").as_str()),
+                    Price::from(format!("{:.2}", close + 15.0).as_str()),
+                    Price::from(format!("{:.2}", close - 15.0).as_str()),
+                    Price::from(format!("{close:.2}").as_str()),
+                    Quantity::from("10.000"),
+                    ts,
+                    ts,
+                )
+            })
+            .collect();
+
+        let first = run_backtest_with_bars(&bar_spec, bars.clone()).unwrap();
+        let second = run_backtest_with_bars(&bar_spec, bars).unwrap();
+        assert_eq!(first.quotes_processed, 0);
+        assert_eq!(first.bars_processed, 40);
+        assert_eq!(first.total_orders, 2);
+        assert_eq!(first.fills_observed, 2);
+        assert_eq!(
+            first.filled_sides,
+            vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
+        );
+        assert_eq!(first.fills, second.fills);
+        assert_eq!(
+            first.canonical_result_digest,
+            second.canonical_result_digest
+        );
     }
 }

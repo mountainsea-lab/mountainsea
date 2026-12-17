@@ -37,11 +37,153 @@ pub enum DataEnvironment {
     Live,
 }
 
+/// Supported K-line / bar intervals aligned with Binance USD-M Futures klines (minute and above;
+/// second-level bars are intentionally excluded because Binance Futures does not support them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BarInterval {
+    #[serde(rename = "1m")]
+    Minute1,
+    #[serde(rename = "3m")]
+    Minute3,
+    #[serde(rename = "5m")]
+    Minute5,
+    #[serde(rename = "15m")]
+    Minute15,
+    #[serde(rename = "30m")]
+    Minute30,
+    #[serde(rename = "1h")]
+    Hour1,
+    #[serde(rename = "2h")]
+    Hour2,
+    #[serde(rename = "4h")]
+    Hour4,
+    #[serde(rename = "6h")]
+    Hour6,
+    #[serde(rename = "8h")]
+    Hour8,
+    #[serde(rename = "12h")]
+    Hour12,
+    #[serde(rename = "1d")]
+    Day1,
+    #[serde(rename = "3d")]
+    Day3,
+    #[serde(rename = "1w")]
+    Week1,
+    #[serde(rename = "1M")]
+    Month1,
+}
+
+impl BarInterval {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minute1 => "1m",
+            Self::Minute3 => "3m",
+            Self::Minute5 => "5m",
+            Self::Minute15 => "15m",
+            Self::Minute30 => "30m",
+            Self::Hour1 => "1h",
+            Self::Hour2 => "2h",
+            Self::Hour4 => "4h",
+            Self::Hour6 => "6h",
+            Self::Hour8 => "8h",
+            Self::Hour12 => "12h",
+            Self::Day1 => "1d",
+            Self::Day3 => "3d",
+            Self::Week1 => "1w",
+            Self::Month1 => "1M",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "1m" => Some(Self::Minute1),
+            "3m" => Some(Self::Minute3),
+            "5m" => Some(Self::Minute5),
+            "15m" => Some(Self::Minute15),
+            "30m" => Some(Self::Minute30),
+            "1h" => Some(Self::Hour1),
+            "2h" => Some(Self::Hour2),
+            "4h" => Some(Self::Hour4),
+            "6h" => Some(Self::Hour6),
+            "8h" => Some(Self::Hour8),
+            "12h" => Some(Self::Hour12),
+            "1d" => Some(Self::Day1),
+            "3d" => Some(Self::Day3),
+            "1w" => Some(Self::Week1),
+            "1M" => Some(Self::Month1),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn sort_order(self) -> u8 {
+        match self {
+            Self::Minute1 => 0,
+            Self::Minute3 => 1,
+            Self::Minute5 => 2,
+            Self::Minute15 => 3,
+            Self::Minute30 => 4,
+            Self::Hour1 => 5,
+            Self::Hour2 => 6,
+            Self::Hour4 => 7,
+            Self::Hour6 => 8,
+            Self::Hour8 => 9,
+            Self::Hour12 => 10,
+            Self::Day1 => 11,
+            Self::Day3 => 12,
+            Self::Week1 => 13,
+            Self::Month1 => 14,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSubscription {
     Quotes,
     Trades,
+    Bars(BarInterval),
+}
+
+impl DataSubscription {
+    /// Parses a TOML / wire subscription label such as `"quotes"`, `"trades"`, or `"bars:1m"`.
+    #[must_use]
+    pub fn parse_wire_label(raw: &str) -> Option<Self> {
+        match raw {
+            "quotes" => Some(Self::Quotes),
+            "trades" => Some(Self::Trades),
+            other => other
+                .strip_prefix("bars:")
+                .and_then(BarInterval::parse_label)
+                .map(Self::Bars),
+        }
+    }
+
+    /// Formats this subscription into its canonical TOML / wire label.
+    #[must_use]
+    pub fn to_wire_label(self) -> String {
+        match self {
+            Self::Quotes => "quotes".to_owned(),
+            Self::Trades => "trades".to_owned(),
+            Self::Bars(interval) => format!("bars:{}", interval.as_str()),
+        }
+    }
+}
+
+/// Validates that an instrument ID matches Binance USD-M USDT-margined perpetual canonical syntax
+/// (`<BASE>USDT-PERP.BINANCE`, e.g. `BTCUSDT-PERP.BINANCE`, `ETHUSDT-PERP.BINANCE`).
+#[must_use]
+pub fn is_canonical_binance_usdm_instrument(id: &str) -> bool {
+    let Some(base) = id.strip_suffix("USDT-PERP.BINANCE") else {
+        return false;
+    };
+    !base.is_empty()
+        && base.len() <= 16
+        && base
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -66,7 +208,7 @@ pub struct ClientId(pub String);
 pub struct AccountBinding(pub String);
 
 /// Provider's canonical instrument identifier, kept independent from client and account IDs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct InstrumentId(pub String);
 
 /// Opaque secret reference only. This type must never contain credential bytes or provider URIs.
@@ -156,7 +298,7 @@ const fn decode_hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::SpecHash;
+    use super::{BarInterval, DataSubscription, SpecHash, is_canonical_binance_usdm_instrument};
 
     #[test]
     fn spec_hash_hex_roundtrip_and_invalid_input_rejection() {
@@ -167,5 +309,38 @@ mod tests {
         assert_eq!(SpecHash::from_hex(&hex.to_uppercase()), Some(hash));
         assert_eq!(SpecHash::from_hex("short"), None);
         assert_eq!(SpecHash::from_hex(&"z".repeat(64)), None);
+    }
+
+    #[test]
+    fn bar_subscription_wire_labels_and_binance_usdm_instrument_validation() {
+        assert_eq!(
+            DataSubscription::parse_wire_label("quotes"),
+            Some(DataSubscription::Quotes)
+        );
+        assert_eq!(
+            DataSubscription::parse_wire_label("bars:1m"),
+            Some(DataSubscription::Bars(BarInterval::Minute1))
+        );
+        assert_eq!(
+            DataSubscription::parse_wire_label("bars:1M"),
+            Some(DataSubscription::Bars(BarInterval::Month1))
+        );
+        assert_eq!(
+            DataSubscription::Bars(BarInterval::Hour4).to_wire_label(),
+            "bars:4h"
+        );
+        assert_eq!(DataSubscription::parse_wire_label("bars:1s"), None);
+        assert_eq!(DataSubscription::parse_wire_label("bars:2m"), None);
+
+        assert!(is_canonical_binance_usdm_instrument("BTCUSDT-PERP.BINANCE"));
+        assert!(is_canonical_binance_usdm_instrument("ETHUSDT-PERP.BINANCE"));
+        assert!(is_canonical_binance_usdm_instrument(
+            "1000PEPEUSDT-PERP.BINANCE"
+        ));
+        assert!(!is_canonical_binance_usdm_instrument("BTCUSDT.BINANCE"));
+        assert!(!is_canonical_binance_usdm_instrument("USDT-PERP.BINANCE"));
+        assert!(!is_canonical_binance_usdm_instrument(
+            "btcusdt-PERP.BINANCE"
+        ));
     }
 }

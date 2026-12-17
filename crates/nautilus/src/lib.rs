@@ -23,12 +23,14 @@ mod telemetry;
 
 #[cfg(feature = "backtest-engine")]
 pub use backtest::{
-    BacktestEngineError, BacktestExecutionOutput, build_backtest_instrument, load_quote_ticks_csv,
-    parse_quote_ticks_csv, run_backtest_from_spec, run_backtest_with_quotes,
+    BacktestEngineError, BacktestExecutionOutput, build_backtest_instrument, load_bars_csv,
+    load_quote_ticks_csv, parse_bars_csv, parse_quote_ticks_csv, run_backtest_from_spec,
+    run_backtest_with_bars, run_backtest_with_quotes,
 };
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, DataProxyUrl, DataTransportOptions,
     build_data_client, build_data_client_with_transport, build_paper_execution_client,
+    from_nautilus_bar_specification, to_nautilus_bar_specification, to_nautilus_bar_type,
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
 #[cfg(feature = "paper-live-node")]

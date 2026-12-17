@@ -260,6 +260,7 @@ fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
             spec_hash,
             quotes_received: 25,
             trades_received: 10,
+            bars_received: 3,
             orders_submitted: 1,
             orders_accepted: 1,
             orders_rejected: 0,
@@ -268,6 +269,7 @@ fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
             last_quote_bid: Some("50000.00".into()),
             last_quote_ask: Some("50000.10".into()),
             last_trade_price: Some("50000.05".into()),
+            last_bar_close: Some("50005.00".into()),
             last_market_data_ts_ns: Some(1_700_000_000_000_000_000),
             account: Some(mountainsea_control::ControlAccountSnapshot {
                 venue: "BINANCE".into(),

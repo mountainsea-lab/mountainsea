@@ -44,6 +44,8 @@ pub struct ControlAccountSnapshot {
 pub struct ControlTelemetrySummary {
     pub quotes_received: u64,
     pub trades_received: u64,
+    #[serde(default)]
+    pub bars_received: u64,
     pub orders_submitted: u64,
     pub orders_accepted: u64,
     pub orders_rejected: u64,
@@ -52,6 +54,8 @@ pub struct ControlTelemetrySummary {
     pub last_quote_bid: Option<String>,
     pub last_quote_ask: Option<String>,
     pub last_trade_price: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bar_close: Option<String>,
     pub last_market_data_ts_ns: Option<u64>,
     pub account: Option<ControlAccountSnapshot>,
     pub positions: Vec<ControlPositionSnapshot>,

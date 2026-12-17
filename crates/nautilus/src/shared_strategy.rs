@@ -9,15 +9,17 @@ use std::{
     },
 };
 
-use mountainsea_core::InstrumentId as DomainInstrumentId;
+use mountainsea_core::{DataSubscription, InstrumentId as DomainInstrumentId};
 use mountainsea_strategy::{
-    OrderSide as DomainOrderSide, QuoteSnapshot, SignalStrategy, StrategyIntent,
+    BarSnapshot, OrderSide as DomainOrderSide, QuoteSnapshot, SignalStrategy, StrategyIntent,
 };
 use nautilus_common::actor::DataActor;
 #[cfg(feature = "paper-live-node")]
+use nautilus_model::data::TradeTick;
+#[cfg(feature = "paper-live-node")]
 use nautilus_model::instruments::Instrument;
 use nautilus_model::{
-    data::QuoteTick,
+    data::{Bar, QuoteTick},
     enums::{OrderSide as NautilusOrderSide, TimeInForce},
     events::{
         OrderAccepted, OrderCanceled, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted,
@@ -31,6 +33,8 @@ use nautilus_trading::{
     nautilus_strategy,
     strategy::{Strategy, StrategyConfig, StrategyCore},
 };
+
+use crate::builders::{from_nautilus_bar_specification, to_nautilus_bar_type};
 
 #[cfg(feature = "paper-live-node")]
 use crate::{
@@ -58,6 +62,7 @@ pub struct RecordedFill {
 #[derive(Debug, Default)]
 pub struct SharedStrategyMetrics {
     quotes_received: AtomicUsize,
+    bars_received: AtomicUsize,
     orders_submitted: AtomicUsize,
     fills_observed: AtomicUsize,
     filled_sides: Mutex<Vec<DomainOrderSide>>,
@@ -68,6 +73,11 @@ impl SharedStrategyMetrics {
     #[must_use]
     pub fn quotes_received(&self) -> usize {
         self.quotes_received.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn bars_received(&self) -> usize {
+        self.bars_received.load(Ordering::SeqCst)
     }
 
     #[must_use]
@@ -100,6 +110,10 @@ impl SharedStrategyMetrics {
         self.quotes_received.fetch_add(1, Ordering::SeqCst);
     }
 
+    fn record_bar(&self) {
+        self.bars_received.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn record_order_submitted(&self) {
         self.orders_submitted.fetch_add(1, Ordering::SeqCst);
     }
@@ -122,7 +136,8 @@ impl SharedStrategyMetrics {
 #[derive(Debug)]
 pub struct NautilusSharedStrategy {
     core: StrategyCore,
-    instrument_id: InstrumentId,
+    instruments: Vec<InstrumentId>,
+    subscriptions: Vec<DataSubscription>,
     client_id: Option<NautilusClientId>,
     strategy: Box<dyn SignalStrategy>,
     metrics: Arc<SharedStrategyMetrics>,
@@ -140,13 +155,32 @@ impl NautilusSharedStrategy {
         strategy: Box<dyn SignalStrategy>,
         metrics: Arc<SharedStrategyMetrics>,
     ) -> Self {
+        Self::new_multi(
+            strategy_id,
+            vec![instrument_id],
+            vec![DataSubscription::Quotes],
+            client_id,
+            strategy,
+            metrics,
+        )
+    }
+
+    pub fn new_multi(
+        strategy_id: StrategyId,
+        instruments: Vec<InstrumentId>,
+        subscriptions: Vec<DataSubscription>,
+        client_id: Option<NautilusClientId>,
+        strategy: Box<dyn SignalStrategy>,
+        metrics: Arc<SharedStrategyMetrics>,
+    ) -> Self {
         Self {
             core: StrategyCore::new(StrategyConfig {
                 strategy_id: Some(strategy_id),
                 manage_stop: false,
                 ..Default::default()
             }),
-            instrument_id,
+            instruments,
+            subscriptions,
             client_id,
             strategy,
             metrics,
@@ -176,8 +210,11 @@ impl NautilusSharedStrategy {
         let Some(ref telemetry) = self.telemetry else {
             return;
         };
+        let Some(first_instrument) = self.instruments.first().copied() else {
+            return;
+        };
         let portfolio = self.portfolio();
-        let venue = self.instrument_id.venue;
+        let venue = first_instrument.venue;
         let equity = portfolio
             .equity(&venue, None)
             .into_iter()
@@ -215,22 +252,28 @@ impl NautilusSharedStrategy {
             realized_pnls,
             total_pnls,
         });
-        let positions = vec![PaperPositionSnapshot {
-            instrument_id: self.instrument_id.to_string(),
-            net_position: portfolio.net_position(&self.instrument_id).to_string(),
-            net_exposure: portfolio
-                .net_exposure(&self.instrument_id, None)
-                .map(|money| money.to_string()),
-            unrealized_pnl: portfolio
-                .unrealized_pnl(&self.instrument_id)
-                .map(|money| money.to_string()),
-            realized_pnl: portfolio
-                .realized_pnl(&self.instrument_id)
-                .map(|money| money.to_string()),
-            total_pnl: portfolio
-                .total_pnl(&self.instrument_id)
-                .map(|money| money.to_string()),
-        }];
+        let mut sorted_instruments = self.instruments.clone();
+        sorted_instruments.sort_by_key(|id| id.to_string());
+        sorted_instruments.dedup();
+        let positions = sorted_instruments
+            .into_iter()
+            .map(|instrument_id| PaperPositionSnapshot {
+                instrument_id: instrument_id.to_string(),
+                net_position: portfolio.net_position(&instrument_id).to_string(),
+                net_exposure: portfolio
+                    .net_exposure(&instrument_id, None)
+                    .map(|money| money.to_string()),
+                unrealized_pnl: portfolio
+                    .unrealized_pnl(&instrument_id)
+                    .map(|money| money.to_string()),
+                realized_pnl: portfolio
+                    .realized_pnl(&instrument_id)
+                    .map(|money| money.to_string()),
+                total_pnl: portfolio
+                    .total_pnl(&instrument_id)
+                    .map(|money| money.to_string()),
+            })
+            .collect();
         telemetry.update_portfolio(account, positions);
     }
 
@@ -446,33 +489,69 @@ nautilus_strategy!(NautilusSharedStrategy, {
 
 impl DataActor for NautilusSharedStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        let instruments = self.instruments.clone();
+        let subscriptions = self.subscriptions.clone();
         #[cfg(feature = "paper-live-node")]
         if let Some(readiness) = &self.readiness {
             readiness.on_strategy_started();
-            if self.cache().instrument(&self.instrument_id).is_some() {
-                readiness.on_instrument(&self.instrument_id);
+            for instrument_id in &instruments {
+                if self.cache().instrument(instrument_id).is_some() {
+                    readiness.on_instrument(instrument_id);
+                }
             }
         }
         #[cfg(feature = "paper-live-node")]
         self.refresh_portfolio_telemetry();
-        if self.client_id.is_some() {
-            self.subscribe_instrument(self.instrument_id, self.client_id, None);
+        for instrument_id in instruments {
+            if self.client_id.is_some() {
+                self.subscribe_instrument(instrument_id, self.client_id, None);
+            }
+            for subscription in &subscriptions {
+                match subscription {
+                    DataSubscription::Quotes => {
+                        self.subscribe_quotes(instrument_id, self.client_id, None);
+                    }
+                    DataSubscription::Trades => {
+                        self.subscribe_trades(instrument_id, self.client_id, None);
+                    }
+                    DataSubscription::Bars(interval) => {
+                        let bar_type = to_nautilus_bar_type(instrument_id, *interval);
+                        self.subscribe_bars(bar_type, self.client_id, None);
+                    }
+                }
+            }
         }
-        self.subscribe_quotes(self.instrument_id, self.client_id, None);
         Ok(())
     }
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
         #[cfg(feature = "paper-live-node")]
         self.refresh_portfolio_telemetry();
-        self.unsubscribe_quotes(self.instrument_id, self.client_id, None);
+        let instruments = self.instruments.clone();
+        let subscriptions = self.subscriptions.clone();
+        for instrument_id in instruments {
+            for subscription in &subscriptions {
+                match subscription {
+                    DataSubscription::Quotes => {
+                        self.unsubscribe_quotes(instrument_id, self.client_id, None);
+                    }
+                    DataSubscription::Trades => {
+                        self.unsubscribe_trades(instrument_id, self.client_id, None);
+                    }
+                    DataSubscription::Bars(interval) => {
+                        let bar_type = to_nautilus_bar_type(instrument_id, *interval);
+                        self.unsubscribe_bars(bar_type, self.client_id, None);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
     fn on_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
         #[cfg(feature = "paper-live-node")]
         if let Some(readiness) = &self.readiness
-            && instrument.id() == self.instrument_id
+            && self.instruments.contains(&instrument.id())
         {
             readiness.on_instrument(&instrument.id());
         }
@@ -481,7 +560,7 @@ impl DataActor for NautilusSharedStrategy {
     }
 
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        if quote.instrument_id != self.instrument_id {
+        if !self.instruments.contains(&quote.instrument_id) {
             return Ok(());
         }
         self.metrics.record_quote();
@@ -511,6 +590,55 @@ impl DataActor for NautilusSharedStrategy {
         let intents = self.strategy.on_quote(&snapshot);
         for intent in intents {
             self.execute_intent(intent)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn on_trade(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
+        if !self.instruments.contains(&trade.instrument_id) {
+            return Ok(());
+        }
+        if let Some(readiness) = &self.readiness {
+            readiness.on_trade(trade);
+        }
+        if let Some(ref telemetry) = self.telemetry {
+            telemetry.record_trade(trade.price.to_string(), trade.ts_event.as_u64());
+        }
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        let instrument_id = bar.bar_type.instrument_id();
+        if !self.instruments.contains(&instrument_id) {
+            return Ok(());
+        }
+        self.metrics.record_bar();
+        #[cfg(feature = "paper-live-node")]
+        {
+            if let Some(readiness) = &self.readiness {
+                readiness.on_bar(bar);
+            }
+            if let Some(ref telemetry) = self.telemetry {
+                telemetry.record_bar(bar.close.to_string(), bar.ts_event.as_u64());
+            }
+            self.refresh_portfolio_telemetry();
+        }
+        if let Some(interval) = from_nautilus_bar_specification(bar.bar_type.spec()) {
+            let snapshot = BarSnapshot {
+                instrument_id: DomainInstrumentId(instrument_id.to_string()),
+                interval,
+                open: bar.open.as_f64(),
+                high: bar.high.as_f64(),
+                low: bar.low.as_f64(),
+                close: bar.close.as_f64(),
+                volume: bar.volume.as_f64(),
+                ts_event_ns: bar.ts_event.as_u64(),
+            };
+            let intents = self.strategy.on_bar(&snapshot);
+            for intent in intents {
+                self.execute_intent(intent)?;
+            }
         }
         Ok(())
     }

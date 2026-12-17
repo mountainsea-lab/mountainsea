@@ -333,6 +333,7 @@ fn run_control_paper(
                 spec_hash: telemetry_spec_hash,
                 quotes_received: delta.snapshot.quotes_received,
                 trades_received: delta.snapshot.trades_received,
+                bars_received: delta.snapshot.bars_received,
                 orders_submitted: delta.snapshot.orders_submitted,
                 orders_accepted: delta.snapshot.orders_accepted,
                 orders_rejected: delta.snapshot.orders_rejected,
@@ -341,6 +342,7 @@ fn run_control_paper(
                 last_quote_bid: delta.snapshot.last_quote_bid,
                 last_quote_ask: delta.snapshot.last_quote_ask,
                 last_trade_price: delta.snapshot.last_trade_price,
+                last_bar_close: delta.snapshot.last_bar_close,
                 last_market_data_ts_ns: delta.snapshot.last_market_data_ts_ns,
                 account: delta.snapshot.account.map(|acct| ControlAccountSnapshot {
                     venue: acct.venue,

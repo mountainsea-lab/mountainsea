@@ -1,0 +1,49 @@
+# Example offline deterministic bar-driven backtest for Binance USD-M BTCUSDT-PERP (1m K-lines).
+# Contains no credentials and performs no network I/O.
+# Historical fills and fees are simulated and do not represent guaranteed live results.
+
+schema_version = 1
+run_id = "example-btc-backtest-bars"
+trading_profile = "backtest"
+
+[strategy]
+key = "trend.ema-cross"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+price_source = "bar_close"
+
+[venue]
+venue = "binance"
+product = "usd_m"
+oms_type = "netting"
+account_type = "margin"
+book_type = "l1_mbp"
+starting_balance = "10000.00"
+base_currency = "USDT"
+maker_fee_bps = "2"
+taker_fee_bps = "5"
+
+[instrument]
+id = "BTCUSDT-PERP.BINANCE"
+raw_symbol = "BTCUSDT"
+base_currency = "BTC"
+quote_currency = "USDT"
+settlement_currency = "USDT"
+price_precision = 2
+size_precision = 3
+price_increment = "0.10"
+size_increment = "0.001"
+margin_init = "0.05"
+margin_maint = "0.025"
+
+[data]
+format = "bar_csv"
+path = "data/btcusdt-perp-sample-bars-1m.csv"
+bar_interval = "1m"
+
+[risk]
+profile = "backtest-default"

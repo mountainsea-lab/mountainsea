@@ -3,7 +3,7 @@ use std::{collections::HashSet, str::FromStr};
 use mountainsea_core::DataSubscription;
 use nautilus_common::actor::DataActor;
 use nautilus_model::{
-    data::{QuoteTick, TradeTick},
+    data::{Bar, QuoteTick, TradeTick},
     identifiers::{ClientId as NautilusClientId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
@@ -13,6 +13,7 @@ use nautilus_trading::{
 };
 
 use crate::{
+    builders::to_nautilus_bar_type,
     readiness::StrategyReadinessReporter,
     telemetry::{PaperAccountSnapshot, PaperPositionSnapshot, PaperTelemetrySink},
 };
@@ -211,6 +212,10 @@ nautilus_strategy!(NautilusSmokeStrategy, {
                         DataSubscription::Trades => {
                             self.subscribe_trades(instrument_id, Some(plan.client_id), None);
                         }
+                        DataSubscription::Bars(interval) => {
+                            let bar_type = to_nautilus_bar_type(instrument_id, *interval);
+                            self.subscribe_bars(bar_type, Some(plan.client_id), None);
+                        }
                     }
                 }
             }
@@ -275,6 +280,34 @@ impl DataActor for NautilusSmokeStrategy {
         }
         if let Some(ref telemetry) = self.telemetry {
             telemetry.record_trade(trade.price.to_string(), trade.ts_event.as_u64());
+        }
+        self.market_data_events = self.market_data_events.saturating_add(1);
+        if self.market_data_events == 1 || self.market_data_events % 20 == 0 {
+            self.refresh_portfolio_telemetry();
+        }
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
+        let instrument_id = bar.bar_type.instrument_id();
+        if !self.requested_instruments.contains(&instrument_id) {
+            return Ok(());
+        }
+        if !self.logged_first_market_data {
+            self.logged_first_market_data = true;
+            log::info!(
+                "Paper smoke strategy observed first market data (bar): bar_type={} close={} volume={} ts_event={}",
+                bar.bar_type,
+                bar.close,
+                bar.volume,
+                bar.ts_event
+            );
+        }
+        if let Some(readiness) = &self.readiness {
+            readiness.on_bar(bar);
+        }
+        if let Some(ref telemetry) = self.telemetry {
+            telemetry.record_bar(bar.close.to_string(), bar.ts_event.as_u64());
         }
         self.market_data_events = self.market_data_events.saturating_add(1);
         if self.market_data_events == 1 || self.market_data_events % 20 == 0 {

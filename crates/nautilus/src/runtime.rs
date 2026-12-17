@@ -213,19 +213,27 @@ impl PaperNodeCoordinator {
                         .data_clients
                         .first()
                         .ok_or_else(|| anyhow::anyhow!("Paper run requires a data client"))?;
-                    let raw_instrument = data_client.instruments.first().ok_or_else(|| {
-                        anyhow::anyhow!("shared Paper strategy requires an instrument")
-                    })?;
-                    let instrument_id =
-                        NautilusInstrumentId::from_str(&raw_instrument.0).map_err(|_| {
-                            anyhow::anyhow!(
-                                "invalid canonical instrument ID for shared Paper strategy"
-                            )
-                        })?;
+                    let instruments = data_client
+                        .instruments
+                        .iter()
+                        .map(|raw_instrument| {
+                            NautilusInstrumentId::from_str(&raw_instrument.0).map_err(|_| {
+                                anyhow::anyhow!(
+                                    "invalid canonical instrument ID for shared Paper strategy"
+                                )
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    if instruments.is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "shared Paper strategy requires at least one instrument"
+                        ));
+                    }
                     let client_id = NautilusClientId::from(data_client.id.0.as_str());
-                    let strategy = NautilusSharedStrategy::new(
+                    let strategy = NautilusSharedStrategy::new_multi(
                         StrategyId::from("SHARED-001"),
-                        instrument_id,
+                        instruments,
+                        data_client.subscriptions.clone(),
                         Some(client_id),
                         signal_strategy,
                         Arc::new(SharedStrategyMetrics::default()),

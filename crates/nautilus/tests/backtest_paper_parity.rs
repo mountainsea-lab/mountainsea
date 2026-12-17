@@ -19,13 +19,15 @@ use std::{
 use async_trait::async_trait;
 use mountainsea_core::{
     BacktestAccountType, BacktestBookType, BacktestDataFormat, BacktestDataSourceSpec,
-    BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, InstrumentId,
-    Product, RunId, RunKind, StrategyRef, TradingProfile, Venue as DomainVenue,
+    BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, BarInterval,
+    DataSubscription, InstrumentId, Product, RunId, RunKind, StrategyRef, TradingProfile,
+    Venue as DomainVenue,
 };
 use mountainsea_nautilus::{
     DataConnectionObserver, NautilusSharedStrategy, ObservedDataClientFactory,
     PaperNodeCoordinator, PaperPhase, PaperRunOutcome, PaperTelemetrySink, SharedStrategyMetrics,
-    ShutdownConfig, build_backtest_instrument, run_backtest_with_quotes,
+    ShutdownConfig, build_backtest_instrument, run_backtest_with_bars, run_backtest_with_quotes,
+    to_nautilus_bar_type,
 };
 use mountainsea_strategy::{
     EMA_CROSS_STRATEGY_KEY, EMA_CROSS_STRATEGY_VERSION, OrderSide as DomainOrderSide,
@@ -40,7 +42,7 @@ use nautilus_common::{
     live::{runner::get_data_event_sender, sender::EventSender},
     messages::{
         DataEvent,
-        data::{SubscribeInstrument, SubscribeQuotes},
+        data::{SubscribeBars, SubscribeInstrument, SubscribeQuotes},
     },
 };
 use nautilus_core::UnixNanos;
@@ -50,13 +52,15 @@ use nautilus_execution::models::{
 };
 use nautilus_live::node::LiveNode;
 use nautilus_model::{
-    data::{Data, QuoteTick},
+    data::{Bar, Data, QuoteTick},
     identifiers::{ClientId, InstrumentId as NautilusInstrumentId, StrategyId, TraderId, Venue},
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_sandbox::{SandboxExecutionClientConfig, SandboxExecutionClientFactory};
 use rust_decimal::Decimal;
 use serde_json::json;
+
+static LIVE_NODE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn parity_spec() -> BacktestRunSpec {
     BacktestRunSpec {
@@ -100,6 +104,7 @@ fn parity_spec() -> BacktestRunSpec {
         data: BacktestDataSourceSpec {
             format: BacktestDataFormat::QuoteCsv,
             path: "in-memory".into(),
+            bar_interval: None,
         },
         start_ts_ns: None,
         end_ts_ns: None,
@@ -209,6 +214,12 @@ impl DataClient for ParityFixtureClient {
         self.state.subscribed_notify.notify_waiters();
         Ok(())
     }
+
+    fn subscribe_bars(&mut self, _cmd: SubscribeBars) -> anyhow::Result<()> {
+        self.state.subscribed.store(true, Ordering::SeqCst);
+        self.state.subscribed_notify.notify_waiters();
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -240,6 +251,7 @@ impl DataClientFactory for ParityFixtureFactory {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_ema_cross_strategy_matches_between_backtest_engine_and_paper_sandbox() {
+    let _guard = LIVE_NODE_LOCK.lock().await;
     let spec = parity_spec();
     let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");
     let quotes = parity_quotes(instrument_id);
@@ -457,4 +469,225 @@ async fn shared_ema_cross_strategy_matches_between_backtest_engine_and_paper_san
         delta.snapshot.positions[0].instrument_id,
         "BTCUSDT-PERP.BINANCE"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_ema_cross_bar_strategy_matches_between_backtest_engine_and_paper_sandbox() {
+    let _guard = LIVE_NODE_LOCK.lock().await;
+    let mut spec = parity_spec();
+    spec.run_id = RunId("parity-ema-btc-bars".into());
+    spec.strategy_parameters = json!({
+        "fast_period": 3,
+        "slow_period": 6,
+        "trade_size": "0.010",
+        "price_source": "bar_close"
+    });
+    spec.data = BacktestDataSourceSpec {
+        format: BacktestDataFormat::BarCsv,
+        path: "in-memory-bars".into(),
+        bar_interval: Some(BarInterval::Minute1),
+    };
+
+    let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let bar_type = to_nautilus_bar_type(instrument_id, BarInterval::Minute1);
+    let base_ts: u64 = 1_735_689_600_000_000_000;
+    let step_ns: u64 = 60_000_000_000;
+    let mut closes = vec![50_000.0; 8];
+    for i in 1..=14 {
+        closes.push(50_000.0 + f64::from(i) * 80.0);
+    }
+    for i in 1..=18 {
+        closes.push(51_120.0 - f64::from(i) * 80.0);
+    }
+    let bars: Vec<Bar> = closes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, close)| {
+            let ts = UnixNanos::from(base_ts + (idx as u64) * step_ns);
+            Bar::new(
+                bar_type,
+                Price::from(format!("{close:.2}").as_str()),
+                Price::from(format!("{:.2}", close + 15.0).as_str()),
+                Price::from(format!("{:.2}", close - 15.0).as_str()),
+                Price::from(format!("{close:.2}").as_str()),
+                Quantity::from("10.000"),
+                ts,
+                ts,
+            )
+        })
+        .collect();
+
+    // 1. Run bar-driven strategy in BacktestEngine
+    let backtest_first = run_backtest_with_bars(&spec, bars.clone()).unwrap();
+    let backtest_second = run_backtest_with_bars(&spec, bars.clone()).unwrap();
+    assert_eq!(backtest_first.bars_processed, 40);
+    assert_eq!(backtest_first.quotes_processed, 0);
+    assert_eq!(
+        backtest_first.canonical_result_digest,
+        backtest_second.canonical_result_digest
+    );
+    assert_eq!(
+        backtest_first.filled_sides,
+        vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
+    );
+
+    // 2. Run the exact same bar-driven strategy in Hosted LiveNode + Sandbox
+    let fixture_state = Arc::new(ParityFixtureState::default());
+    let data_observer = DataConnectionObserver::new(["PARITY-BAR-MD".to_owned()]);
+    let factory = ObservedDataClientFactory::wrap(
+        Box::new(ParityFixtureFactory(Arc::clone(&fixture_state))),
+        data_observer.clone(),
+    );
+    let builder = LiveNode::builder(TraderId::from("MOUNTAINSEA-BAR-PARITY"), Environment::Live)
+        .unwrap()
+        .with_reconciliation(false)
+        .with_timeout_connection_secs(2)
+        .with_timeout_disconnection_secs(2)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            Some("PARITY-BAR-MD".into()),
+            Box::new(factory),
+            Box::new(ParityFixtureConfig),
+        )
+        .unwrap();
+
+    let sandbox_config = SandboxExecutionClientConfig {
+        venue: Venue::from("BINANCE"),
+        starting_balances: vec![Money::new(10_000.0, Currency::USDT())],
+        base_currency: Some(Currency::USDT()),
+        oms_type: nautilus_model::enums::OmsType::Netting,
+        account_type: nautilus_model::enums::AccountType::Margin,
+        default_leverage: Decimal::ONE,
+        leverages: Default::default(),
+        book_type: nautilus_model::enums::BookType::L1_MBP,
+        frozen_account: false,
+        bar_execution: true,
+        trade_execution: false,
+        reject_stop_orders: true,
+        support_gtd_orders: true,
+        support_contingent_orders: true,
+        use_position_ids: true,
+        use_random_ids: false,
+        use_reduce_only: true,
+        fill_model: Some(FillModelAny::Default(DefaultFillModel::default())),
+        fee_model: Some(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(
+            Decimal::new(2, 4),
+            Decimal::new(5, 4),
+        ))),
+        ..Default::default()
+    };
+    let builder = builder
+        .add_simulated_exec_client(
+            Some("PARITY-BAR-SANDBOX".into()),
+            Box::new(SandboxExecutionClientFactory::new()),
+            Box::new(sandbox_config),
+        )
+        .unwrap();
+
+    let paper_metrics = Arc::new(SharedStrategyMetrics::default());
+    let metrics_for_strategy = Arc::clone(&paper_metrics);
+    let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
+    let signal_strategy = static_signal_strategy(
+        &spec.strategy.key,
+        &spec.strategy.version,
+        &spec.strategy_parameters,
+    )
+    .unwrap();
+
+    let coordinator = PaperNodeCoordinator::build_hosted(
+        builder,
+        data_observer,
+        vec!["PARITY-BAR-MD".into()],
+        vec!["BTCUSDT-PERP.BINANCE".into()],
+        ShutdownConfig {
+            stop_deadline: Duration::from_secs(5),
+            finalization_grace: Duration::from_secs(2),
+        },
+        move |node, reporter| {
+            let shared = NautilusSharedStrategy::new_multi(
+                StrategyId::from("PARITY-BAR-001"),
+                vec![instrument_id],
+                vec![DataSubscription::Bars(BarInterval::Minute1)],
+                Some(ClientId::from("PARITY-BAR-MD")),
+                signal_strategy,
+                metrics_for_strategy,
+            )
+            .with_readiness(reporter)
+            .with_telemetry(telemetry_sink);
+            node.add_strategy(shared)
+        },
+    )
+    .unwrap();
+
+    let readiness = coordinator.readiness();
+    let shutdown = coordinator.shutdown_handle();
+    let run_fut = coordinator.run();
+    let instrument = build_backtest_instrument(&spec.instrument).unwrap();
+
+    let metrics_for_driver = Arc::clone(&paper_metrics);
+    let expected_fills = backtest_first.fills_observed;
+    let driver = async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !fixture_state.subscribed.load(Ordering::SeqCst) {
+            tokio::select! {
+                () = fixture_state.subscribed_notify.notified() => {}
+                () = tokio::time::sleep_until(deadline) => panic!("timed out waiting for bar subscription"),
+            }
+        }
+        let sender = fixture_state
+            .sender
+            .get()
+            .expect("data sender must exist after connect");
+        sender
+            .send(DataEvent::Data(Data::Instrument(Box::new(instrument))))
+            .unwrap();
+        for bar in bars {
+            sender.send(DataEvent::Data(Data::Bar(bar))).unwrap();
+        }
+
+        let ready_report = tokio::time::timeout(
+            Duration::from_secs(5),
+            readiness.wait_for_ready_or_terminal(),
+        )
+        .await
+        .expect("readiness wait timed out");
+        assert_eq!(ready_report.phase, PaperPhase::Ready);
+
+        let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while metrics_for_driver.fills_observed() < expected_fills {
+            assert!(
+                tokio::time::Instant::now() < fill_deadline,
+                "timed out waiting for Sandbox bar fills; got {} expected {}",
+                metrics_for_driver.fills_observed(),
+                expected_fills
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        shutdown.request_stop();
+    };
+
+    let (outcome, ()) = tokio::join!(run_fut, driver);
+    assert!(
+        matches!(outcome, PaperRunOutcome::Stopped { .. }),
+        "expected clean Paper stop, got {outcome:?}"
+    );
+    assert_eq!(paper_metrics.bars_received(), backtest_first.bars_processed);
+    assert_eq!(
+        paper_metrics.orders_submitted(),
+        backtest_first.total_orders
+    );
+    assert_eq!(
+        paper_metrics.fills_observed(),
+        backtest_first.fills_observed
+    );
+    assert_eq!(paper_metrics.filled_sides(), backtest_first.filled_sides);
+
+    let delta = telemetry_handle.drain_delta();
+    assert!(delta.changed);
+    assert_eq!(
+        delta.snapshot.bars_received,
+        backtest_first.bars_processed as u64
+    );
+    assert!(delta.snapshot.last_bar_close.is_some());
+    assert_eq!(delta.new_fills.len(), backtest_first.fills_observed);
 }

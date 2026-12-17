@@ -190,11 +190,12 @@ fn run_backtest(
         write_artifact(&csv_path, &csv)?;
     }
     println!(
-        "backtest completed: run_id={} strategy={}@{} quotes={} orders={} fills={} spec_hash={} canonical_digest={}",
+        "backtest completed: run_id={} strategy={}@{} quotes={} bars={} orders={} fills={} spec_hash={} canonical_digest={}",
         report.run_id,
         report.strategy_key,
         report.strategy_version,
         report.quotes_processed,
+        report.bars_processed,
         report.total_orders,
         report.fills_observed,
         report.spec_hash_hex,
@@ -267,16 +268,18 @@ fn run_control_job(
                 report_path: Some(report_path.display().to_string()),
                 fills_csv_path: Some(fills_csv_path.display().to_string()),
                 quotes_processed: report.quotes_processed,
+                bars_processed: report.bars_processed,
                 total_orders: report.total_orders,
                 fills_observed: report.fills_observed,
             })?;
             println!(
-                "control backtest completed: run_id={} generation={} command_id={} state={} quotes={} orders={} fills={} canonical_digest={} report_path={} fills_csv_path={}",
+                "control backtest completed: run_id={} generation={} command_id={} state={} quotes={} bars={} orders={} fills={} canonical_digest={} report_path={} fills_csv_path={}",
                 record.run_id.0,
                 record.generation,
                 claimed.command_id,
                 record.observed_state.as_str(),
                 report.quotes_processed,
+                report.bars_processed,
                 report.total_orders,
                 report.fills_observed,
                 report.canonical_result_digest,

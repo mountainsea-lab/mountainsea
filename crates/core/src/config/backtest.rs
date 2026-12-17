@@ -4,8 +4,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BacktestAccountType, BacktestBookType, BacktestDataFormat, BacktestDataSourceSpec,
-    BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, InstrumentId,
-    Product, RunId, RunKind, SpecHash, StrategyRef, TradingProfile, Venue,
+    BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, BarInterval,
+    InstrumentId, Product, RunId, RunKind, SpecHash, StrategyRef, TradingProfile, Venue,
 };
 
 use super::{ConfigError, migration::canonicalize_json_value};
@@ -77,6 +77,7 @@ pub struct BacktestInstrumentFileV1 {
 pub struct BacktestDataFileV1 {
     pub format: String,
     pub path: String,
+    pub bar_interval: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,7 +164,14 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
     };
     let format = match input.data.format.as_str() {
         "quote_csv" => BacktestDataFormat::QuoteCsv,
+        "bar_csv" => BacktestDataFormat::BarCsv,
         value => return Err(invalid("data.format", value)),
+    };
+    let bar_interval = match input.data.bar_interval.as_deref() {
+        Some(raw) => {
+            Some(BarInterval::parse_label(raw).ok_or_else(|| invalid("data.bar_interval", raw))?)
+        }
+        None => None,
     };
     let (start_ts_ns, end_ts_ns) = match input.window {
         Some(window) => (window.start_ts_ns, window.end_ts_ns),
@@ -207,6 +215,7 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
         data: BacktestDataSourceSpec {
             format,
             path: input.data.path,
+            bar_interval,
         },
         start_ts_ns,
         end_ts_ns,
@@ -291,6 +300,24 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
     validate_positive_decimal(&spec.instrument.margin_maint, "instrument.margin_maint")?;
 
     require_non_empty(&spec.data.path, "data.path")?;
+    match spec.data.format {
+        BacktestDataFormat::QuoteCsv => {
+            if spec.data.bar_interval.is_some() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.bar_interval".to_owned(),
+                    reason: "bar_interval is only valid when data.format is bar_csv".to_owned(),
+                });
+            }
+        }
+        BacktestDataFormat::BarCsv => {
+            if spec.data.bar_interval.is_none() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.bar_interval".to_owned(),
+                    reason: "data.bar_interval is required when data.format is bar_csv".to_owned(),
+                });
+            }
+        }
+    }
     if let (Some(start), Some(end)) = (spec.start_ts_ns, spec.end_ts_ns)
         && start > end
     {
@@ -531,5 +558,29 @@ profile = "backtest-default"
             "starting_balance = \"0\"",
         );
         assert!(parse_backtest_run_file_safe(&zero_balance).is_err());
+    }
+
+    #[test]
+    fn parses_bar_csv_backtest_spec_and_enforces_bar_interval_rules() {
+        let bar_toml = BACKTEST_TOML.replace(
+            "format = \"quote_csv\"\npath = \"data/btcusdt-perp-sample-quotes.csv\"",
+            "format = \"bar_csv\"\npath = \"data/btcusdt-perp-sample-bars-1m.csv\"\nbar_interval = \"1m\"",
+        );
+        let parsed = parse_backtest_run_file_safe(&bar_toml).unwrap();
+        assert_eq!(parsed.data.format, BacktestDataFormat::BarCsv);
+        assert_eq!(parsed.data.bar_interval, Some(BarInterval::Minute1));
+
+        let missing_interval =
+            BACKTEST_TOML.replace("format = \"quote_csv\"", "format = \"bar_csv\"");
+        assert!(parse_backtest_run_file_safe(&missing_interval).is_err());
+
+        let quote_with_interval = BACKTEST_TOML.replace(
+            "path = \"data/btcusdt-perp-sample-quotes.csv\"",
+            "path = \"data/btcusdt-perp-sample-quotes.csv\"\nbar_interval = \"1m\"",
+        );
+        assert!(parse_backtest_run_file_safe(&quote_with_interval).is_err());
+
+        let second_bar = bar_toml.replace("bar_interval = \"1m\"", "bar_interval = \"1s\"");
+        assert!(parse_backtest_run_file_safe(&second_bar).is_err());
     }
 }

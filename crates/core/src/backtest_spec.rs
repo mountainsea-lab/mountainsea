@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{InstrumentId, Product, RunId, RunKind, StrategyRef, TradingProfile, Venue};
+use crate::{
+    BarInterval, InstrumentId, Product, RunId, RunKind, StrategyRef, TradingProfile, Venue,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +29,7 @@ pub enum BacktestBookType {
 #[serde(rename_all = "snake_case")]
 pub enum BacktestDataFormat {
     QuoteCsv,
+    BarCsv,
 }
 
 /// Deterministic simulated venue configuration for offline backtests.
@@ -69,6 +72,8 @@ pub struct BacktestInstrumentSpec {
 pub struct BacktestDataSourceSpec {
     pub format: BacktestDataFormat,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_interval: Option<BarInterval>,
 }
 
 /// Versioned, serializable offline backtest intent. Never contains credentials or Nautilus types.

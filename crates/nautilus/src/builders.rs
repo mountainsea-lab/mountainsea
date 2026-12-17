@@ -2,8 +2,10 @@
 #[cfg(feature = "binance-usdm-data")]
 use std::str::FromStr;
 
+#[cfg(feature = "binance-usdm-data")]
+use mountainsea_core::is_canonical_binance_usdm_instrument;
 use mountainsea_core::{
-    DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode, ExecutionSpec,
+    BarInterval, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode, ExecutionSpec,
     MarketDataProfile, Product, Venue,
 };
 use nautilus_common::factories::{
@@ -11,11 +13,10 @@ use nautilus_common::factories::{
 };
 use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
-#[cfg(feature = "binance-usdm-data")]
-use nautilus_model::identifiers::InstrumentId as NautilusInstrumentId;
 use nautilus_model::{
-    enums::{AccountType, OmsType},
-    identifiers::{AccountId, Venue as NautilusVenue},
+    data::{BarSpecification, BarType},
+    enums::{AccountType, AggregationSource, BarAggregation, OmsType, PriceType},
+    identifiers::{AccountId, InstrumentId as NautilusInstrumentId, Venue as NautilusVenue},
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -156,6 +157,64 @@ impl std::fmt::Debug for DataTransportOptions {
     }
 }
 
+/// Maps a domain [`BarInterval`] into the matching Nautilus [`BarSpecification`] (`PriceType::Last`).
+#[must_use]
+pub fn to_nautilus_bar_specification(interval: BarInterval) -> BarSpecification {
+    let (step, aggregation) = match interval {
+        BarInterval::Minute1 => (1, BarAggregation::Minute),
+        BarInterval::Minute3 => (3, BarAggregation::Minute),
+        BarInterval::Minute5 => (5, BarAggregation::Minute),
+        BarInterval::Minute15 => (15, BarAggregation::Minute),
+        BarInterval::Minute30 => (30, BarAggregation::Minute),
+        BarInterval::Hour1 => (1, BarAggregation::Hour),
+        BarInterval::Hour2 => (2, BarAggregation::Hour),
+        BarInterval::Hour4 => (4, BarAggregation::Hour),
+        BarInterval::Hour6 => (6, BarAggregation::Hour),
+        BarInterval::Hour8 => (8, BarAggregation::Hour),
+        BarInterval::Hour12 => (12, BarAggregation::Hour),
+        BarInterval::Day1 => (1, BarAggregation::Day),
+        BarInterval::Day3 => (3, BarAggregation::Day),
+        BarInterval::Week1 => (1, BarAggregation::Week),
+        BarInterval::Month1 => (1, BarAggregation::Month),
+    };
+    BarSpecification::new(step, aggregation, PriceType::Last)
+}
+
+/// Maps a Nautilus [`BarSpecification`] back into a supported domain [`BarInterval`].
+#[must_use]
+pub fn from_nautilus_bar_specification(spec: BarSpecification) -> Option<BarInterval> {
+    let step = spec.step.get();
+    match (spec.aggregation, step) {
+        (BarAggregation::Minute, 1) => Some(BarInterval::Minute1),
+        (BarAggregation::Minute, 3) => Some(BarInterval::Minute3),
+        (BarAggregation::Minute, 5) => Some(BarInterval::Minute5),
+        (BarAggregation::Minute, 15) => Some(BarInterval::Minute15),
+        (BarAggregation::Minute, 30) => Some(BarInterval::Minute30),
+        (BarAggregation::Hour, 1) => Some(BarInterval::Hour1),
+        (BarAggregation::Hour, 2) => Some(BarInterval::Hour2),
+        (BarAggregation::Hour, 4) => Some(BarInterval::Hour4),
+        (BarAggregation::Hour, 6) => Some(BarInterval::Hour6),
+        (BarAggregation::Hour, 8) => Some(BarInterval::Hour8),
+        (BarAggregation::Hour, 12) => Some(BarInterval::Hour12),
+        (BarAggregation::Day, 1) => Some(BarInterval::Day1),
+        (BarAggregation::Day, 3) => Some(BarInterval::Day3),
+        (BarAggregation::Week, 1) => Some(BarInterval::Week1),
+        (BarAggregation::Month, 1) => Some(BarInterval::Month1),
+        _ => None,
+    }
+}
+
+/// Constructs an externally-aggregated Nautilus [`BarType`] for Binance USD-M kline subscriptions
+/// and historical bar replay.
+#[must_use]
+pub fn to_nautilus_bar_type(instrument_id: NautilusInstrumentId, interval: BarInterval) -> BarType {
+    BarType::new(
+        instrument_id,
+        to_nautilus_bar_specification(interval),
+        AggregationSource::External,
+    )
+}
+
 /// Constructs a Binance USD-M public data client config without starting a client or using a network.
 ///
 /// # Errors
@@ -261,11 +320,11 @@ pub fn build_data_client_with_transport(
             .collect::<Vec<_>>();
         if load_ids
             .iter()
-            .any(|instrument| instrument != "BTCUSDT-PERP.BINANCE")
+            .any(|instrument| !is_canonical_binance_usdm_instrument(instrument))
         {
             return Err(BuilderError::Unsupported {
                 path: "instruments",
-                value: "TASK4 supports only the canonical BTC USD-M fixture",
+                value: "Binance USD-M requires canonical <BASE>USDT-PERP.BINANCE instrument IDs",
             });
         }
         for value in &load_ids {

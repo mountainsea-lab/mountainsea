@@ -162,10 +162,9 @@ fn map_data_client(item: DataClientFileV1, index: usize) -> Result<DataClientSpe
     let subscriptions = item
         .subscriptions
         .into_iter()
-        .map(|value| match value.as_str() {
-            "quotes" => Ok(DataSubscription::Quotes),
-            "trades" => Ok(DataSubscription::Trades),
-            _ => Err(invalid(&format!("{path}.subscriptions"), &value)),
+        .map(|value| {
+            DataSubscription::parse_wire_label(&value)
+                .ok_or_else(|| invalid(&format!("{path}.subscriptions"), &value))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(DataClientSpec {

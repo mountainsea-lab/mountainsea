@@ -3,7 +3,9 @@
 //! Both Backtest and Trading (Paper/Live) runtimes resolve strategies through this crate so
 //! signal generation and parameter validation remain a single shared source of truth.
 
-use mountainsea_core::{InstrumentId, RunSpec, StrategyRef, TradingProfile};
+use std::collections::BTreeMap;
+
+use mountainsea_core::{BarInterval, InstrumentId, RunSpec, StrategyRef, TradingProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -52,6 +54,19 @@ impl QuoteSnapshot {
     }
 }
 
+/// Runtime-independent closed K-line / bar snapshot consumed by [`SignalStrategy`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarSnapshot {
+    pub instrument_id: InstrumentId,
+    pub interval: BarInterval,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    pub ts_event_ns: u64,
+}
+
 /// Runtime-independent trading intent emitted by shared strategy logic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StrategyIntent {
@@ -68,6 +83,10 @@ pub trait SignalStrategy: Send + Sync + std::fmt::Debug {
     fn descriptor(&self) -> StrategyDescriptor;
 
     fn on_quote(&mut self, quote: &QuoteSnapshot) -> Vec<StrategyIntent>;
+
+    fn on_bar(&mut self, _bar: &BarSnapshot) -> Vec<StrategyIntent> {
+        Vec::new()
+    }
 
     fn reset(&mut self);
 }
@@ -133,6 +152,17 @@ impl SignalStrategy for SmokeExecTester {
     fn reset(&mut self) {}
 }
 
+/// Market-data input source driving [`EmaCrossStrategy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmaPriceSource {
+    /// Drive EMA updates from top-of-book quote midpoints (default, backward compatible).
+    #[default]
+    QuoteMid,
+    /// Drive EMA updates strictly from closed K-line bar close prices, ignoring quote ticks.
+    BarClose,
+}
+
 /// Version 1 parameter schema for [`EmaCrossStrategy`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +170,8 @@ pub struct EmaCrossParameters {
     pub fast_period: usize,
     pub slow_period: usize,
     pub trade_size: String,
+    #[serde(default)]
+    pub price_source: EmaPriceSource,
 }
 
 impl EmaCrossParameters {
@@ -214,20 +246,33 @@ impl EmaState {
     fn value(&self) -> f64 {
         self.value.unwrap_or(0.0)
     }
+}
 
-    fn reset(&mut self) {
-        self.count = 0;
-        self.value = None;
+#[derive(Clone, Debug)]
+struct InstrumentEmaState {
+    fast_ema: EmaState,
+    slow_ema: EmaState,
+    prev_fast_above: Option<bool>,
+}
+
+impl InstrumentEmaState {
+    fn new(fast_period: usize, slow_period: usize) -> Self {
+        Self {
+            fast_ema: EmaState::new(fast_period),
+            slow_ema: EmaState::new(slow_period),
+            prev_fast_above: None,
+        }
     }
 }
 
 /// Deterministic dual-EMA crossover strategy shared identically across Backtest and Paper.
+///
+/// Tracks independent per-instrument indicator states so multi-instrument runs never mix prices
+/// across symbols.
 #[derive(Clone, Debug)]
 pub struct EmaCrossStrategy {
     params: EmaCrossParameters,
-    fast_ema: EmaState,
-    slow_ema: EmaState,
-    prev_fast_above: Option<bool>,
+    states: BTreeMap<InstrumentId, InstrumentEmaState>,
     configured_for: Option<mountainsea_core::RunId>,
 }
 
@@ -237,6 +282,7 @@ impl Default for EmaCrossStrategy {
             fast_period: 5,
             slow_period: 15,
             trade_size: "0.010".into(),
+            price_source: EmaPriceSource::QuoteMid,
         })
         .expect("default EmaCrossParameters must be valid")
     }
@@ -248,13 +294,9 @@ impl EmaCrossStrategy {
             EmaCrossParameters::parse_and_validate(&serde_json::to_value(&params).map_err(
                 |_| StrategyError::InvalidParameters("failed to encode parameters".into()),
             )?)?;
-        let fast_ema = EmaState::new(validated.fast_period);
-        let slow_ema = EmaState::new(validated.slow_period);
         Ok(Self {
             params: validated,
-            fast_ema,
-            slow_ema,
-            prev_fast_above: None,
+            states: BTreeMap::new(),
             configured_for: None,
         })
     }
@@ -262,6 +304,45 @@ impl EmaCrossStrategy {
     #[must_use]
     pub fn parameters(&self) -> &EmaCrossParameters {
         &self.params
+    }
+
+    fn process_sample(&mut self, instrument_id: &InstrumentId, sample: f64) -> Vec<StrategyIntent> {
+        if !sample.is_finite() || sample <= 0.0 {
+            return Vec::new();
+        }
+        let fast_period = self.params.fast_period;
+        let slow_period = self.params.slow_period;
+        let state = self
+            .states
+            .entry(instrument_id.clone())
+            .or_insert_with(|| InstrumentEmaState::new(fast_period, slow_period));
+
+        state.fast_ema.update(sample);
+        state.slow_ema.update(sample);
+
+        if !state.fast_ema.is_initialized() || !state.slow_ema.is_initialized() {
+            return Vec::new();
+        }
+
+        let fast_above = state.fast_ema.value() > state.slow_ema.value();
+        let mut intents = Vec::new();
+        if let Some(prev) = state.prev_fast_above {
+            if fast_above && !prev {
+                intents.push(StrategyIntent::SubmitMarketOrder {
+                    instrument_id: instrument_id.clone(),
+                    side: OrderSide::Buy,
+                    quantity: self.params.trade_size.clone(),
+                });
+            } else if !fast_above && prev {
+                intents.push(StrategyIntent::SubmitMarketOrder {
+                    instrument_id: instrument_id.clone(),
+                    side: OrderSide::Sell,
+                    quantity: self.params.trade_size.clone(),
+                });
+            }
+        }
+        state.prev_fast_above = Some(fast_above);
+        intents
     }
 }
 
@@ -293,9 +374,7 @@ impl Strategy for EmaCrossStrategy {
             ));
         }
         let validated = EmaCrossParameters::parse_and_validate(&parameters)?;
-        self.fast_ema = EmaState::new(validated.fast_period);
-        self.slow_ema = EmaState::new(validated.slow_period);
-        self.prev_fast_above = None;
+        self.states.clear();
         self.params = validated;
         self.configured_for = Some(run.run_id.clone());
         Ok(())
@@ -308,43 +387,25 @@ impl SignalStrategy for EmaCrossStrategy {
     }
 
     fn on_quote(&mut self, quote: &QuoteSnapshot) -> Vec<StrategyIntent> {
+        if self.params.price_source != EmaPriceSource::QuoteMid {
+            return Vec::new();
+        }
         if !quote.bid.is_finite() || !quote.ask.is_finite() || quote.bid <= 0.0 || quote.ask <= 0.0
         {
             return Vec::new();
         }
-        let midpoint = quote.midpoint();
-        self.fast_ema.update(midpoint);
-        self.slow_ema.update(midpoint);
+        self.process_sample(&quote.instrument_id, quote.midpoint())
+    }
 
-        if !self.fast_ema.is_initialized() || !self.slow_ema.is_initialized() {
+    fn on_bar(&mut self, bar: &BarSnapshot) -> Vec<StrategyIntent> {
+        if self.params.price_source != EmaPriceSource::BarClose {
             return Vec::new();
         }
-
-        let fast_above = self.fast_ema.value() > self.slow_ema.value();
-        let mut intents = Vec::new();
-        if let Some(prev) = self.prev_fast_above {
-            if fast_above && !prev {
-                intents.push(StrategyIntent::SubmitMarketOrder {
-                    instrument_id: quote.instrument_id.clone(),
-                    side: OrderSide::Buy,
-                    quantity: self.params.trade_size.clone(),
-                });
-            } else if !fast_above && prev {
-                intents.push(StrategyIntent::SubmitMarketOrder {
-                    instrument_id: quote.instrument_id.clone(),
-                    side: OrderSide::Sell,
-                    quantity: self.params.trade_size.clone(),
-                });
-            }
-        }
-        self.prev_fast_above = Some(fast_above);
-        intents
+        self.process_sample(&bar.instrument_id, bar.close)
     }
 
     fn reset(&mut self) {
-        self.fast_ema.reset();
-        self.slow_ema.reset();
-        self.prev_fast_above = None;
+        self.states.clear();
     }
 }
 
@@ -488,5 +549,124 @@ mod ema_cross_tests {
         let mut smoke =
             static_signal_strategy(SMOKE_STRATEGY_KEY, SMOKE_STRATEGY_VERSION, &json!({})).unwrap();
         assert!(smoke.on_quote(&quote(50_000.0, 1_000_000_000)).is_empty());
+        assert!(
+            smoke
+                .on_bar(&BarSnapshot {
+                    instrument_id: InstrumentId("BTCUSDT-PERP.BINANCE".into()),
+                    interval: BarInterval::Minute1,
+                    open: 50_000.0,
+                    high: 50_100.0,
+                    low: 49_900.0,
+                    close: 50_050.0,
+                    volume: 10.0,
+                    ts_event_ns: 60_000_000_000,
+                })
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ema_cross_tracks_multiple_instruments_independently() {
+        let mut strategy = static_signal_strategy(
+            EMA_CROSS_STRATEGY_KEY,
+            EMA_CROSS_STRATEGY_VERSION,
+            &json!({"fast_period": 3, "slow_period": 6, "trade_size": "0.010"}),
+        )
+        .unwrap();
+
+        let btc = InstrumentId("BTCUSDT-PERP.BINANCE".into());
+        let eth = InstrumentId("ETHUSDT-PERP.BINANCE".into());
+
+        let mut btc_sides = Vec::new();
+        let mut eth_sides = Vec::new();
+        for i in 0_u64..30 {
+            let btc_mid = if i < 8 {
+                50_000.0
+            } else if i < 18 {
+                50_000.0 + ((i - 7) as f64) * 50.0
+            } else {
+                50_500.0 - ((i - 17) as f64) * 60.0
+            };
+            // ETH moves strictly downward after warmup: should emit Sell only, never confused by BTC's $50k price.
+            let eth_mid = if i < 8 {
+                2_500.0
+            } else {
+                2_500.0 - ((i - 7) as f64) * 10.0
+            };
+            for (inst, mid, out) in [
+                (&btc, btc_mid, &mut btc_sides),
+                (&eth, eth_mid, &mut eth_sides),
+            ] {
+                let q = QuoteSnapshot {
+                    instrument_id: inst.clone(),
+                    bid: mid - 0.5,
+                    ask: mid + 0.5,
+                    ts_event_ns: (i + 1) * 1_000_000_000,
+                };
+                for intent in strategy.on_quote(&q) {
+                    match intent {
+                        StrategyIntent::SubmitMarketOrder {
+                            instrument_id,
+                            side,
+                            ..
+                        } => {
+                            assert_eq!(&instrument_id, inst);
+                            out.push(side);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(btc_sides, vec![OrderSide::Buy, OrderSide::Sell]);
+        assert!(eth_sides.is_empty());
+    }
+
+    #[test]
+    fn ema_cross_bar_close_mode_reacts_only_to_bars_and_ignores_quotes() {
+        let mut strategy = static_signal_strategy(
+            EMA_CROSS_STRATEGY_KEY,
+            EMA_CROSS_STRATEGY_VERSION,
+            &json!({
+                "fast_period": 3,
+                "slow_period": 6,
+                "trade_size": "0.010",
+                "price_source": "bar_close"
+            }),
+        )
+        .unwrap();
+
+        let mut closes = vec![50_000.0; 8];
+        for i in 1..=12 {
+            closes.push(50_000.0 + f64::from(i) * 50.0);
+        }
+        for i in 1..=16 {
+            closes.push(50_600.0 - f64::from(i) * 50.0);
+        }
+
+        let mut sides = Vec::new();
+        for (idx, close) in closes.iter().enumerate() {
+            // Interleaved quote ticks must be ignored in bar_close mode.
+            assert!(
+                strategy
+                    .on_quote(&quote(close + 5_000.0, (idx as u64 + 1) * 1_000_000_000))
+                    .is_empty()
+            );
+            let bar = BarSnapshot {
+                instrument_id: InstrumentId("BTCUSDT-PERP.BINANCE".into()),
+                interval: BarInterval::Minute1,
+                open: *close,
+                high: *close + 10.0,
+                low: *close - 10.0,
+                close: *close,
+                volume: 5.0,
+                ts_event_ns: (idx as u64 + 1) * 60_000_000_000,
+            };
+            for intent in strategy.on_bar(&bar) {
+                match intent {
+                    StrategyIntent::SubmitMarketOrder { side, .. } => sides.push(side),
+                }
+            }
+        }
+        assert_eq!(sides, vec![OrderSide::Buy, OrderSide::Sell]);
     }
 }

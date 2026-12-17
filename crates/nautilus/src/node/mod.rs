@@ -143,10 +143,10 @@ pub fn build_paper_clients_with_transport(
             value: "shared signal strategy is unavailable",
         })?;
         let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
-        if total_instruments != 1 {
+        if total_instruments == 0 {
             return Err(BuilderError::Unsupported {
                 path: "clients.data.instruments",
-                value: "shared Paper signal strategies require exactly one instrument in V1",
+                value: "shared Paper signal strategies require at least one instrument",
             });
         }
     }
@@ -225,15 +225,22 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
             &spec.strategy_parameters,
         )
         .map_err(|_| anyhow::anyhow!("shared Paper strategy parameters are invalid"))?;
-        let raw_instrument = spec
+        let instruments = spec
             .data_clients
-            .first()
-            .and_then(|client| client.instruments.first())
-            .ok_or_else(|| anyhow::anyhow!("shared Paper strategy requires an instrument"))?;
-        let _instrument_id: nautilus_model::identifiers::InstrumentId =
-            raw_instrument.0.parse().map_err(|_| {
-                anyhow::anyhow!("invalid canonical instrument ID for shared Paper strategy")
-            })?;
+            .iter()
+            .flat_map(|client| client.instruments.iter())
+            .collect::<Vec<_>>();
+        if instruments.is_empty() {
+            return Err(anyhow::anyhow!(
+                "shared Paper strategy requires at least one instrument"
+            ));
+        }
+        for raw_instrument in instruments {
+            let _instrument_id: nautilus_model::identifiers::InstrumentId =
+                raw_instrument.0.parse().map_err(|_| {
+                    anyhow::anyhow!("invalid canonical instrument ID for shared Paper strategy")
+                })?;
+        }
     }
     Ok(PaperNodeRegistrations {
         builder,

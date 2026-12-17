@@ -54,5 +54,6 @@ fn subscription_order(value: &DataSubscription) -> u8 {
     match value {
         DataSubscription::Quotes => 0,
         DataSubscription::Trades => 1,
+        DataSubscription::Bars(interval) => 2 + interval.sort_order(),
     }
 }

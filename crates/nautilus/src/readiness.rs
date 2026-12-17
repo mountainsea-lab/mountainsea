@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use nautilus_model::{
-    data::{QuoteTick, TradeTick},
+    data::{Bar, QuoteTick, TradeTick},
     identifiers::InstrumentId,
 };
 use tokio::sync::watch;
@@ -377,6 +377,10 @@ impl StrategyReadinessReporter {
 
     pub fn on_trade(&self, trade: &TradeTick) {
         self.record_market_data(&trade.instrument_id);
+    }
+
+    pub fn on_bar(&self, bar: &Bar) {
+        self.record_market_data(&bar.bar_type.instrument_id());
     }
 
     pub fn on_callback_failure(&self, failure: ReadinessFailure) {
