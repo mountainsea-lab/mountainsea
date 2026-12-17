@@ -101,6 +101,14 @@ fn paper_execution_builds_only_sandbox_and_uses_explicit_account_defaults() {
         nautilus_model::enums::AccountType::Margin
     );
     assert_eq!(config.starting_balances.len(), 1);
+    assert_eq!(
+        config.starting_balances[0].currency,
+        nautilus_model::types::Currency::USDT()
+    );
+    assert_eq!(
+        config.base_currency,
+        Some(nautilus_model::types::Currency::USDT())
+    );
     assert!(config.fee_model.is_some());
     assert!(!config.frozen_account);
     assert!(config.trade_execution);

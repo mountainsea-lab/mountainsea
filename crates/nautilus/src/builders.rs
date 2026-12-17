@@ -346,12 +346,12 @@ pub fn build_paper_execution_client(
     // AccountBinding is a logical reference. The reviewed V1 binding maps explicitly to a stable
     // Sandbox account ID; it is never parsed as a Nautilus AccountId or treated as a credential.
     let account_id = AccountId::from("BINANCE-PAPER");
-    let usd = Currency::USD();
+    let usdt = Currency::USDT();
     let config = SandboxExecutionClientConfig {
         account_id,
         venue: NautilusVenue::new("BINANCE"),
-        starting_balances: vec![Money::new(10_000.0, usd)],
-        base_currency: Some(usd),
+        starting_balances: vec![Money::new(10_000.0, usdt)],
+        base_currency: Some(usdt),
         oms_type: OmsType::Netting,
         account_type: AccountType::Margin,
         default_leverage: Decimal::ONE,
