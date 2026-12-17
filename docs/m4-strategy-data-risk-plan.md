@@ -1,6 +1,6 @@
 # M4 开发任务规划：策略、数据与风控产品化
 
-> 状态：M4.1、M4.2 已完成并验证通过（M4.2 基于 `nautilus_trader` v0.70.0 源码调研落地原生 Nautilus `Strategy` 模块化宿主与 `MountainSeaRuntimeObserver` 观测底座）；下一步待推进 M4.3。
+> 状态：M4.1、M4.2、M4.3 已完成并验证通过（M4.3 落地零改上游的 MessageBus 统一硬风控拦截器 `PlatformRiskGuard`、原生/共享策略统一运行期控制命令 `Pause`/`Resume`/`CancelOpenOrders`/`FlattenPositions` 及 HTTP/CLI/Worker 全链路闭环）；下一步待推进 M4.4。
 > 创建日期：2026-12-17
 > 架构依据：[trading-platform-architecture.md](trading-platform-architecture.md)
 > 硬红线（全程不可破坏）：
@@ -107,28 +107,28 @@ flowchart LR
     - `allowed_sides`（`both` / `long_only` / `short_only`）
   - 保持纯领域无 I/O，并将 `RiskLimitsSpec` 纳入 `spec_hash`。
 - `crates/nautilus`
-  - 新增 `PlatformRiskGuard`（纯确定性状态机，在 `NautilusSharedStrategy` 意图出口统一拦截，Backtest 与 Paper 同口径执行）：
-    - 拒绝超额/超频/禁向开仓并记录结构化风控拒绝原因（写入 `orders.jsonl` / 审计）；
-    - 触及 `max_daily_loss_usdt` 自动触发 **Kill Switch（软熔断）**：禁止一切新开仓，仅放行 `reduce_only` 平仓与撤单。
-  - 在 `PaperNodeCoordinator` / `NautilusSharedStrategy` 中接入线程安全控制通道，支持运行期命令：
-    - `PauseStrategy`（暂停策略新意图，保留行情连接与观测）
-    - `ResumeStrategy`（恢复策略意图；若已触发日亏硬熔断，须显式复位或开新 generation）
+  - 新增 `risk_guard.rs`：`PlatformRiskGuard`（纯确定性硬风控状态机）与零改上游的 MessageBus 拦截器（挂接公开端点 `MessagingSwitchboard::risk_engine_queue_execute()`，Backtest 与 Paper 同口径执行，同时统一覆盖原生自定义 Nautilus 策略与历史 `NautilusSharedStrategy`）：
+    - 计入 `Portfolio` 净持仓及 `Cache` 同向在途/挂单剩余量（`orders_open` / `orders_inflight` / `orders_active_local`，排除已拒单），拦截超额、超频、禁向开仓并通过重入安全路径（Live 经 `try_get_exec_event_sender()`、Backtest 经 `exec_engine_process()`）回派结构化 `OrderDenied`（`platform_risk:*`）写入 `orders.jsonl` 与观测快照；
+    - 触及 `max_daily_loss_usdt` 自动触发 **Kill Switch（软熔断）**：禁止一切新开仓，仅无条件放行 `reduce_only` 平仓与撤单，且锁定 `ResumeStrategy` 直至开启新 generation。
+  - 在 `LiveNodeStrategyRegistrar::register_strategy<T>` 捕获具体类型 `T` 的 `cancel_all_orders` 与 `close_all_positions(..., reduce_only = Some(true))` 动作闭包，结合 `RuntimeControlHandle` 与 `Clock` 100ms 周期定时器，在 `MountainSeaRuntimeObserver` 与 `NautilusSharedStrategy` 统一支持运行期命令：
+    - `PauseStrategy`（暂停策略新开仓意图，保留行情连接与观测，放行 `reduce_only` 平仓）
+    - `ResumeStrategy`（恢复策略意图；若已触发日亏硬熔断则拒绝恢复并提示开启新 generation）
     - `CancelOpenOrders`（撤销全部未完结挂单）
     - `FlattenPositions`（对所有非零持仓提交 `reduce_only` 市价平仓单，独立于 `StopRun`）
-- `crates/control` / `crates/worker` / `crates/cli`
-  - `wire.rs` / `service.rs` / `http.rs`：扩展 `WorkerCommandV1`（全量带 `generation` fencing + `idempotency_key` + 只追加审计），暴露 HTTP 路由：
+- `crates/control` / `crates/trading` / `crates/worker` / `crates/cli`
+  - `wire.rs` / `service.rs` / `telemetry.rs` / `http.rs`：扩展 `WorkerCommandV1`（全量带 `generation` fencing + `idempotency_key` + 只追加审计），扩展 `ControlTelemetrySummary`（`strategy_paused` / `risk_kill_switch_tripped` / `risk_denials`），暴露 HTTP 路由：
     - `POST /v1/runs/{id}/pause`
     - `POST /v1/runs/{id}/resume`
     - `POST /v1/runs/{id}/cancel-orders`
     - `POST /v1/runs/{id}/flatten`
-  - `trading-worker control-run`：轮询并执行上述运行期控制命令，回写 ACK 与审计事件；
-  - `cli control`：新增 `pause`、`resume`、`cancel-orders`、`flatten` 子命令。
+  - `trading-worker control-run`：通过 `PaperControlHooks::on_runtime_control_tick` 轮询并派发上述运行期控制命令，执行后回写 ACK、风险状态观测与只追加审计事件；
+  - `cli control`：新增 `pause`、`resume`、`cancel-orders`、`flatten` 子命令并在 `status`/`telemetry` 展示风控状态行。
 
 **验收标准**：
-- [ ] `PlatformRiskGuard` 单测：覆盖单笔名义额、净敞口、下单频控、允许方向、`reduce_only` 豁免及日亏熔断；
-- [ ] `mountainsea-control` HTTP/Service 测试：覆盖 4 个新命令的幂等重放、`409 stale_generation` 拒绝与审计记录；
-- [ ] 离线 Sandbox 集成测试：完整验证 `Running -> Pause（忽略新信号）-> CancelOpenOrders -> FlattenPositions（净仓归零）-> Resume -> Stop（exit_code=0）`；
-- [ ] 本地代理 Paper 实测通过上述 HTTP/CLI 运行期命令。
+- [x] `PlatformRiskGuard` 单测与原生 Backtest 集成测试：覆盖单笔名义额、净敞口（含同向在途订单）、滚动 60s 下单频控、允许方向、`reduce_only` 无条件豁免及日亏熔断与恢复锁定；
+- [x] `mountainsea-control` HTTP/Service 与 `mountainsea-cli` 测试：覆盖 4 个新命令的幂等重放、`409 stale_generation` 拒绝、outbox 展示与只追加审计记录；
+- [x] 离线 Sandbox 集成测试（`paper_sandbox_runtime_control_pause_cancel_flatten_resume_and_stop`）：完整验证 `Running -> 开仓 -> Pause（拦截新信号）-> CancelOpenOrders -> FlattenPositions（reduce_only 净仓归零）-> Resume（恢复开仓）-> Stop（phase=Stopped）`；
+- [x] 本地代理 Paper 实测（`127.0.0.1:7897` + `mountainsea-control-api` + `mountainsea-cli` + `mountainsea-trading-worker`，双标的 `native.bar-ema@1.0.0` + `[risk.limits]`）：完整验证实时行情、`POST /pause` 与幂等重放、`strategy_paused=true` 观测、`POST /cancel-orders`、`cli control flatten`、`POST /resume`、`strategy_paused=false` 观测、`409 stale_generation`、`POST /stop` 优雅停机（`exit_code=0`、`finalization_completed=true`）及 4 条 `runtime_control_executed` 审计记录。
 
 ---
 
@@ -193,7 +193,7 @@ flowchart LR
 |---|---|---|---|
 | **M4.1** | 多标的 + Bar K 线数据管线（Backtest/Paper 双端） | MVP v1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.2** | 原生 Nautilus 自定义策略模块（`strategies/`）+ 平台观测宿主底座 + 模板策略 | M4.1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
-| **M4.3** | 平台级硬风控护栏 + `Pause`/`Resume`/`Cancel`/`Flatten` 运行期命令 | M4.2 | ⏳ 待启动 |
+| **M4.3** | 平台级硬风控护栏 + `Pause`/`Resume`/`Cancel`/`Flatten` 运行期命令 | M4.2 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.4** | `parquet-catalog` 特性 + `BacktestNode` 分块回测 + `cli catalog` | M4.1 | ⏳ 待启动 |
 | **M4.5** | 完整绩效指标 + 滑点/延迟参数 + 独立 SVG HTML 报告 + 增强 `diff-reports` | M4.2、M4.4 | ⏳ 待启动 |
 
