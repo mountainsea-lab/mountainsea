@@ -14,3 +14,23 @@ mountainsea-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+anyhow = { workspace = true, optional = true }
+log = { version = "0.4", optional = true }
+rust_decimal = { workspace = true, optional = true }
+nautilus-common = { workspace = true, optional = true }
+nautilus-model = { workspace = true, optional = true }
+nautilus-trading = { workspace = true, optional = true }
+
+[features]
+default = []
+# Opt-in native Nautilus Rust strategy authoring surface. Default features remain zero-Nautilus
+# so control-plane and static CLI validation never depend on Nautilus crates.
+nautilus = [
+  "dep:anyhow",
+  "dep:log",
+  "dep:rust_decimal",
+  "dep:nautilus-common",
+  "dep:nautilus-model",
+  "dep:nautilus-trading",
+]

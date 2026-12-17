@@ -1,0 +1,38 @@
+# Example multi-instrument native Nautilus strategy (`native.bar-ema@1.0.0`) Paper/Sandbox config.
+# Subscribes to public quotes (for Sandbox L1 pricing & immediate readiness) and 1m closed klines
+# across BTCUSDT-PERP.BINANCE and ETHUSDT-PERP.BINANCE.
+# Uses Nautilus Sandbox simulated execution only (no credentials, no live exchange orders).
+
+schema_version = 1
+run_id = "example-multi-paper-native-bar"
+trading_profile = "paper"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+reduce_only_exit = true
+close_on_stop = true
+
+[[clients.data]]
+id = "binance-usdm-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "bars:1m"]
+
+[clients.execution]
+id = "binance-paper-sim"
+mode = "sandbox"
+venue = "binance"
+product = "usd_m"
+account_binding = "paper:btc"
+
+[risk]
+profile = "paper-conservative"

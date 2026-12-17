@@ -160,3 +160,54 @@ fn paper_assembler_accepts_multi_instrument_and_bar_subscriptions() {
     assert_eq!(registrations.data_client_ids(), ["binance-md"]);
     assert!(!registrations.is_built());
 }
+
+#[test]
+fn paper_assembler_accepts_native_bar_ema_strategy_and_requires_bar_subscription() {
+    let mut spec = paper_spec();
+    spec.strategy = StrategyRef {
+        key: "native.bar-ema".into(),
+        version: "1.0.0".into(),
+    };
+    spec.strategy_parameters = serde_json::json!({
+        "fast_period": 5,
+        "slow_period": 15,
+        "trade_size": "0.010",
+        "reduce_only_exit": true,
+        "close_on_stop": true
+    });
+    spec.data_clients[0].instruments = vec![
+        InstrumentId("BTCUSDT-PERP.BINANCE".into()),
+        InstrumentId("ETHUSDT-PERP.BINANCE".into()),
+    ];
+    spec.data_clients[0].subscriptions = vec![
+        DataSubscription::Quotes,
+        DataSubscription::Bars(mountainsea_core::BarInterval::Minute1),
+    ];
+
+    let plan = build_paper_clients(&spec).unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.strategy_key(), "native.bar-ema");
+    assert_eq!(registrations.strategy_version(), "1.0.0");
+    assert!(!registrations.is_built());
+
+    // Missing bars:* subscription must be rejected statically at assembly time.
+    let mut quotes_only = spec.clone();
+    quotes_only.data_clients[0].subscriptions = vec![DataSubscription::Quotes];
+    let quotes_only_plan = build_paper_clients(&quotes_only).unwrap();
+    assert!(assemble_paper_node(quotes_only_plan).is_err());
+
+    // Invalid native strategy parameters must be rejected in build_paper_clients.
+    let mut bad_params = spec;
+    bad_params.strategy_parameters = serde_json::json!({
+        "fast_period": 20,
+        "slow_period": 10,
+        "trade_size": "0.010"
+    });
+    assert!(matches!(
+        build_paper_clients(&bad_params),
+        Err(BuilderError::Unsupported {
+            path: "strategy.parameters",
+            ..
+        })
+    ));
+}

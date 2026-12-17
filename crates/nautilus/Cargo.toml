@@ -34,8 +34,8 @@ default = []
 # This controls MountainSea's Binance data builder. The upstream Binance adapter crate
 # currently includes both data and execution implementations and has no data-only feature.
 binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
-paper-live-node = ["dep:async-trait", "dep:nautilus-live", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]
-backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-trading", "dep:mountainsea-strategy", "dep:serde_json", "dep:log"]
+paper-live-node = ["dep:async-trait", "dep:nautilus-live", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]
+backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:log"]
 
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }

@@ -332,12 +332,21 @@ fn diff_stat_maps(
 pub fn validate_backtest_spec(spec: &BacktestRunSpec) -> Result<(), BacktestOrchestrationError> {
     validate_backtest_static(spec)
         .map_err(|err| BacktestOrchestrationError::InvalidSpec(err.to_string()))?;
-    let _ = static_signal_strategy(
-        &spec.strategy.key,
-        &spec.strategy.version,
-        &spec.strategy_parameters,
-    )
-    .map_err(|err| BacktestOrchestrationError::UnsupportedStrategy(err.to_string()))?;
+    if mountainsea_strategy::is_native_strategy(&spec.strategy.key, &spec.strategy.version) {
+        mountainsea_strategy::validate_native_strategy_parameters(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            &spec.strategy_parameters,
+        )
+        .map_err(|err| BacktestOrchestrationError::UnsupportedStrategy(err.to_string()))?;
+    } else {
+        let _ = static_signal_strategy(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            &spec.strategy_parameters,
+        )
+        .map_err(|err| BacktestOrchestrationError::UnsupportedStrategy(err.to_string()))?;
+    }
     Ok(())
 }
 
@@ -537,6 +546,24 @@ profile = "backtest-default"
                 .unwrap();
         assert!(matches!(
             validate_backtest_spec(&unknown_strat),
+            Err(BacktestOrchestrationError::UnsupportedStrategy(_))
+        ));
+
+        let native_toml = SAMPLE_TOML
+            .replace("trend.ema-cross", "native.bar-ema")
+            .replace(
+                "trade_size = \"0.010\"",
+                "trade_size = \"0.010\"\nreduce_only_exit = true",
+            );
+        let valid_native = parse_backtest_run_file_safe(&native_toml).unwrap();
+        assert_eq!(validate_backtest_spec(&valid_native), Ok(()));
+
+        let bad_native = parse_backtest_run_file_safe(
+            &native_toml.replace("fast_period = 5", "fast_period = 20"),
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_backtest_spec(&bad_native),
             Err(BacktestOrchestrationError::UnsupportedStrategy(_))
         ));
     }

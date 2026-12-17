@@ -10,6 +10,8 @@ mod capabilities;
 mod node;
 #[cfg(feature = "paper-live-node")]
 mod observed_client;
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+mod observer;
 #[cfg(feature = "paper-live-node")]
 mod readiness;
 #[cfg(feature = "paper-live-node")]
@@ -44,6 +46,8 @@ pub use node::{
 pub use observed_client::{
     DataConnectionObserver, DataConnectionOutcome, ObservedDataClientFactory,
 };
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+pub use observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID, OBSERVER_STRATEGY_ID};
 #[cfg(feature = "paper-live-node")]
 pub use readiness::{
     PaperObservation, PaperPhase, PaperReadiness, PaperReadinessHandle, ReadinessError,
@@ -51,9 +55,9 @@ pub use readiness::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use runtime::{
-    PaperControlHooks, PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ReadyCallback,
-    ShutdownConfig, StopCallback, StopPollCallback, TelemetryCallback, run_paper_node,
-    run_paper_node_with_hooks,
+    LiveNodeStrategyRegistrar, PaperControlHooks, PaperNodeCoordinator, PaperRunOutcome,
+    PaperShutdownHandle, ReadyCallback, ShutdownConfig, StopCallback, StopPollCallback,
+    TelemetryCallback, run_paper_node, run_paper_node_with_hooks,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
 pub use shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};

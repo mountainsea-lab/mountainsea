@@ -24,13 +24,15 @@ use mountainsea_core::{
     Venue as DomainVenue,
 };
 use mountainsea_nautilus::{
-    DataConnectionObserver, NautilusSharedStrategy, ObservedDataClientFactory,
-    PaperNodeCoordinator, PaperPhase, PaperRunOutcome, PaperTelemetrySink, SharedStrategyMetrics,
-    ShutdownConfig, build_backtest_instrument, run_backtest_with_bars, run_backtest_with_quotes,
+    DataConnectionObserver, LiveNodeStrategyRegistrar, MountainSeaRuntimeObserver,
+    NATIVE_STRATEGY_ID, NautilusSharedStrategy, ObservedDataClientFactory, PaperNodeCoordinator,
+    PaperPhase, PaperRunOutcome, PaperTelemetrySink, SharedStrategyMetrics, ShutdownConfig,
+    build_backtest_instrument, run_backtest_with_bars, run_backtest_with_quotes,
     to_nautilus_bar_type,
 };
 use mountainsea_strategy::{
-    EMA_CROSS_STRATEGY_KEY, EMA_CROSS_STRATEGY_VERSION, OrderSide as DomainOrderSide,
+    EMA_CROSS_STRATEGY_KEY, EMA_CROSS_STRATEGY_VERSION, NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION,
+    NativeStrategyLaunchContext, OrderSide as DomainOrderSide, register_native_strategy,
     static_signal_strategy,
 };
 use nautilus_common::{
@@ -690,4 +692,295 @@ async fn shared_ema_cross_bar_strategy_matches_between_backtest_engine_and_paper
     );
     assert!(delta.snapshot.last_bar_close.is_some());
     assert_eq!(delta.new_fills.len(), backtest_first.fills_observed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_bar_ema_strategy_matches_between_backtest_engine_and_paper_sandbox() {
+    let _guard = LIVE_NODE_LOCK.lock().await;
+    let mut spec = parity_spec();
+    spec.run_id = RunId("parity-native-bar-ema".into());
+    spec.strategy = StrategyRef {
+        key: NATIVE_BAR_EMA_KEY.into(),
+        version: NATIVE_BAR_EMA_VERSION.into(),
+    };
+    spec.strategy_parameters = json!({
+        "fast_period": 3,
+        "slow_period": 6,
+        "trade_size": "0.010",
+        "reduce_only_exit": true,
+        "close_on_stop": false
+    });
+    spec.data = BacktestDataSourceSpec {
+        format: BacktestDataFormat::BarCsv,
+        path: "in-memory-native-bars".into(),
+        bar_interval: Some(BarInterval::Minute1),
+    };
+
+    let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let bar_type = to_nautilus_bar_type(instrument_id, BarInterval::Minute1);
+    let base_ts: u64 = 1_735_689_600_000_000_000;
+    let step_ns: u64 = 60_000_000_000;
+    let mut closes = vec![50_000.0; 8];
+    for i in 1..=14 {
+        closes.push(50_000.0 + f64::from(i) * 80.0);
+    }
+    for i in 1..=18 {
+        closes.push(51_120.0 - f64::from(i) * 80.0);
+    }
+    let bars: Vec<Bar> = closes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, close)| {
+            let ts = UnixNanos::from(base_ts + (idx as u64) * step_ns);
+            Bar::new(
+                bar_type,
+                Price::from(format!("{close:.2}").as_str()),
+                Price::from(format!("{:.2}", close + 15.0).as_str()),
+                Price::from(format!("{:.2}", close - 15.0).as_str()),
+                Price::from(format!("{close:.2}").as_str()),
+                Quantity::from("10.000"),
+                ts,
+                ts,
+            )
+        })
+        .collect();
+
+    // 1. Run native.bar-ema@1.0.0 in BacktestEngine
+    let backtest_first = run_backtest_with_bars(&spec, bars.clone()).unwrap();
+    let backtest_second = run_backtest_with_bars(&spec, bars.clone()).unwrap();
+    assert_eq!(backtest_first.bars_processed, 40);
+    assert_eq!(backtest_first.quotes_processed, 0);
+    assert_eq!(backtest_first.total_orders, 3);
+    assert_eq!(backtest_first.fills_observed, 3);
+    assert_eq!(
+        backtest_first.canonical_result_digest,
+        backtest_second.canonical_result_digest
+    );
+    assert_eq!(
+        backtest_first.filled_sides,
+        vec![
+            DomainOrderSide::Buy,
+            DomainOrderSide::Sell,
+            DomainOrderSide::Sell
+        ]
+    );
+
+    // 2. Run the exact same native Nautilus strategy in Hosted LiveNode + Sandbox + Observer
+    let fixture_state = Arc::new(ParityFixtureState::default());
+    let data_observer = DataConnectionObserver::new(["PARITY-NATIVE-MD".to_owned()]);
+    let factory = ObservedDataClientFactory::wrap(
+        Box::new(ParityFixtureFactory(Arc::clone(&fixture_state))),
+        data_observer.clone(),
+    );
+    let builder = LiveNode::builder(
+        TraderId::from("MOUNTAINSEA-NATIVE-PARITY"),
+        Environment::Live,
+    )
+    .unwrap()
+    .with_reconciliation(false)
+    .with_timeout_connection_secs(2)
+    .with_timeout_disconnection_secs(2)
+    .with_delay_post_stop_secs(0)
+    .add_data_client(
+        Some("PARITY-NATIVE-MD".into()),
+        Box::new(factory),
+        Box::new(ParityFixtureConfig),
+    )
+    .unwrap();
+
+    let sandbox_config = SandboxExecutionClientConfig {
+        venue: Venue::from("BINANCE"),
+        starting_balances: vec![Money::new(10_000.0, Currency::USDT())],
+        base_currency: Some(Currency::USDT()),
+        oms_type: nautilus_model::enums::OmsType::Netting,
+        account_type: nautilus_model::enums::AccountType::Margin,
+        default_leverage: Decimal::ONE,
+        leverages: Default::default(),
+        book_type: nautilus_model::enums::BookType::L1_MBP,
+        frozen_account: false,
+        bar_execution: true,
+        trade_execution: false,
+        reject_stop_orders: true,
+        support_gtd_orders: true,
+        support_contingent_orders: true,
+        use_position_ids: true,
+        use_random_ids: false,
+        use_reduce_only: true,
+        fill_model: Some(FillModelAny::Default(DefaultFillModel::default())),
+        fee_model: Some(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(
+            Decimal::new(2, 4),
+            Decimal::new(5, 4),
+        ))),
+        ..Default::default()
+    };
+    let builder = builder
+        .add_simulated_exec_client(
+            Some("PARITY-NATIVE-SANDBOX".into()),
+            Box::new(SandboxExecutionClientFactory::new()),
+            Box::new(sandbox_config),
+        )
+        .unwrap();
+
+    let paper_metrics = Arc::new(SharedStrategyMetrics::default());
+    let metrics_for_observer = Arc::clone(&paper_metrics);
+    let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
+    let strategy_key = spec.strategy.key.clone();
+    let strategy_version = spec.strategy.version.clone();
+    let strategy_parameters = spec.strategy_parameters.clone();
+
+    let coordinator = PaperNodeCoordinator::build_hosted(
+        builder,
+        data_observer,
+        vec!["PARITY-NATIVE-MD".into()],
+        vec!["BTCUSDT-PERP.BINANCE".into()],
+        ShutdownConfig {
+            stop_deadline: Duration::from_secs(5),
+            finalization_grace: Duration::from_secs(2),
+        },
+        move |node, reporter| {
+            let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
+            let client_id = ClientId::from("PARITY-NATIVE-MD");
+            let subscriptions = vec![DataSubscription::Bars(BarInterval::Minute1)];
+
+            let observer = MountainSeaRuntimeObserver::new(
+                native_strategy_id,
+                vec![instrument_id],
+                subscriptions.clone(),
+                Some(client_id),
+                metrics_for_observer,
+            )
+            .with_readiness(reporter)
+            .with_telemetry(telemetry_sink);
+            node.add_strategy(observer)?;
+
+            let ctx = NativeStrategyLaunchContext {
+                strategy_id: native_strategy_id,
+                client_id: Some(client_id),
+                instruments: vec![instrument_id],
+                subscriptions,
+                bar_types: vec![bar_type],
+                parameters: strategy_parameters,
+            };
+            let mut registrar = LiveNodeStrategyRegistrar(node);
+            let registered =
+                register_native_strategy(&strategy_key, &strategy_version, ctx, &mut registrar)?;
+            assert!(registered);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let readiness = coordinator.readiness();
+    let shutdown = coordinator.shutdown_handle();
+    let run_fut = coordinator.run();
+    let instrument = build_backtest_instrument(&spec.instrument).unwrap();
+
+    let metrics_for_driver = Arc::clone(&paper_metrics);
+    let expected_fills = backtest_first.fills_observed;
+    let driver = async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !fixture_state.subscribed.load(Ordering::SeqCst) {
+            tokio::select! {
+                () = fixture_state.subscribed_notify.notified() => {}
+                () = tokio::time::sleep_until(deadline) => panic!("timed out waiting for native bar subscription"),
+            }
+        }
+        let sender = fixture_state
+            .sender
+            .get()
+            .expect("data sender must exist after connect");
+        sender
+            .send(DataEvent::Data(Data::Instrument(Box::new(instrument))))
+            .unwrap();
+        for bar in bars {
+            sender.send(DataEvent::Data(Data::Bar(bar))).unwrap();
+        }
+
+        let ready_report = tokio::time::timeout(
+            Duration::from_secs(5),
+            readiness.wait_for_ready_or_terminal(),
+        )
+        .await
+        .expect("readiness wait timed out");
+        assert_eq!(ready_report.phase, PaperPhase::Ready);
+
+        let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while metrics_for_driver.fills_observed() < expected_fills {
+            assert!(
+                tokio::time::Instant::now() < fill_deadline,
+                "timed out waiting for native Sandbox bar fills; got {} expected {}",
+                metrics_for_driver.fills_observed(),
+                expected_fills
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        shutdown.request_stop();
+    };
+
+    let (outcome, ()) = tokio::join!(run_fut, driver);
+    assert!(
+        matches!(outcome, PaperRunOutcome::Stopped { .. }),
+        "expected clean Paper stop, got {outcome:?}"
+    );
+    assert_eq!(paper_metrics.bars_received(), backtest_first.bars_processed);
+    assert_eq!(
+        paper_metrics.orders_submitted(),
+        backtest_first.total_orders
+    );
+    assert_eq!(
+        paper_metrics.fills_observed(),
+        backtest_first.fills_observed
+    );
+    assert_eq!(paper_metrics.filled_sides(), backtest_first.filled_sides);
+
+    let delta = telemetry_handle.drain_delta();
+    assert!(delta.changed);
+    assert_eq!(
+        delta.snapshot.bars_received,
+        backtest_first.bars_processed as u64
+    );
+    assert_eq!(
+        delta.snapshot.orders_submitted,
+        backtest_first.total_orders as u64
+    );
+    assert_eq!(
+        delta.snapshot.fills_observed,
+        backtest_first.fills_observed as u64
+    );
+    assert!(delta.snapshot.last_bar_close.is_some());
+    assert_eq!(delta.new_fills.len(), backtest_first.fills_observed);
+    assert_eq!(
+        delta
+            .new_orders
+            .iter()
+            .filter(|o| o.status == "submitted")
+            .count(),
+        backtest_first.total_orders
+    );
+    assert_eq!(
+        delta
+            .new_orders
+            .iter()
+            .filter(|o| o.status == "filled")
+            .count(),
+        backtest_first.fills_observed
+    );
+    let account = delta
+        .snapshot
+        .account
+        .expect("Paper account snapshot must be captured by observer");
+    assert_eq!(account.venue, "BINANCE");
+    assert!(account.equity.contains_key("USDT"));
+    assert_eq!(delta.snapshot.positions.len(), 1);
+    assert_eq!(
+        delta.snapshot.positions[0].instrument_id,
+        "BTCUSDT-PERP.BINANCE"
+    );
+    assert_eq!(
+        delta.snapshot.positions[0]
+            .net_position
+            .parse::<Decimal>()
+            .unwrap(),
+        Decimal::new(-1, 2)
+    );
 }

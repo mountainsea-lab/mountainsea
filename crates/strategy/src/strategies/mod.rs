@@ -1,0 +1,79 @@
+//! Custom native Nautilus strategy modules and central static registry.
+//!
+//! To add a new custom strategy:
+//! 1. Create `crates/strategy/src/strategies/<my_strategy>.rs` containing:
+//!    - Always-compiled parameter schema & validation struct (zero Nautilus dependencies).
+//!    - `#[cfg(feature = "nautilus")]` native Nautilus `Strategy` + `DataActor` struct using
+//!      `nautilus_strategy!`.
+//! 2. Register its metadata entry in [`is_native_strategy`] / [`static_native_strategy`]
+//!    and its concrete Nautilus constructor in [`register_native_strategy`].
+
+pub mod native_bar_ema;
+
+pub use native_bar_ema::{
+    NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION, NativeBarEmaParameters, NativeBarEmaSpec,
+};
+
+#[cfg(feature = "nautilus")]
+pub use native_bar_ema::NativeBarEmaStrategy;
+
+use serde_json::Value;
+
+use crate::{Strategy, StrategyError};
+
+#[cfg(feature = "nautilus")]
+use crate::native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
+
+/// Returns `true` when `(key, version)` identifies a statically registered native Nautilus
+/// custom strategy under [`crate::strategies`].
+#[must_use]
+pub fn is_native_strategy(key: &str, version: &str) -> bool {
+    matches!((key, version), (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION))
+}
+
+/// Resolves the zero-Nautilus metadata/validation wrapper for a native custom strategy.
+pub fn static_native_strategy(
+    key: &str,
+    version: &str,
+) -> Result<Box<dyn Strategy>, StrategyError> {
+    match (key, version) {
+        (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION) => Ok(Box::<NativeBarEmaSpec>::default()),
+        _ => Err(StrategyError::IncompatibleRun(
+            "native strategy key or version is not statically registered".into(),
+        )),
+    }
+}
+
+/// Validates parameters for a registered native custom strategy without requiring Nautilus types.
+pub fn validate_native_strategy_parameters(
+    key: &str,
+    version: &str,
+    parameters: &Value,
+) -> Result<(), StrategyError> {
+    let spec = static_native_strategy(key, version)?;
+    spec.validate_parameters(parameters)
+}
+
+/// Instantiates a concrete native Nautilus strategy and registers it directly into `registrar`
+/// (`LiveNode` or `BacktestEngine`).
+///
+/// Returns `Ok(true)` if a native strategy was matched and registered, or `Ok(false)` if
+/// `(key, version)` is not a native strategy.
+#[cfg(feature = "nautilus")]
+pub fn register_native_strategy<R: NativeStrategyRegistrar>(
+    key: &str,
+    version: &str,
+    ctx: NativeStrategyLaunchContext,
+    registrar: &mut R,
+) -> Result<bool, StrategyError> {
+    match (key, version) {
+        (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION) => {
+            let strategy = NativeBarEmaStrategy::from_launch_context(ctx)?;
+            registrar
+                .register_strategy(strategy)
+                .map_err(|err| StrategyError::IncompatibleRun(err.to_string()))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}

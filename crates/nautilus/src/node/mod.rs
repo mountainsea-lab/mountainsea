@@ -133,20 +133,32 @@ pub fn build_paper_clients_with_transport(
             value: "strategy parameters or profile are incompatible",
         })?;
     if spec.strategy.key != mountainsea_strategy::SMOKE_STRATEGY_KEY {
-        let _ = mountainsea_strategy::static_signal_strategy(
-            &spec.strategy.key,
-            &spec.strategy.version,
-            &spec.strategy_parameters,
-        )
-        .map_err(|_| BuilderError::Unsupported {
-            path: "strategy",
-            value: "shared signal strategy is unavailable",
-        })?;
+        if mountainsea_strategy::is_native_strategy(&spec.strategy.key, &spec.strategy.version) {
+            mountainsea_strategy::validate_native_strategy_parameters(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                &spec.strategy_parameters,
+            )
+            .map_err(|_| BuilderError::Unsupported {
+                path: "strategy.parameters",
+                value: "native strategy parameters are invalid",
+            })?;
+        } else {
+            let _ = mountainsea_strategy::static_signal_strategy(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                &spec.strategy_parameters,
+            )
+            .map_err(|_| BuilderError::Unsupported {
+                path: "strategy",
+                value: "shared signal strategy is unavailable",
+            })?;
+        }
         let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
         if total_instruments == 0 {
             return Err(BuilderError::Unsupported {
                 path: "clients.data.instruments",
-                value: "shared Paper signal strategies require at least one instrument",
+                value: "Paper strategies require at least one instrument",
             });
         }
     }
@@ -218,6 +230,71 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     if strategy_key == mountainsea_strategy::SMOKE_STRATEGY_KEY {
         let _strategy =
             crate::smoke::NautilusSmokeStrategy::new(StrategyId::from("SMOKE-001"), &spec, None)?;
+    } else if mountainsea_strategy::is_native_strategy(&strategy_key, &strategy_version) {
+        struct DryRunNativeRegistrar;
+        impl mountainsea_strategy::NativeStrategyRegistrar for DryRunNativeRegistrar {
+            fn register_strategy<T>(&mut self, _strategy: T) -> anyhow::Result<()>
+            where
+                T: nautilus_trading::strategy::Strategy
+                    + nautilus_trading::strategy::StrategyNative
+                    + nautilus_common::actor::DataActorNative
+                    + nautilus_common::component::Component
+                    + std::fmt::Debug
+                    + 'static,
+            {
+                Ok(())
+            }
+        }
+
+        let data_client = spec
+            .data_clients
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("native Paper strategy requires a data client"))?;
+        let instruments = data_client
+            .instruments
+            .iter()
+            .map(|raw_instrument| {
+                raw_instrument
+                    .0
+                    .parse::<nautilus_model::identifiers::InstrumentId>()
+                    .map_err(|_| {
+                        anyhow::anyhow!("invalid canonical instrument ID for native Paper strategy")
+                    })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if instruments.is_empty() {
+            return Err(anyhow::anyhow!(
+                "native Paper strategy requires at least one instrument"
+            ));
+        }
+        let mut bar_types = Vec::new();
+        for &instrument_id in &instruments {
+            for subscription in &data_client.subscriptions {
+                if let mountainsea_core::DataSubscription::Bars(interval) = subscription {
+                    bar_types.push(crate::to_nautilus_bar_type(instrument_id, *interval));
+                }
+            }
+        }
+        let ctx = mountainsea_strategy::NativeStrategyLaunchContext {
+            strategy_id: StrategyId::from(crate::NATIVE_STRATEGY_ID),
+            client_id: Some(nautilus_model::identifiers::ClientId::from(
+                data_client.id.0.as_str(),
+            )),
+            instruments,
+            subscriptions: data_client.subscriptions.clone(),
+            bar_types,
+            parameters: spec.strategy_parameters.clone(),
+        };
+        let registered = mountainsea_strategy::register_native_strategy(
+            &strategy_key,
+            &strategy_version,
+            ctx,
+            &mut DryRunNativeRegistrar,
+        )
+        .map_err(|err| anyhow::anyhow!("native Paper strategy validation failed: {err}"))?;
+        if !registered {
+            return Err(anyhow::anyhow!("native Paper strategy is not registered"));
+        }
     } else {
         let _signal = mountainsea_strategy::static_signal_strategy(
             &spec.strategy.key,

@@ -1367,7 +1367,13 @@ dependencies = [
 name = "mountainsea-strategy"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "log",
  "mountainsea-core",
+ "nautilus-common",
+ "nautilus-model",
+ "nautilus-trading",
+ "rust_decimal",
  "serde",
  "serde_json",
  "thiserror",

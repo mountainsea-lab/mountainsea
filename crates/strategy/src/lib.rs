@@ -9,6 +9,19 @@ use mountainsea_core::{BarInterval, InstrumentId, RunSpec, StrategyRef, TradingP
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(feature = "nautilus")]
+pub mod native;
+pub mod strategies;
+
+#[cfg(feature = "nautilus")]
+pub use native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
+pub use strategies::{
+    NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION, NativeBarEmaParameters, NativeBarEmaSpec,
+    is_native_strategy, static_native_strategy, validate_native_strategy_parameters,
+};
+#[cfg(feature = "nautilus")]
+pub use strategies::{NativeBarEmaStrategy, register_native_strategy};
+
 pub const SMOKE_STRATEGY_KEY: &str = "smoke.exec-tester";
 pub const SMOKE_STRATEGY_VERSION: &str = "1.0.0";
 pub const EMA_CROSS_STRATEGY_KEY: &str = "trend.ema-cross";
@@ -194,7 +207,7 @@ impl EmaCrossParameters {
     }
 }
 
-fn validate_positive_quantity_str(raw: &str) -> Result<(), StrategyError> {
+pub(crate) fn validate_positive_quantity_str(raw: &str) -> Result<(), StrategyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| !matches!(b, b'0'..=b'9' | b'.')) {
         return Err(StrategyError::InvalidParameters(
@@ -415,6 +428,7 @@ pub fn static_strategy(key: &str, version: &str) -> Result<Box<dyn Strategy>, St
         (EMA_CROSS_STRATEGY_KEY, EMA_CROSS_STRATEGY_VERSION) => {
             Ok(Box::<EmaCrossStrategy>::default())
         }
+        _ if is_native_strategy(key, version) => static_native_strategy(key, version),
         _ => Err(StrategyError::IncompatibleRun(
             "strategy key or version is not statically registered".into(),
         )),

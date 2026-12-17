@@ -1,14 +1,23 @@
 use std::{future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 
+use mountainsea_core::DataSubscription;
+use mountainsea_strategy::{
+    NativeStrategyLaunchContext, NativeStrategyRegistrar, is_native_strategy,
+    register_native_strategy,
+};
+use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_live::node::{LiveNode, LiveNodeBuilder, NodeRunMode};
 use nautilus_model::identifiers::{
     ClientId as NautilusClientId, InstrumentId as NautilusInstrumentId, StrategyId,
 };
+use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
 use tokio::sync::watch;
 
 use crate::{
     PaperNodeRegistrations,
+    builders::to_nautilus_bar_type,
     observed_client::{DataConnectionObserver, DataConnectionOutcome},
+    observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID},
     readiness::{
         PaperPhase, PaperReadinessHandle, PaperReadinessSink, ReadinessFailure, ReadinessReport,
         StrategyReadinessReporter,
@@ -17,6 +26,24 @@ use crate::{
     smoke::NautilusSmokeStrategy,
     telemetry::{PaperTelemetryHandle, PaperTelemetrySink},
 };
+
+/// Bridges `mountainsea-strategy`'s [`NativeStrategyRegistrar`] trait directly onto a concrete
+/// Nautilus [`LiveNode`].
+pub struct LiveNodeStrategyRegistrar<'a>(pub &'a mut LiveNode);
+
+impl NativeStrategyRegistrar for LiveNodeStrategyRegistrar<'_> {
+    fn register_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: NautilusStrategy
+            + StrategyNative
+            + DataActorNative
+            + Component
+            + std::fmt::Debug
+            + 'static,
+    {
+        self.0.add_strategy(strategy)
+    }
+}
 
 fn run_lifecycle<T, E>(
     build: impl FnOnce() -> Result<T, E>,
@@ -203,6 +230,70 @@ impl PaperNodeCoordinator {
                     )?
                     .with_telemetry(telemetry_sink);
                     node.add_strategy(strategy)
+                } else if is_native_strategy(&run_spec.strategy.key, &run_spec.strategy.version) {
+                    let data_client = run_spec
+                        .data_clients
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("Paper run requires a data client"))?;
+                    let instruments = data_client
+                        .instruments
+                        .iter()
+                        .map(|raw_instrument| {
+                            NautilusInstrumentId::from_str(&raw_instrument.0).map_err(|_| {
+                                anyhow::anyhow!(
+                                    "invalid canonical instrument ID for native Paper strategy"
+                                )
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    if instruments.is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "native Paper strategy requires at least one instrument"
+                        ));
+                    }
+                    let client_id = NautilusClientId::from(data_client.id.0.as_str());
+                    let mut bar_types = Vec::new();
+                    for &instrument_id in &instruments {
+                        for subscription in &data_client.subscriptions {
+                            if let DataSubscription::Bars(interval) = subscription {
+                                bar_types.push(to_nautilus_bar_type(instrument_id, *interval));
+                            }
+                        }
+                    }
+                    let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
+
+                    // Register platform observer BEFORE the native strategy so MessageBus
+                    // order/position listeners are armed before custom `on_start` executes.
+                    let observer = MountainSeaRuntimeObserver::new(
+                        native_strategy_id,
+                        instruments.clone(),
+                        data_client.subscriptions.clone(),
+                        Some(client_id),
+                        Arc::new(SharedStrategyMetrics::default()),
+                    )
+                    .with_readiness(reporter)
+                    .with_telemetry(telemetry_sink);
+                    node.add_strategy(observer)?;
+
+                    let ctx = NativeStrategyLaunchContext {
+                        strategy_id: native_strategy_id,
+                        client_id: Some(client_id),
+                        instruments,
+                        subscriptions: data_client.subscriptions.clone(),
+                        bar_types,
+                        parameters: run_spec.strategy_parameters.clone(),
+                    };
+                    let mut registrar = LiveNodeStrategyRegistrar(node);
+                    let registered = register_native_strategy(
+                        &run_spec.strategy.key,
+                        &run_spec.strategy.version,
+                        ctx,
+                        &mut registrar,
+                    )?;
+                    if !registered {
+                        anyhow::bail!("native Paper strategy is not registered");
+                    }
+                    Ok(())
                 } else {
                     let signal_strategy = mountainsea_strategy::static_signal_strategy(
                         &run_spec.strategy.key,

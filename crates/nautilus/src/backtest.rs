@@ -18,11 +18,16 @@ use mountainsea_core::{
     BacktestOmsType, BacktestRunSpec, DataSubscription, SpecHash, Venue as DomainVenue,
     config::{canonical_backtest_spec_hash, validate_backtest_static},
 };
-use mountainsea_strategy::{OrderSide as DomainOrderSide, static_signal_strategy};
+use mountainsea_strategy::{
+    NativeStrategyLaunchContext, NativeStrategyRegistrar, OrderSide as DomainOrderSide,
+    is_native_strategy, register_native_strategy, static_signal_strategy,
+    validate_native_strategy_parameters,
+};
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
 };
+use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_core::UnixNanos;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
@@ -32,11 +37,13 @@ use nautilus_model::{
     instruments::{CryptoPerpetual, InstrumentAny},
     types::{Currency, Money, Price, Quantity},
 };
+use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::{
     builders::to_nautilus_bar_type,
+    observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID},
     shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics},
 };
 
@@ -94,6 +101,22 @@ struct EngineDisposeGuard(BacktestEngine);
 impl Drop for EngineDisposeGuard {
     fn drop(&mut self) {
         self.0.dispose();
+    }
+}
+
+struct BacktestEngineStrategyRegistrar<'a>(&'a mut BacktestEngine);
+
+impl NativeStrategyRegistrar for BacktestEngineStrategyRegistrar<'_> {
+    fn register_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: NautilusStrategy
+            + StrategyNative
+            + DataActorNative
+            + Component
+            + std::fmt::Debug
+            + 'static,
+    {
+        self.0.add_strategy(strategy)
     }
 }
 
@@ -486,12 +509,25 @@ fn run_backtest_engine_data(
     data: Vec<Data>,
 ) -> Result<BacktestExecutionOutput, BacktestEngineError> {
     let spec_hash = canonical_backtest_spec_hash(spec);
-    let signal_strategy = static_signal_strategy(
-        &spec.strategy.key,
-        &spec.strategy.version,
-        &spec.strategy_parameters,
-    )
-    .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?;
+    let native_mode = is_native_strategy(&spec.strategy.key, &spec.strategy.version);
+    let signal_strategy = if native_mode {
+        validate_native_strategy_parameters(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            &spec.strategy_parameters,
+        )
+        .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?;
+        None
+    } else {
+        Some(
+            static_signal_strategy(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                &spec.strategy_parameters,
+            )
+            .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?,
+        )
+    };
 
     let instrument = build_backtest_instrument(&spec.instrument)?;
     let instrument_id = InstrumentId::from_str(&spec.instrument.id.0).map_err(|_| {
@@ -521,18 +557,64 @@ fn run_backtest_engine_data(
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
     let metrics = Arc::new(SharedStrategyMetrics::default());
-    let strategy = NautilusSharedStrategy::new_multi(
-        StrategyId::from("BACKTEST-001"),
-        vec![instrument_id],
-        subscriptions,
-        None,
-        signal_strategy,
-        Arc::clone(&metrics),
-    );
-    guard
-        .0
-        .add_strategy(strategy)
-        .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+    if native_mode {
+        let mut bar_types = Vec::new();
+        for subscription in &subscriptions {
+            if let DataSubscription::Bars(interval) = subscription {
+                bar_types.push(to_nautilus_bar_type(instrument_id, *interval));
+            }
+        }
+        let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
+
+        // Register observer BEFORE native strategy so order/position MessageBus handlers
+        // are armed before the native strategy starts.
+        let observer = MountainSeaRuntimeObserver::new(
+            native_strategy_id,
+            vec![instrument_id],
+            subscriptions.clone(),
+            None,
+            Arc::clone(&metrics),
+        );
+        guard
+            .0
+            .add_strategy(observer)
+            .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+
+        let ctx = NativeStrategyLaunchContext {
+            strategy_id: native_strategy_id,
+            client_id: None,
+            instruments: vec![instrument_id],
+            subscriptions,
+            bar_types,
+            parameters: spec.strategy_parameters.clone(),
+        };
+        let mut registrar = BacktestEngineStrategyRegistrar(&mut guard.0);
+        let registered = register_native_strategy(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            ctx,
+            &mut registrar,
+        )
+        .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?;
+        if !registered {
+            return Err(BacktestEngineError::InvalidStrategy(
+                "native strategy key or version is not registered".into(),
+            ));
+        }
+    } else if let Some(signal_strategy) = signal_strategy {
+        let strategy = NautilusSharedStrategy::new_multi(
+            StrategyId::from("BACKTEST-001"),
+            vec![instrument_id],
+            subscriptions,
+            None,
+            signal_strategy,
+            Arc::clone(&metrics),
+        );
+        guard
+            .0
+            .add_strategy(strategy)
+            .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+    }
 
     guard
         .0
@@ -905,5 +987,116 @@ mod tests {
             first.canonical_result_digest,
             second.canonical_result_digest
         );
+    }
+
+    #[test]
+    fn native_bar_ema_strategy_backtest_is_deterministic_and_supports_reduce_only_exit() {
+        let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let bar_type = to_nautilus_bar_type(id, mountainsea_core::BarInterval::Minute1);
+        let base_ts: u64 = 1_735_689_600_000_000_000;
+        let step_ns: u64 = 60_000_000_000;
+        let mut closes = vec![50_000.0; 8];
+        for i in 1..=14 {
+            closes.push(50_000.0 + f64::from(i) * 80.0);
+        }
+        for i in 1..=18 {
+            closes.push(51_120.0 - f64::from(i) * 80.0);
+        }
+        let bars: Vec<Bar> = closes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, close)| {
+                let ts = UnixNanos::from(base_ts + (idx as u64) * step_ns);
+                Bar::new(
+                    bar_type,
+                    Price::from(format!("{close:.2}").as_str()),
+                    Price::from(format!("{:.2}", close + 15.0).as_str()),
+                    Price::from(format!("{:.2}", close - 15.0).as_str()),
+                    Price::from(format!("{close:.2}").as_str()),
+                    Quantity::from("10.000"),
+                    ts,
+                    ts,
+                )
+            })
+            .collect();
+
+        // Standard flip without reduce_only_exit: Buy 0.010 then Sell 0.010 (2 fills).
+        let mut standard_spec = sample_spec();
+        standard_spec.run_id = RunId("unit-bt-native-bar-std".into());
+        standard_spec.strategy = StrategyRef {
+            key: mountainsea_strategy::NATIVE_BAR_EMA_KEY.into(),
+            version: mountainsea_strategy::NATIVE_BAR_EMA_VERSION.into(),
+        };
+        standard_spec.strategy_parameters = json!({
+            "fast_period": 3,
+            "slow_period": 6,
+            "trade_size": "0.010",
+            "reduce_only_exit": false,
+            "close_on_stop": false
+        });
+        standard_spec.data = BacktestDataSourceSpec {
+            format: BacktestDataFormat::BarCsv,
+            path: "synthetic-bars.csv".into(),
+            bar_interval: Some(mountainsea_core::BarInterval::Minute1),
+        };
+
+        let first = run_backtest_with_bars(&standard_spec, bars.clone()).unwrap();
+        let second = run_backtest_with_bars(&standard_spec, bars.clone()).unwrap();
+        assert_eq!(first.bars_processed, 40);
+        assert_eq!(first.quotes_processed, 0);
+        assert_eq!(first.total_orders, 2);
+        assert_eq!(first.fills_observed, 2);
+        assert_eq!(
+            first.filled_sides,
+            vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
+        );
+        assert_eq!(first.fills, second.fills);
+        assert!(first.canonical_result_digest.starts_with("blake3:"));
+        assert_eq!(
+            first.canonical_result_digest,
+            second.canonical_result_digest
+        );
+
+        // With reduce_only_exit = true: Buy 0.010 opens long; Sell signal emits reduce_only Sell
+        // 0.010 (flat) + new short Sell 0.010 (3 fills total).
+        let mut reduce_spec = standard_spec.clone();
+        reduce_spec.run_id = RunId("unit-bt-native-bar-reduce".into());
+        reduce_spec.strategy_parameters = json!({
+            "fast_period": 3,
+            "slow_period": 6,
+            "trade_size": "0.010",
+            "reduce_only_exit": true,
+            "close_on_stop": false
+        });
+        let reduce_first = run_backtest_with_bars(&reduce_spec, bars.clone()).unwrap();
+        let reduce_second = run_backtest_with_bars(&reduce_spec, bars).unwrap();
+        assert_eq!(reduce_first.bars_processed, 40);
+        assert_eq!(reduce_first.total_orders, 3);
+        assert_eq!(reduce_first.fills_observed, 3);
+        assert_eq!(
+            reduce_first.filled_sides,
+            vec![
+                DomainOrderSide::Buy,
+                DomainOrderSide::Sell,
+                DomainOrderSide::Sell
+            ]
+        );
+        assert_eq!(reduce_first.fills, reduce_second.fills);
+        assert_eq!(
+            reduce_first.canonical_result_digest,
+            reduce_second.canonical_result_digest
+        );
+
+        // Native bar strategy must fail-closed when invoked on quote_csv without bar subscriptions.
+        let mut quote_spec = standard_spec;
+        quote_spec.data = BacktestDataSourceSpec {
+            format: BacktestDataFormat::QuoteCsv,
+            path: "synthetic-quotes.csv".into(),
+            bar_interval: None,
+        };
+        assert!(matches!(
+            run_backtest_with_quotes(&quote_spec, synthetic_quotes(id)),
+            Err(BacktestEngineError::InvalidStrategy(_))
+        ));
     }
 }

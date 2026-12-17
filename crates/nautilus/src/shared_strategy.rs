@@ -106,19 +106,19 @@ impl SharedStrategyMetrics {
             .unwrap_or_default()
     }
 
-    fn record_quote(&self) {
+    pub(crate) fn record_quote(&self) {
         self.quotes_received.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn record_bar(&self) {
+    pub(crate) fn record_bar(&self) {
         self.bars_received.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn record_order_submitted(&self) {
+    pub(crate) fn record_order_submitted(&self) {
         self.orders_submitted.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn record_fill(&self, fill: RecordedFill) {
+    pub(crate) fn record_fill(&self, fill: RecordedFill) {
         let side = fill.side;
         self.fills_observed.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut sides) = self.filled_sides.lock() {
