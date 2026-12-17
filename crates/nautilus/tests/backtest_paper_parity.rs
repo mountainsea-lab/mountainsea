@@ -24,8 +24,8 @@ use mountainsea_core::{
 };
 use mountainsea_nautilus::{
     DataConnectionObserver, NautilusSharedStrategy, ObservedDataClientFactory,
-    PaperNodeCoordinator, PaperPhase, PaperRunOutcome, SharedStrategyMetrics, ShutdownConfig,
-    build_backtest_instrument, run_backtest_with_quotes,
+    PaperNodeCoordinator, PaperPhase, PaperRunOutcome, PaperTelemetrySink, SharedStrategyMetrics,
+    ShutdownConfig, build_backtest_instrument, run_backtest_with_quotes,
 };
 use mountainsea_strategy::{
     EMA_CROSS_STRATEGY_KEY, EMA_CROSS_STRATEGY_VERSION, OrderSide as DomainOrderSide,
@@ -311,6 +311,7 @@ async fn shared_ema_cross_strategy_matches_between_backtest_engine_and_paper_san
 
     let paper_metrics = Arc::new(SharedStrategyMetrics::default());
     let metrics_for_strategy = Arc::clone(&paper_metrics);
+    let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
     let signal_strategy = static_signal_strategy(
         &spec.strategy.key,
         &spec.strategy.version,
@@ -335,7 +336,8 @@ async fn shared_ema_cross_strategy_matches_between_backtest_engine_and_paper_san
                 signal_strategy,
                 metrics_for_strategy,
             )
-            .with_readiness(reporter);
+            .with_readiness(reporter)
+            .with_telemetry(telemetry_sink);
             node.add_strategy(shared)
         },
     )
@@ -408,4 +410,51 @@ async fn shared_ema_cross_strategy_matches_between_backtest_engine_and_paper_san
         backtest_first.fills_observed
     );
     assert_eq!(paper_metrics.filled_sides(), backtest_first.filled_sides);
+
+    // 3. Verify Paper telemetry captured real orders, fills, account equity, and position snapshot.
+    let delta = telemetry_handle.drain_delta();
+    assert!(delta.changed);
+    assert_eq!(
+        delta.snapshot.quotes_received,
+        backtest_first.quotes_processed as u64
+    );
+    assert_eq!(
+        delta.snapshot.orders_submitted,
+        backtest_first.total_orders as u64
+    );
+    assert_eq!(
+        delta.snapshot.fills_observed,
+        backtest_first.fills_observed as u64
+    );
+    assert_eq!(delta.new_fills.len(), backtest_first.fills_observed);
+    assert_eq!(
+        delta
+            .new_orders
+            .iter()
+            .filter(|o| o.status == "submitted")
+            .count(),
+        backtest_first.total_orders
+    );
+    assert_eq!(
+        delta
+            .new_orders
+            .iter()
+            .filter(|o| o.status == "filled")
+            .count(),
+        backtest_first.fills_observed
+    );
+    let account = delta
+        .snapshot
+        .account
+        .expect("Paper account snapshot must be captured");
+    assert_eq!(account.venue, "BINANCE");
+    assert!(
+        account.equity.contains_key("USDT"),
+        "expected USDT equity in account snapshot: {account:?}"
+    );
+    assert_eq!(delta.snapshot.positions.len(), 1);
+    assert_eq!(
+        delta.snapshot.positions[0].instrument_id,
+        "BTCUSDT-PERP.BINANCE"
+    );
 }

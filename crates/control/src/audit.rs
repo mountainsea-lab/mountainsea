@@ -27,6 +27,7 @@ pub enum AuditEventKind {
     StopRequestReplayed,
     BacktestOutcomeRecorded,
     PaperOutcomeRecorded,
+    PaperFillsRecorded,
     CommandRejected,
 }
 
@@ -44,6 +45,7 @@ impl AuditEventKind {
             Self::StopRequestReplayed => "stop_request_replayed",
             Self::BacktestOutcomeRecorded => "backtest_outcome_recorded",
             Self::PaperOutcomeRecorded => "paper_outcome_recorded",
+            Self::PaperFillsRecorded => "paper_fills_recorded",
             Self::CommandRejected => "command_rejected",
         }
     }

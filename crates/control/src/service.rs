@@ -4,7 +4,7 @@
 use std::{
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -29,6 +29,11 @@ use crate::{
         CommandOutboxEntry, ControlStateSnapshot, DesiredRunState, IdempotencyEntry,
         IdempotencyOperation, InMemoryRunStore, JsonFileRunStore, OutboxCommandStatus,
         OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
+    },
+    telemetry::{
+        ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord,
+        ControlPositionSnapshot, ControlTelemetrySummary, FillEventInput, InMemoryTelemetryStore,
+        JsonlTelemetryStore, OrderEventInput, TelemetryQuery, TelemetryStore,
     },
     wire::{
         ApiSubmitRunRequestV1, ValidatedWorkerAction, WORKER_PROTOCOL_VERSION_V1,
@@ -191,11 +196,35 @@ pub struct PaperOutcomeProjection {
     pub failure_reason: Option<String>,
 }
 
+/// Fenced worker runtime telemetry delta (latest counters/account/positions + new order/fill events).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaperTelemetryProjection {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub quotes_received: u64,
+    pub trades_received: u64,
+    pub orders_submitted: u64,
+    pub orders_accepted: u64,
+    pub orders_rejected: u64,
+    pub orders_canceled: u64,
+    pub fills_observed: u64,
+    pub last_quote_bid: Option<String>,
+    pub last_quote_ask: Option<String>,
+    pub last_trade_price: Option<String>,
+    pub last_market_data_ts_ns: Option<u64>,
+    pub account: Option<ControlAccountSnapshot>,
+    pub positions: Vec<ControlPositionSnapshot>,
+    pub new_orders: Vec<OrderEventInput>,
+    pub new_fills: Vec<FillEventInput>,
+}
+
 /// Local control-plane orchestrator coordinating durable run records, idempotency,
-/// generation fencing, worker command outbox dispatch, and append-only auditing.
+/// generation fencing, worker command outbox dispatch, runtime telemetry, and append-only auditing.
 pub struct LocalRunControl<S, A, C = SystemClock> {
     store: S,
     audit: A,
+    telemetry: Arc<dyn TelemetryStore>,
     clock: C,
     command_ttl_ms: u64,
     coordination_lock: Mutex<()>,
@@ -221,6 +250,7 @@ impl LocalRunControl<JsonFileRunStore, JsonlAuditLog, SystemClock> {
             JsonlAuditLog::in_state_dir(dir),
             SystemClock,
         )
+        .with_telemetry_store(Arc::new(JsonlTelemetryStore::in_state_dir(dir)))
     }
 }
 
@@ -230,10 +260,17 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         Self {
             store,
             audit,
+            telemetry: Arc::new(InMemoryTelemetryStore::new()),
             clock,
             command_ttl_ms: DEFAULT_COMMAND_TTL_MS,
             coordination_lock: Mutex::new(()),
         }
+    }
+
+    #[must_use]
+    pub fn with_telemetry_store(mut self, telemetry: Arc<dyn TelemetryStore>) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     #[must_use]
@@ -413,6 +450,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             failure_reason: None,
             backtest_outcome: None,
             paper_outcome: None,
+            telemetry: None,
         };
 
         snapshot
@@ -620,6 +658,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             failure_reason: None,
             backtest_outcome: None,
             paper_outcome: None,
+            telemetry: None,
         };
 
         snapshot
@@ -1871,6 +1910,135 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
     pub fn list_audit(&self, query: &AuditQuery) -> Result<Vec<AuditEventV1>, ControlError> {
         let _guard = self.lock()?;
         self.audit.list(query)
+    }
+
+    /// Projects generation- and `spec_hash`-fenced Paper runtime telemetry (latest market-data,
+    /// order, fill, account equity, and position snapshot plus append-only order/fill deltas).
+    pub fn record_paper_telemetry(
+        &self,
+        update: PaperTelemetryProjection,
+    ) -> Result<RunRecord, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&update.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: update.run_id.0,
+            });
+        };
+        if existing.kind != RunKind::Trading {
+            return Err(ControlError::Rejected(
+                "cannot record Paper telemetry on a non-trading run".into(),
+            ));
+        }
+        if update.generation != existing.generation {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "stale generation on Paper telemetry projection",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: update.generation,
+            });
+        }
+        if update.spec_hash != existing.spec_hash {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                update.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "spec hash mismatch on Paper telemetry projection",
+            )?;
+            return Err(ControlError::SpecHashMismatch {
+                run_id: existing.run_id.0,
+            });
+        }
+
+        let new_fill_count = update.new_fills.len();
+        for order in update.new_orders {
+            self.telemetry.append_order(
+                now_ms,
+                &existing.run_id.0,
+                existing.generation,
+                &existing.spec_hash_hex,
+                order,
+            )?;
+        }
+        for fill in update.new_fills {
+            self.telemetry.append_fill(
+                now_ms,
+                &existing.run_id.0,
+                existing.generation,
+                &existing.spec_hash_hex,
+                fill,
+            )?;
+        }
+
+        let mut updated = existing;
+        updated.updated_at_unix_ms = now_ms;
+        updated.telemetry = Some(ControlTelemetrySummary {
+            quotes_received: update.quotes_received,
+            trades_received: update.trades_received,
+            orders_submitted: update.orders_submitted,
+            orders_accepted: update.orders_accepted,
+            orders_rejected: update.orders_rejected,
+            orders_canceled: update.orders_canceled,
+            fills_observed: update.fills_observed,
+            last_quote_bid: update.last_quote_bid,
+            last_quote_ask: update.last_quote_ask,
+            last_trade_price: update.last_trade_price,
+            last_market_data_ts_ns: update.last_market_data_ts_ns,
+            account: update.account,
+            positions: update.positions,
+            updated_at_unix_ms: now_ms,
+        });
+
+        snapshot
+            .runs
+            .insert(updated.run_id.0.clone(), updated.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        if new_fill_count > 0 {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::PaperFillsRecorded,
+                run_id: updated.run_id.0.clone(),
+                generation: updated.generation,
+                spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+                command_id: updated.last_command_id.clone(),
+                from_state: Some(updated.observed_state),
+                to_state: Some(updated.observed_state),
+                detail: format!(
+                    "recorded {new_fill_count} Paper fill(s) (total_fills={})",
+                    update.fills_observed
+                ),
+            })?;
+        }
+
+        Ok(updated)
+    }
+
+    pub fn list_orders(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlOrderEventRecord>, ControlError> {
+        let _guard = self.lock()?;
+        self.telemetry.list_orders(query)
+    }
+
+    pub fn list_fills(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlFillRecord>, ControlError> {
+        let _guard = self.lock()?;
+        self.telemetry.list_fills(query)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, ControlError> {

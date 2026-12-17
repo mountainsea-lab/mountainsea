@@ -15,6 +15,7 @@ use crate::{
     },
     shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics},
     smoke::NautilusSmokeStrategy,
+    telemetry::{PaperTelemetryHandle, PaperTelemetrySink},
 };
 
 fn run_lifecycle<T, E>(
@@ -164,13 +165,14 @@ pub struct PaperNodeCoordinator {
     node: ObservedLiveNode,
     sink: PaperReadinessSink,
     readiness: PaperReadinessHandle,
+    telemetry: PaperTelemetryHandle,
     shutdown: PaperShutdownHandle,
     shutdown_config: ShutdownConfig,
 }
 
 impl PaperNodeCoordinator {
-    /// Builds the registered Paper `LiveNode` and attaches the order-free smoke strategy with
-    /// runtime-owned readiness reporting.
+    /// Builds the registered Paper `LiveNode` and attaches the configured strategy with
+    /// runtime-owned readiness and telemetry reporting.
     ///
     /// # Errors
     ///
@@ -185,7 +187,8 @@ impl PaperNodeCoordinator {
             .iter()
             .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
             .collect::<Vec<_>>();
-        Self::build_hosted(
+        let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
+        let mut coordinator = Self::build_hosted(
             builder,
             data_observer,
             data_client_ids,
@@ -197,7 +200,8 @@ impl PaperNodeCoordinator {
                         StrategyId::from("SMOKE-001"),
                         &run_spec,
                         Some(reporter),
-                    )?;
+                    )?
+                    .with_telemetry(telemetry_sink);
                     node.add_strategy(strategy)
                 } else {
                     let signal_strategy = mountainsea_strategy::static_signal_strategy(
@@ -226,11 +230,14 @@ impl PaperNodeCoordinator {
                         signal_strategy,
                         Arc::new(SharedStrategyMetrics::default()),
                     )
-                    .with_readiness(reporter);
+                    .with_readiness(reporter)
+                    .with_telemetry(telemetry_sink);
                     node.add_strategy(strategy)
                 }
             },
-        )
+        )?;
+        coordinator.telemetry = telemetry_handle;
+        Ok(coordinator)
     }
 
     /// Builds a Hosted `LiveNode` with runtime-owned readiness and bounded shutdown coordination.
@@ -266,6 +273,7 @@ impl PaperNodeCoordinator {
                 return Err(error);
             }
         };
+        let (_unused_telemetry_sink, telemetry) = PaperTelemetrySink::pair();
         sink.record_node_constructed();
         Ok(Self {
             node: ObservedLiveNode {
@@ -274,6 +282,7 @@ impl PaperNodeCoordinator {
             },
             sink,
             readiness,
+            telemetry,
             shutdown: PaperShutdownHandle::new(),
             shutdown_config,
         })
@@ -282,6 +291,11 @@ impl PaperNodeCoordinator {
     #[must_use]
     pub fn readiness(&self) -> PaperReadinessHandle {
         self.readiness.clone()
+    }
+
+    #[must_use]
+    pub fn telemetry(&self) -> PaperTelemetryHandle {
+        self.telemetry.clone()
     }
 
     #[must_use]
@@ -296,6 +310,7 @@ impl PaperNodeCoordinator {
             mut node,
             sink,
             readiness: _,
+            telemetry: _,
             shutdown,
             shutdown_config,
         } = self;
@@ -458,6 +473,7 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
 pub type ReadyCallback = Box<dyn Fn(&ReadinessReport) + Send + Sync>;
 pub type StopCallback = Box<dyn Fn() + Send + Sync>;
 pub type StopPollCallback = Box<dyn Fn() -> bool + Send + Sync>;
+pub type TelemetryCallback = Box<dyn Fn(&PaperTelemetryHandle) + Send + Sync>;
 
 /// Optional lifecycle hooks for control-plane-driven Paper workers without exposing `tokio` or
 /// Nautilus runtime types across crate boundaries.
@@ -465,6 +481,7 @@ pub struct PaperControlHooks {
     pub on_ready: Option<ReadyCallback>,
     pub on_stop_requested: Option<StopCallback>,
     pub poll_stop: Option<StopPollCallback>,
+    pub on_telemetry_tick: Option<TelemetryCallback>,
     pub poll_interval: Duration,
 }
 
@@ -474,6 +491,7 @@ impl Default for PaperControlHooks {
             on_ready: None,
             on_stop_requested: None,
             poll_stop: None,
+            on_telemetry_tick: None,
             poll_interval: Duration::from_millis(250),
         }
     }
@@ -495,8 +513,8 @@ pub async fn run_paper_node(
     .await
 }
 
-/// Build and run the registered Paper node with optional control-plane readiness callbacks and
-/// stop polling alongside Ctrl-C bounded shutdown.
+/// Build and run the registered Paper node with optional control-plane readiness callbacks,
+/// periodic telemetry flushing, and stop polling alongside Ctrl-C bounded shutdown.
 pub async fn run_paper_node_with_hooks(
     registrations: PaperNodeRegistrations,
     shutdown_config: ShutdownConfig,
@@ -504,8 +522,10 @@ pub async fn run_paper_node_with_hooks(
 ) -> anyhow::Result<PaperRunOutcome> {
     let coordinator = PaperNodeCoordinator::prepare(registrations, shutdown_config)?;
     let readiness = coordinator.readiness();
+    let telemetry = coordinator.telemetry();
     let shutdown = coordinator.shutdown_handle();
-    let outcome = drive_run_with_hooks(coordinator.run(), readiness, shutdown, hooks).await;
+    let outcome =
+        drive_run_with_hooks(coordinator.run(), readiness, telemetry, shutdown, hooks).await;
     Ok(outcome)
 }
 
@@ -521,7 +541,8 @@ async fn next_poll_tick(interval: &mut Option<tokio::time::Interval>) {
 async fn drive_run_with_hooks<F>(
     run_fut: F,
     readiness: PaperReadinessHandle,
-    shutdown: PaperShutdownHandle,
+    telemetry: PaperTelemetryHandle,
+    hooks_shutdown: PaperShutdownHandle,
     hooks: PaperControlHooks,
 ) -> PaperRunOutcome
 where
@@ -533,13 +554,16 @@ where
     let mut ctrl_c_fut = Box::pin(tokio::signal::ctrl_c());
     let mut ctrl_c_armed = true;
     let mut stop_notified = false;
-    let mut poll_interval = hooks.poll_stop.as_ref().map(|_| {
-        let mut ticker = tokio::time::interval(hooks.poll_interval.max(Duration::from_millis(10)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker
-    });
+    let mut stop_poll_armed = hooks.poll_stop.is_some();
+    let mut poll_interval =
+        (hooks.poll_stop.is_some() || hooks.on_telemetry_tick.is_some()).then(|| {
+            let mut ticker =
+                tokio::time::interval(hooks.poll_interval.max(Duration::from_millis(10)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker
+        });
 
-    loop {
+    let outcome = loop {
         tokio::select! {
             biased;
 
@@ -554,14 +578,21 @@ where
                             on_stop();
                         }
                     }
-                    shutdown.request_stop();
+                    hooks_shutdown.request_stop();
                 }
             }
             () = next_poll_tick(&mut poll_interval), if poll_interval.is_some() => {
-                if let Some(ref poll_stop) = hooks.poll_stop
+                if let Some(ref on_telemetry) = hooks.on_telemetry_tick {
+                    on_telemetry(&telemetry);
+                }
+                if stop_poll_armed
+                    && let Some(ref poll_stop) = hooks.poll_stop
                     && poll_stop()
                 {
-                    poll_interval = None;
+                    stop_poll_armed = false;
+                    if hooks.on_telemetry_tick.is_none() {
+                        poll_interval = None;
+                    }
                     log::info!("Received control-plane stop request; requesting bounded Paper node shutdown...");
                     if !stop_notified {
                         stop_notified = true;
@@ -569,7 +600,7 @@ where
                             on_stop();
                         }
                     }
-                    shutdown.request_stop();
+                    hooks_shutdown.request_stop();
                 }
             }
             report = &mut ready_fut, if !ready_logged => {
@@ -583,10 +614,18 @@ where
                     if let Some(ref on_ready) = hooks.on_ready {
                         on_ready(&report);
                     }
+                    if let Some(ref on_telemetry) = hooks.on_telemetry_tick {
+                        on_telemetry(&telemetry);
+                    }
                 }
             }
         }
+    };
+
+    if let Some(ref on_telemetry) = hooks.on_telemetry_tick {
+        on_telemetry(&telemetry);
     }
+    outcome
 }
 
 #[cfg(test)]
@@ -1003,6 +1042,11 @@ mod tests {
         let stop_notified = Arc::new(AtomicUsize::new(0));
         let stop_notified_hook = Arc::clone(&stop_notified);
 
+        let (telem_sink, telem_handle) = crate::telemetry::PaperTelemetrySink::pair();
+        telem_sink.record_quote("50000.00".into(), "50000.10".into(), 123);
+        let telem_ticks = Arc::new(AtomicUsize::new(0));
+        let telem_ticks_hook = Arc::clone(&telem_ticks);
+
         let hooks = PaperControlHooks {
             on_ready: None,
             on_stop_requested: Some(Box::new(move || {
@@ -1010,6 +1054,10 @@ mod tests {
             })),
             poll_stop: Some(Box::new(move || {
                 poll_count_hook.fetch_add(1, Ordering::SeqCst) >= 2
+            })),
+            on_telemetry_tick: Some(Box::new(move |handle| {
+                let _ = handle.drain_delta();
+                telem_ticks_hook.fetch_add(1, Ordering::SeqCst);
             })),
             poll_interval: Duration::from_millis(15),
         };
@@ -1025,6 +1073,7 @@ mod tests {
                 },
             ),
             handle.clone(),
+            telem_handle,
             shutdown.clone(),
             hooks,
         )
@@ -1034,6 +1083,7 @@ mod tests {
         assert_eq!(handle.phase(), PaperPhase::Stopped);
         assert_eq!(stop_notified.load(Ordering::SeqCst), 1);
         assert!(poll_count.load(Ordering::SeqCst) >= 2);
+        assert!(telem_ticks.load(Ordering::SeqCst) >= 2);
         assert_eq!(disposed.load(Ordering::SeqCst), 1);
     }
 }

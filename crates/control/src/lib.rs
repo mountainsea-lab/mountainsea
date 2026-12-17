@@ -7,6 +7,7 @@ pub mod audit;
 pub mod http;
 pub mod service;
 pub mod store;
+pub mod telemetry;
 pub mod wire;
 
 pub use audit::{
@@ -19,14 +20,20 @@ pub use http::{
 };
 pub use service::{
     BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedStopCommand, Clock,
-    DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl, PaperOutcomeProjection, StopRunAccepted,
-    StopRunCommand, SubmitBacktestCommand, SubmitRunResult, SystemClock, WorkerStateProjection,
+    DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl, PaperOutcomeProjection,
+    PaperTelemetryProjection, StopRunAccepted, StopRunCommand, SubmitBacktestCommand,
+    SubmitRunResult, SystemClock, WorkerStateProjection,
 };
 pub use store::{
     BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
     CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlStateSnapshot, DesiredRunState,
     IdempotencyEntry, IdempotencyOperation, InMemoryRunStore, JsonFileRunStore,
     OutboxCommandStatus, OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
+};
+pub use telemetry::{
+    ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord, ControlPositionSnapshot,
+    ControlTelemetrySummary, FillEventInput, InMemoryTelemetryStore, JsonlTelemetryStore,
+    OrderEventInput, TELEMETRY_SCHEMA_VERSION_V1, TelemetryQuery, TelemetryStore,
 };
 pub use wire::{
     API_SCHEMA_VERSION_V1, ApiDataClientInputV1, ApiPaperExecutionInputV1, ApiRunInputV1,

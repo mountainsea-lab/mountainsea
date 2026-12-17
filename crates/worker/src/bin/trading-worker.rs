@@ -1,7 +1,8 @@
 use std::{env, ffi::OsString, path::PathBuf, time::Duration};
 
 use mountainsea_control::{
-    ControlError, LocalRunControl, PaperOutcomeProjection, WorkerStateProjection,
+    ControlAccountSnapshot, ControlError, ControlPositionSnapshot, FillEventInput, LocalRunControl,
+    OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, WorkerStateProjection,
 };
 use mountainsea_core::{RunId, RunState};
 
@@ -243,6 +244,11 @@ fn run_control_paper(
     let poll_run_id = claimed.run_id.clone();
     let poll_generation = claimed.generation;
 
+    let telemetry_state_dir = state_dir.clone();
+    let telemetry_run_id = claimed.run_id.clone();
+    let telemetry_generation = claimed.generation;
+    let telemetry_spec_hash = claimed.spec_hash;
+
     let hooks = mountainsea_trading::PaperControlHooks {
         on_ready: Some(Box::new(move |report| {
             let ctl = LocalRunControl::in_state_dir(&ready_state_dir);
@@ -314,6 +320,81 @@ fn run_control_paper(
                 }
                 Ok(None) | Err(_) => false,
             }
+        })),
+        on_telemetry_tick: Some(Box::new(move |telemetry| {
+            let delta = telemetry.drain_delta();
+            if !delta.changed {
+                return;
+            }
+            let ctl = LocalRunControl::in_state_dir(&telemetry_state_dir);
+            let _ = ctl.record_paper_telemetry(PaperTelemetryProjection {
+                run_id: telemetry_run_id.clone(),
+                generation: telemetry_generation,
+                spec_hash: telemetry_spec_hash,
+                quotes_received: delta.snapshot.quotes_received,
+                trades_received: delta.snapshot.trades_received,
+                orders_submitted: delta.snapshot.orders_submitted,
+                orders_accepted: delta.snapshot.orders_accepted,
+                orders_rejected: delta.snapshot.orders_rejected,
+                orders_canceled: delta.snapshot.orders_canceled,
+                fills_observed: delta.snapshot.fills_observed,
+                last_quote_bid: delta.snapshot.last_quote_bid,
+                last_quote_ask: delta.snapshot.last_quote_ask,
+                last_trade_price: delta.snapshot.last_trade_price,
+                last_market_data_ts_ns: delta.snapshot.last_market_data_ts_ns,
+                account: delta.snapshot.account.map(|acct| ControlAccountSnapshot {
+                    venue: acct.venue,
+                    equity: acct.equity,
+                    balances_locked: acct.balances_locked,
+                    unrealized_pnls: acct.unrealized_pnls,
+                    realized_pnls: acct.realized_pnls,
+                    total_pnls: acct.total_pnls,
+                }),
+                positions: delta
+                    .snapshot
+                    .positions
+                    .into_iter()
+                    .map(|pos| ControlPositionSnapshot {
+                        instrument_id: pos.instrument_id,
+                        net_position: pos.net_position,
+                        net_exposure: pos.net_exposure,
+                        unrealized_pnl: pos.unrealized_pnl,
+                        realized_pnl: pos.realized_pnl,
+                        total_pnl: pos.total_pnl,
+                    })
+                    .collect(),
+                new_orders: delta
+                    .new_orders
+                    .into_iter()
+                    .map(|order| OrderEventInput {
+                        client_order_id: order.client_order_id,
+                        venue_order_id: order.venue_order_id,
+                        instrument_id: order.instrument_id,
+                        status: order.status,
+                        side: order.side,
+                        quantity: order.quantity,
+                        price: order.price,
+                        reason: order.reason,
+                        ts_event_ns: order.ts_event_ns,
+                    })
+                    .collect(),
+                new_fills: delta
+                    .new_fills
+                    .into_iter()
+                    .map(|fill| FillEventInput {
+                        client_order_id: fill.client_order_id,
+                        venue_order_id: fill.venue_order_id,
+                        trade_id: fill.trade_id,
+                        instrument_id: fill.instrument_id,
+                        side: fill.side,
+                        quantity: fill.quantity,
+                        price: fill.price,
+                        commission: fill.commission,
+                        liquidity_side: fill.liquidity_side,
+                        ts_event_ns: fill.ts_event_ns,
+                    })
+                    .collect(),
+            });
         })),
         poll_interval: Duration::from_millis(poll_ms),
     };

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ControlError,
+    telemetry::ControlTelemetrySummary,
     wire::{WorkerCommandEnvelopeV1, WorkerStopPolicyV1},
 };
 
@@ -179,6 +180,8 @@ pub struct RunRecord {
     pub failure_reason: Option<String>,
     pub backtest_outcome: Option<BacktestOutcomeRecord>,
     pub paper_outcome: Option<PaperOutcomeRecord>,
+    #[serde(default)]
+    pub telemetry: Option<ControlTelemetrySummary>,
 }
 
 /// Root durable snapshot for local control-plane state.

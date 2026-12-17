@@ -1,0 +1,659 @@
+//! Append-only Paper runtime order/fill telemetry store and account/position snapshot DTOs.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ControlError, store::classify_io_error};
+
+pub const TELEMETRY_SCHEMA_VERSION_V1: u32 = 1;
+
+/// Point-in-time position and instrument PnL projection for a Paper/trading run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPositionSnapshot {
+    pub instrument_id: String,
+    pub net_position: String,
+    pub net_exposure: Option<String>,
+    pub unrealized_pnl: Option<String>,
+    pub realized_pnl: Option<String>,
+    pub total_pnl: Option<String>,
+}
+
+/// Point-in-time venue account equity, locked balance, and PnL projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAccountSnapshot {
+    pub venue: String,
+    pub equity: BTreeMap<String, String>,
+    pub balances_locked: BTreeMap<String, String>,
+    pub unrealized_pnls: BTreeMap<String, String>,
+    pub realized_pnls: BTreeMap<String, String>,
+    pub total_pnls: BTreeMap<String, String>,
+}
+
+/// Latest persisted runtime telemetry summary attached to a [`crate::RunRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlTelemetrySummary {
+    pub quotes_received: u64,
+    pub trades_received: u64,
+    pub orders_submitted: u64,
+    pub orders_accepted: u64,
+    pub orders_rejected: u64,
+    pub orders_canceled: u64,
+    pub fills_observed: u64,
+    pub last_quote_bid: Option<String>,
+    pub last_quote_ask: Option<String>,
+    pub last_trade_price: Option<String>,
+    pub last_market_data_ts_ns: Option<u64>,
+    pub account: Option<ControlAccountSnapshot>,
+    pub positions: Vec<ControlPositionSnapshot>,
+    pub updated_at_unix_ms: u64,
+}
+
+/// Unsequenced order lifecycle event input passed from a worker into the control plane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderEventInput {
+    pub client_order_id: String,
+    pub venue_order_id: Option<String>,
+    pub instrument_id: String,
+    pub status: String,
+    pub side: Option<String>,
+    pub quantity: Option<String>,
+    pub price: Option<String>,
+    pub reason: Option<String>,
+    pub ts_event_ns: u64,
+}
+
+/// Unsequenced execution fill event input passed from a worker into the control plane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillEventInput {
+    pub client_order_id: String,
+    pub venue_order_id: Option<String>,
+    pub trade_id: Option<String>,
+    pub instrument_id: String,
+    pub side: String,
+    pub quantity: String,
+    pub price: String,
+    pub commission: String,
+    pub liquidity_side: String,
+    pub ts_event_ns: u64,
+}
+
+/// Sequenced, versioned, append-only order lifecycle audit record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlOrderEventRecord {
+    pub schema_version: u32,
+    pub seq: u64,
+    pub recorded_at_unix_ms: u64,
+    pub run_id: String,
+    pub generation: u64,
+    pub spec_hash_hex: String,
+    pub client_order_id: String,
+    pub venue_order_id: Option<String>,
+    pub instrument_id: String,
+    pub status: String,
+    pub side: Option<String>,
+    pub quantity: Option<String>,
+    pub price: Option<String>,
+    pub reason: Option<String>,
+    pub ts_event_ns: u64,
+}
+
+/// Sequenced, versioned, append-only execution fill record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlFillRecord {
+    pub schema_version: u32,
+    pub seq: u64,
+    pub recorded_at_unix_ms: u64,
+    pub run_id: String,
+    pub generation: u64,
+    pub spec_hash_hex: String,
+    pub client_order_id: String,
+    pub venue_order_id: Option<String>,
+    pub trade_id: Option<String>,
+    pub instrument_id: String,
+    pub side: String,
+    pub quantity: String,
+    pub price: String,
+    pub commission: String,
+    pub liquidity_side: String,
+    pub ts_event_ns: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TelemetryQuery {
+    pub run_id: Option<String>,
+    pub generation: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+/// Append-only persistence port for Paper/trading order and fill telemetry streams.
+pub trait TelemetryStore: Send + Sync {
+    fn append_order(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: &str,
+        input: OrderEventInput,
+    ) -> Result<ControlOrderEventRecord, ControlError>;
+
+    fn append_fill(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: &str,
+        input: FillEventInput,
+    ) -> Result<ControlFillRecord, ControlError>;
+
+    fn list_orders(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlOrderEventRecord>, ControlError>;
+
+    fn list_fills(&self, query: &TelemetryQuery) -> Result<Vec<ControlFillRecord>, ControlError>;
+}
+
+/// Thread-safe in-memory [`TelemetryStore`] for tests and ephemeral control instances.
+#[derive(Debug, Default)]
+pub struct InMemoryTelemetryStore {
+    orders: Mutex<Vec<ControlOrderEventRecord>>,
+    fills: Mutex<Vec<ControlFillRecord>>,
+}
+
+impl InMemoryTelemetryStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl TelemetryStore for InMemoryTelemetryStore {
+    fn append_order(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: &str,
+        input: OrderEventInput,
+    ) -> Result<ControlOrderEventRecord, ControlError> {
+        let mut guard = self
+            .orders
+            .lock()
+            .map_err(|_| ControlError::Storage("in-memory order telemetry lock poisoned".into()))?;
+        let seq = guard.last().map_or(1, |record| record.seq + 1);
+        let record = materialize_order(
+            seq,
+            recorded_at_unix_ms,
+            run_id,
+            generation,
+            spec_hash_hex,
+            input,
+        );
+        guard.push(record.clone());
+        Ok(record)
+    }
+
+    fn append_fill(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: &str,
+        input: FillEventInput,
+    ) -> Result<ControlFillRecord, ControlError> {
+        let mut guard = self
+            .fills
+            .lock()
+            .map_err(|_| ControlError::Storage("in-memory fill telemetry lock poisoned".into()))?;
+        let seq = guard.last().map_or(1, |record| record.seq + 1);
+        let record = materialize_fill(
+            seq,
+            recorded_at_unix_ms,
+            run_id,
+            generation,
+            spec_hash_hex,
+            input,
+        );
+        guard.push(record.clone());
+        Ok(record)
+    }
+
+    fn list_orders(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlOrderEventRecord>, ControlError> {
+        let guard = self
+            .orders
+            .lock()
+            .map_err(|_| ControlError::Storage("in-memory order telemetry lock poisoned".into()))?;
+        Ok(filter_records(guard.iter().cloned(), query, |r| {
+            (&r.run_id, r.generation)
+        }))
+    }
+
+    fn list_fills(&self, query: &TelemetryQuery) -> Result<Vec<ControlFillRecord>, ControlError> {
+        let guard = self
+            .fills
+            .lock()
+            .map_err(|_| ControlError::Storage("in-memory fill telemetry lock poisoned".into()))?;
+        Ok(filter_records(guard.iter().cloned(), query, |r| {
+            (&r.run_id, r.generation)
+        }))
+    }
+}
+
+/// Append-only JSONL file-backed [`TelemetryStore`] storing `orders.jsonl` and `fills.jsonl`.
+#[derive(Debug)]
+pub struct JsonlTelemetryStore {
+    orders_path: PathBuf,
+    fills_path: PathBuf,
+    io_lock: Mutex<()>,
+}
+
+impl JsonlTelemetryStore {
+    #[must_use]
+    pub fn in_state_dir(state_dir: impl AsRef<Path>) -> Self {
+        let dir = state_dir.as_ref();
+        Self {
+            orders_path: dir.join("orders.jsonl"),
+            fills_path: dir.join("fills.jsonl"),
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    #[must_use]
+    pub fn orders_path(&self) -> &Path {
+        &self.orders_path
+    }
+
+    #[must_use]
+    pub fn fills_path(&self) -> &Path {
+        &self.fills_path
+    }
+}
+
+impl TelemetryStore for JsonlTelemetryStore {
+    fn append_order(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: &str,
+        input: OrderEventInput,
+    ) -> Result<ControlOrderEventRecord, ControlError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("telemetry store lock poisoned".into()))?;
+        let existing: Vec<ControlOrderEventRecord> = read_jsonl_records(
+            &self.orders_path,
+            "order telemetry",
+            |r: &ControlOrderEventRecord| (r.schema_version, r.seq),
+        )?;
+        let next_seq = existing.last().map_or(1, |record| record.seq + 1);
+        let record = materialize_order(
+            next_seq,
+            recorded_at_unix_ms,
+            run_id,
+            generation,
+            spec_hash_hex,
+            input,
+        );
+        append_jsonl_record(&self.orders_path, "order telemetry", &record)?;
+        Ok(record)
+    }
+
+    fn append_fill(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        spec_hash_hex: &str,
+        input: FillEventInput,
+    ) -> Result<ControlFillRecord, ControlError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("telemetry store lock poisoned".into()))?;
+        let existing: Vec<ControlFillRecord> = read_jsonl_records(
+            &self.fills_path,
+            "fill telemetry",
+            |r: &ControlFillRecord| (r.schema_version, r.seq),
+        )?;
+        let next_seq = existing.last().map_or(1, |record| record.seq + 1);
+        let record = materialize_fill(
+            next_seq,
+            recorded_at_unix_ms,
+            run_id,
+            generation,
+            spec_hash_hex,
+            input,
+        );
+        append_jsonl_record(&self.fills_path, "fill telemetry", &record)?;
+        Ok(record)
+    }
+
+    fn list_orders(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlOrderEventRecord>, ControlError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("telemetry store lock poisoned".into()))?;
+        let records: Vec<ControlOrderEventRecord> = read_jsonl_records(
+            &self.orders_path,
+            "order telemetry",
+            |r: &ControlOrderEventRecord| (r.schema_version, r.seq),
+        )?;
+        Ok(filter_records(records.into_iter(), query, |r| {
+            (&r.run_id, r.generation)
+        }))
+    }
+
+    fn list_fills(&self, query: &TelemetryQuery) -> Result<Vec<ControlFillRecord>, ControlError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("telemetry store lock poisoned".into()))?;
+        let records: Vec<ControlFillRecord> = read_jsonl_records(
+            &self.fills_path,
+            "fill telemetry",
+            |r: &ControlFillRecord| (r.schema_version, r.seq),
+        )?;
+        Ok(filter_records(records.into_iter(), query, |r| {
+            (&r.run_id, r.generation)
+        }))
+    }
+}
+
+fn materialize_order(
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    run_id: &str,
+    generation: u64,
+    spec_hash_hex: &str,
+    input: OrderEventInput,
+) -> ControlOrderEventRecord {
+    ControlOrderEventRecord {
+        schema_version: TELEMETRY_SCHEMA_VERSION_V1,
+        seq,
+        recorded_at_unix_ms,
+        run_id: run_id.to_owned(),
+        generation,
+        spec_hash_hex: spec_hash_hex.to_owned(),
+        client_order_id: input.client_order_id,
+        venue_order_id: input.venue_order_id,
+        instrument_id: input.instrument_id,
+        status: input.status,
+        side: input.side,
+        quantity: input.quantity,
+        price: input.price,
+        reason: input.reason,
+        ts_event_ns: input.ts_event_ns,
+    }
+}
+
+fn materialize_fill(
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    run_id: &str,
+    generation: u64,
+    spec_hash_hex: &str,
+    input: FillEventInput,
+) -> ControlFillRecord {
+    ControlFillRecord {
+        schema_version: TELEMETRY_SCHEMA_VERSION_V1,
+        seq,
+        recorded_at_unix_ms,
+        run_id: run_id.to_owned(),
+        generation,
+        spec_hash_hex: spec_hash_hex.to_owned(),
+        client_order_id: input.client_order_id,
+        venue_order_id: input.venue_order_id,
+        trade_id: input.trade_id,
+        instrument_id: input.instrument_id,
+        side: input.side,
+        quantity: input.quantity,
+        price: input.price,
+        commission: input.commission,
+        liquidity_side: input.liquidity_side,
+        ts_event_ns: input.ts_event_ns,
+    }
+}
+
+fn read_jsonl_records<T, F>(
+    path: &Path,
+    label: &'static str,
+    meta: F,
+) -> Result<Vec<T>, ControlError>
+where
+    T: for<'de> Deserialize<'de>,
+    F: Fn(&T) -> (u32, u64),
+{
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(ControlError::Storage(format!(
+                "failed to open {label} log ({})",
+                classify_io_error(&error)
+            )));
+        }
+    };
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    let mut last_seq = 0u64;
+    for (index, line_result) in reader.lines().enumerate() {
+        let line = line_result.map_err(|error| {
+            ControlError::Storage(format!(
+                "failed to read {label} line {} ({})",
+                index + 1,
+                classify_io_error(&error)
+            ))
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: T = serde_json::from_str(&line).map_err(|_| {
+            ControlError::Storage(format!("corrupt {label} entry at line {}", index + 1))
+        })?;
+        let (schema_version, seq) = meta(&record);
+        if schema_version != TELEMETRY_SCHEMA_VERSION_V1 {
+            return Err(ControlError::Storage(format!(
+                "unsupported {label} schema version at line {}: {schema_version}",
+                index + 1
+            )));
+        }
+        if seq <= last_seq {
+            return Err(ControlError::Storage(format!(
+                "non-monotonic {label} sequence at line {}",
+                index + 1
+            )));
+        }
+        last_seq = seq;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn append_jsonl_record<T: Serialize>(
+    path: &Path,
+    label: &'static str,
+    record: &T,
+) -> Result<(), ControlError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            ControlError::Storage(format!(
+                "failed to create {label} directory ({})",
+                classify_io_error(&error)
+            ))
+        })?;
+    }
+    let line = serde_json::to_string(record)
+        .map_err(|_| ControlError::Storage(format!("failed to serialize {label} record")))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            ControlError::Storage(format!(
+                "failed to open {label} for append ({})",
+                classify_io_error(&error)
+            ))
+        })?;
+    writeln!(file, "{line}").map_err(|error| {
+        ControlError::Storage(format!(
+            "failed to append {label} record ({})",
+            classify_io_error(&error)
+        ))
+    })?;
+    file.sync_data().map_err(|error| {
+        ControlError::Storage(format!(
+            "failed to sync {label} log ({})",
+            classify_io_error(&error)
+        ))
+    })?;
+    Ok(())
+}
+
+fn filter_records<T, F>(iter: impl Iterator<Item = T>, query: &TelemetryQuery, key_fn: F) -> Vec<T>
+where
+    F: Fn(&T) -> (&str, u64),
+{
+    let mut matched: Vec<T> = iter
+        .filter(|record| {
+            let (run_id, generation) = key_fn(record);
+            query
+                .run_id
+                .as_deref()
+                .is_none_or(|target| run_id == target)
+                && query
+                    .generation
+                    .is_none_or(|target_gen| generation == target_gen)
+        })
+        .collect();
+    if let Some(limit) = query.limit
+        && matched.len() > limit
+    {
+        let start = matched.len() - limit;
+        matched.drain(..start);
+    }
+    matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonl_telemetry_store_persists_orders_and_fills_across_restarts_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlTelemetryStore::in_state_dir(dir.path());
+        let hash = "a".repeat(64);
+
+        let o1 = store
+            .append_order(
+                1000,
+                "paper-1",
+                1,
+                &hash,
+                OrderEventInput {
+                    client_order_id: "O-1".into(),
+                    venue_order_id: None,
+                    instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                    status: "submitted".into(),
+                    side: Some("buy".into()),
+                    quantity: Some("0.010".into()),
+                    price: None,
+                    reason: None,
+                    ts_event_ns: 100,
+                },
+            )
+            .unwrap();
+        let f1 = store
+            .append_fill(
+                1005,
+                "paper-1",
+                1,
+                &hash,
+                FillEventInput {
+                    client_order_id: "O-1".into(),
+                    venue_order_id: Some("V-1".into()),
+                    trade_id: Some("T-1".into()),
+                    instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                    side: "buy".into(),
+                    quantity: "0.010".into(),
+                    price: "50000.00".into(),
+                    commission: "0.25 USDT".into(),
+                    liquidity_side: "TAKER".into(),
+                    ts_event_ns: 105,
+                },
+            )
+            .unwrap();
+        assert_eq!(o1.seq, 1);
+        assert_eq!(f1.seq, 1);
+
+        let reopened = JsonlTelemetryStore::in_state_dir(dir.path());
+        let o2 = reopened
+            .append_order(
+                1010,
+                "paper-2",
+                2,
+                &hash,
+                OrderEventInput {
+                    client_order_id: "O-2".into(),
+                    venue_order_id: Some("V-2".into()),
+                    instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                    status: "accepted".into(),
+                    side: Some("sell".into()),
+                    quantity: Some("0.010".into()),
+                    price: None,
+                    reason: None,
+                    ts_event_ns: 110,
+                },
+            )
+            .unwrap();
+        assert_eq!(o2.seq, 2);
+
+        let orders_p1 = reopened
+            .list_orders(&TelemetryQuery {
+                run_id: Some("paper-1".into()),
+                generation: Some(1),
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(orders_p1.len(), 1);
+        assert_eq!(orders_p1[0].client_order_id, "O-1");
+
+        let fills = reopened.list_fills(&TelemetryQuery::default()).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].price, "50000.00");
+    }
+
+    #[test]
+    fn jsonl_telemetry_store_rejects_corrupt_line_without_echoing_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlTelemetryStore::in_state_dir(dir.path());
+        fs::write(store.fills_path(), "{\"bad\":\"TELEM_SECRET_SENTINEL\"\n").unwrap();
+        let err = store.list_fills(&TelemetryQuery::default()).unwrap_err();
+        assert!(!err.to_string().contains("TELEM_SECRET_SENTINEL"));
+        assert!(err.to_string().contains("line 1"));
+    }
+}

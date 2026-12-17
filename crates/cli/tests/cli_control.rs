@@ -368,3 +368,116 @@ fn cli_control_submit_malformed_toml_never_echoes_secret_sentinel() {
     assert!(!stderr.contains("M3_SECRET_SENTINEL"));
     assert!(!state_dir.join("control-state.json").exists());
 }
+
+#[test]
+fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations() {
+    use mountainsea_control::{
+        ControlAccountSnapshot, ControlPositionSnapshot, FillEventInput, LocalRunControl,
+        OrderEventInput, PaperTelemetryProjection,
+    };
+    use mountainsea_core::RunId;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let spec_path = dir.path().join("paper.toml");
+    fs::write(&spec_path, PAPER_SPEC_TOML).unwrap();
+
+    let submit = cli()
+        .args(["control", "submit-paper"])
+        .arg(&spec_path)
+        .args(["--idempotency-key", "idem-telem-1", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(submit.status.success());
+
+    let control = LocalRunControl::in_state_dir(&state_dir);
+    let record = control.get_run(&RunId("paper-control-cli".into())).unwrap();
+    control
+        .record_paper_telemetry(PaperTelemetryProjection {
+            run_id: record.run_id,
+            generation: 1,
+            spec_hash: record.spec_hash,
+            quotes_received: 12,
+            trades_received: 4,
+            orders_submitted: 1,
+            orders_accepted: 1,
+            orders_rejected: 0,
+            orders_canceled: 0,
+            fills_observed: 1,
+            last_quote_bid: Some("50100.00".into()),
+            last_quote_ask: Some("50100.50".into()),
+            last_trade_price: Some("50100.20".into()),
+            last_market_data_ts_ns: Some(1_700_000_000_000_000_000),
+            account: Some(ControlAccountSnapshot {
+                venue: "BINANCE".into(),
+                equity: std::collections::BTreeMap::from([("USDT".into(), "10000.00 USDT".into())]),
+                balances_locked: std::collections::BTreeMap::new(),
+                unrealized_pnls: std::collections::BTreeMap::new(),
+                realized_pnls: std::collections::BTreeMap::new(),
+                total_pnls: std::collections::BTreeMap::new(),
+            }),
+            positions: vec![ControlPositionSnapshot {
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                net_position: "0.010".into(),
+                net_exposure: Some("501.00 USDT".into()),
+                unrealized_pnl: Some("0.20 USDT".into()),
+                realized_pnl: Some("0.00 USDT".into()),
+                total_pnl: Some("0.20 USDT".into()),
+            }],
+            new_orders: vec![OrderEventInput {
+                client_order_id: "O-CLI-1".into(),
+                venue_order_id: Some("V-CLI-1".into()),
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                status: "filled".into(),
+                side: Some("buy".into()),
+                quantity: Some("0.010".into()),
+                price: Some("50100.50".into()),
+                reason: None,
+                ts_event_ns: 1_700_000_000_000_000_000,
+            }],
+            new_fills: vec![FillEventInput {
+                client_order_id: "O-CLI-1".into(),
+                venue_order_id: Some("V-CLI-1".into()),
+                trade_id: Some("T-CLI-1".into()),
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                side: "buy".into(),
+                quantity: "0.010".into(),
+                price: "50100.50".into(),
+                commission: "0.25 USDT".into(),
+                liquidity_side: "TAKER".into(),
+                ts_event_ns: 1_700_000_000_000_000_001,
+            }],
+        })
+        .unwrap();
+
+    let telem = cli()
+        .args(["control", "telemetry", "paper-control-cli", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(telem.status.success());
+    let telem_stdout = String::from_utf8_lossy(&telem.stdout);
+    assert!(telem_stdout.contains("quotes=12"));
+    assert!(telem_stdout.contains("10000.00 USDT"));
+    assert!(telem_stdout.contains("net_position=0.010"));
+
+    let orders = cli()
+        .args(["control", "orders", "paper-control-cli", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(orders.status.success());
+    assert!(String::from_utf8_lossy(&orders.stdout).contains("O-CLI-1"));
+
+    let fills = cli()
+        .args(["control", "fills", "paper-control-cli", "--state-dir"])
+        .arg(&state_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(fills.status.success());
+    let parsed_fills: serde_json::Value = serde_json::from_slice(&fills.stdout).unwrap();
+    assert_eq!(parsed_fills.as_array().unwrap().len(), 1);
+    assert_eq!(parsed_fills[0]["price"], "50100.50");
+}

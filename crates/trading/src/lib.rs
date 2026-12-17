@@ -201,9 +201,12 @@ pub use mountainsea_nautilus::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use mountainsea_nautilus::{
-    PaperControlHooks, PaperNodeCoordinator, PaperNodeRegistrations, PaperPhase,
-    PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle, ReadinessFailure, ReadinessReport,
-    ShutdownConfig, get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
+    PaperAccountSnapshot, PaperControlHooks, PaperFillEvent, PaperNodeCoordinator,
+    PaperNodeRegistrations, PaperOrderEvent, PaperPhase, PaperPositionSnapshot,
+    PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle, PaperTelemetryDelta,
+    PaperTelemetryHandle, PaperTelemetrySink, PaperTelemetrySnapshot, ReadinessFailure,
+    ReadinessReport, ShutdownConfig, get_nautilus_runtime, run_paper_node,
+    run_paper_node_with_hooks,
 };
 #[cfg(feature = "paper-live-node")]
 pub use paper_runtime::{PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run};

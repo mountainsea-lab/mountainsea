@@ -18,6 +18,8 @@ mod runtime;
 mod shared_strategy;
 #[cfg(feature = "paper-live-node")]
 mod smoke;
+#[cfg(feature = "paper-live-node")]
+mod telemetry;
 
 #[cfg(feature = "backtest-engine")]
 pub use backtest::{
@@ -47,11 +49,17 @@ pub use readiness::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use runtime::{
-    PaperControlHooks, PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ShutdownConfig,
-    run_paper_node, run_paper_node_with_hooks,
+    PaperControlHooks, PaperNodeCoordinator, PaperRunOutcome, PaperShutdownHandle, ReadyCallback,
+    ShutdownConfig, StopCallback, StopPollCallback, TelemetryCallback, run_paper_node,
+    run_paper_node_with_hooks,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
 pub use shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};
+#[cfg(feature = "paper-live-node")]
+pub use telemetry::{
+    PaperAccountSnapshot, PaperFillEvent, PaperOrderEvent, PaperPositionSnapshot,
+    PaperTelemetryDelta, PaperTelemetryHandle, PaperTelemetrySink, PaperTelemetrySnapshot,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuilderError {

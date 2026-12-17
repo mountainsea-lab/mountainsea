@@ -4,10 +4,10 @@ use std::{fmt::Write as _, path::Path};
 
 use mountainsea_backtest::{BacktestOrchestrationError, BacktestReportV1, validate_backtest_spec};
 use mountainsea_control::{
-    AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry, LocalRunControl,
-    OutboxPayload, RunRecord, StartRunCommand, StopRunAccepted, StopRunCommand,
-    SubmitBacktestCommand, SubmitRunResult, WorkerCommandV1, WorkerStateProjection,
-    WorkerStopPolicyV1,
+    AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry, ControlFillRecord,
+    ControlOrderEventRecord, LocalRunControl, OutboxPayload, RunRecord, StartRunCommand,
+    StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult, TelemetryQuery,
+    WorkerCommandV1, WorkerStateProjection, WorkerStopPolicyV1,
 };
 use mountainsea_core::{
     RunId, RunState, SpecHash,
@@ -182,6 +182,36 @@ pub fn list_control_audit(
     })?)
 }
 
+pub fn list_control_orders(
+    state_dir: &Path,
+    run_id: &str,
+    generation: Option<u64>,
+    limit: Option<usize>,
+) -> Result<Vec<ControlOrderEventRecord>, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    let _ = control.get_run(&RunId(run_id.to_owned()))?;
+    Ok(control.list_orders(&TelemetryQuery {
+        run_id: Some(run_id.to_owned()),
+        generation,
+        limit,
+    })?)
+}
+
+pub fn list_control_fills(
+    state_dir: &Path,
+    run_id: &str,
+    generation: Option<u64>,
+    limit: Option<usize>,
+) -> Result<Vec<ControlFillRecord>, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    let _ = control.get_run(&RunId(run_id.to_owned()))?;
+    Ok(control.list_fills(&TelemetryQuery {
+        run_id: Some(run_id.to_owned()),
+        generation,
+        limit,
+    })?)
+}
+
 #[must_use]
 pub fn format_submit_result_text(result: &SubmitRunResult) -> String {
     format!(
@@ -252,6 +282,145 @@ pub fn format_run_record_text(record: &RunRecord) -> String {
             paper.final_state.as_str(),
             paper.first_market_data_observed,
             paper.finalization_completed
+        );
+    }
+    if let Some(ref telemetry) = record.telemetry {
+        let _ = writeln!(
+            out,
+            "telemetry: quotes={} trades={} orders_submitted={} accepted={} rejected={} canceled={} fills={}",
+            telemetry.quotes_received,
+            telemetry.trades_received,
+            telemetry.orders_submitted,
+            telemetry.orders_accepted,
+            telemetry.orders_rejected,
+            telemetry.orders_canceled,
+            telemetry.fills_observed
+        );
+        if let Some(ref account) = telemetry.account {
+            let _ = writeln!(
+                out,
+                "account: venue={} equity={:?} total_pnls={:?}",
+                account.venue, account.equity, account.total_pnls
+            );
+        }
+        for pos in &telemetry.positions {
+            let _ = writeln!(
+                out,
+                "position: instrument={} net_position={} unrealized_pnl={:?} realized_pnl={:?}",
+                pos.instrument_id, pos.net_position, pos.unrealized_pnl, pos.realized_pnl
+            );
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_telemetry_text(record: &RunRecord) -> String {
+    let Some(ref telemetry) = record.telemetry else {
+        return format!(
+            "No Paper telemetry recorded yet for run {} (gen={}, observed={}).",
+            record.run_id.0,
+            record.generation,
+            record.observed_state.as_str()
+        );
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "run_id: {} (gen={}, observed={})",
+        record.run_id.0,
+        record.generation,
+        record.observed_state.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "market_data: quotes={} trades={} last_bid={:?} last_ask={:?} last_trade={:?}",
+        telemetry.quotes_received,
+        telemetry.trades_received,
+        telemetry.last_quote_bid,
+        telemetry.last_quote_ask,
+        telemetry.last_trade_price
+    );
+    let _ = writeln!(
+        out,
+        "orders: submitted={} accepted={} rejected={} canceled={} fills={}",
+        telemetry.orders_submitted,
+        telemetry.orders_accepted,
+        telemetry.orders_rejected,
+        telemetry.orders_canceled,
+        telemetry.fills_observed
+    );
+    if let Some(ref account) = telemetry.account {
+        let _ = writeln!(
+            out,
+            "account: venue={} equity={:?} locked={:?} unrealized_pnls={:?} realized_pnls={:?} total_pnls={:?}",
+            account.venue,
+            account.equity,
+            account.balances_locked,
+            account.unrealized_pnls,
+            account.realized_pnls,
+            account.total_pnls
+        );
+    }
+    for pos in &telemetry.positions {
+        let _ = writeln!(
+            out,
+            "position: instrument={} net_position={} net_exposure={:?} unrealized_pnl={:?} realized_pnl={:?} total_pnl={:?}",
+            pos.instrument_id,
+            pos.net_position,
+            pos.net_exposure,
+            pos.unrealized_pnl,
+            pos.realized_pnl,
+            pos.total_pnl
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_orders_text(orders: &[ControlOrderEventRecord]) -> String {
+    if orders.is_empty() {
+        return "No order events recorded.".into();
+    }
+    let mut out = String::new();
+    for order in orders {
+        let _ = writeln!(
+            out,
+            "#{} | gen={} | {} | client_order_id={} | venue_order_id={:?} | status={} | side={:?} | qty={:?} | px={:?}",
+            order.seq,
+            order.generation,
+            order.instrument_id,
+            order.client_order_id,
+            order.venue_order_id,
+            order.status,
+            order.side,
+            order.quantity,
+            order.price
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_fills_text(fills: &[ControlFillRecord]) -> String {
+    if fills.is_empty() {
+        return "No execution fills recorded.".into();
+    }
+    let mut out = String::new();
+    for fill in fills {
+        let _ = writeln!(
+            out,
+            "#{} | gen={} | {} | side={} | qty={} | px={} | commission={} | liquidity={} | client_order_id={} | trade_id={:?}",
+            fill.seq,
+            fill.generation,
+            fill.instrument_id,
+            fill.side,
+            fill.quantity,
+            fill.price,
+            fill.commission,
+            fill.liquidity_side,
+            fill.client_order_id,
+            fill.trade_id
         );
     }
     out.trim_end().to_owned()

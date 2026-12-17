@@ -19,11 +19,12 @@ use thiserror::Error;
 
 pub mod control;
 pub use control::{
-    DEFAULT_CONTROL_STATE_DIR, format_audit_text, format_outbox_text, format_run_list_text,
-    format_run_record_text, format_stop_result_text, format_submit_result_text, get_run_status,
-    list_control_audit, list_control_outbox, list_control_runs, record_backtest_report_file,
-    record_worker_state_transition, request_stop_run, submit_backtest_run_file,
-    submit_paper_run_file,
+    DEFAULT_CONTROL_STATE_DIR, format_audit_text, format_fills_text, format_orders_text,
+    format_outbox_text, format_run_list_text, format_run_record_text, format_stop_result_text,
+    format_submit_result_text, format_telemetry_text, get_run_status, list_control_audit,
+    list_control_fills, list_control_orders, list_control_outbox, list_control_runs,
+    record_backtest_report_file, record_worker_state_transition, request_stop_run,
+    submit_backtest_run_file, submit_paper_run_file,
 };
 
 pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;

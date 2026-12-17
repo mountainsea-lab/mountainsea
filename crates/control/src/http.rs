@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use crate::{
     API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, AuditLog, AuditQuery, Clock, ControlError,
-    LocalRunControl, RunStore, StopRunCommand, SubmitBacktestCommand, WORKER_PROTOCOL_VERSION_V1,
-    WorkerStopPolicyV1,
+    LocalRunControl, RunStore, StopRunCommand, SubmitBacktestCommand, TelemetryQuery,
+    WORKER_PROTOCOL_VERSION_V1, WorkerStopPolicyV1,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -567,12 +567,18 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
             Ok(record) => HttpResponse::json(200, "OK", &json!(record)),
             Err(error) => map_control_error(error),
         },
+        ("GET", ["v1", "runs", run_id, "telemetry"]) => handle_get_telemetry(run_id, control),
+        ("GET", ["v1", "runs", run_id, "orders"]) => handle_list_orders(request, run_id, control),
+        ("GET", ["v1", "runs", run_id, "fills"]) => handle_list_fills(request, run_id, control),
         ("POST", ["v1", "runs", run_id, "stop"]) => handle_stop_run(request, run_id, control),
         ("GET", ["v1", "outbox"]) => handle_list_outbox(request, control),
         ("GET", ["v1", "audit"]) => handle_list_audit(request, control),
         (_, ["v1", "runs"])
         | (_, ["v1", "runs", "backtest"])
         | (_, ["v1", "runs", _])
+        | (_, ["v1", "runs", _, "telemetry"])
+        | (_, ["v1", "runs", _, "orders"])
+        | (_, ["v1", "runs", _, "fills"])
         | (_, ["v1", "runs", _, "stop"])
         | (_, ["v1", "outbox"])
         | (_, ["v1", "audit"]) => method_not_allowed(),
@@ -746,6 +752,96 @@ fn handle_list_outbox<S: RunStore, A: AuditLog, C: Clock>(
         Ok(entries) => HttpResponse::json(200, "OK", &json!({ "entries": entries })),
         Err(error) => map_control_error(error),
     }
+}
+
+fn handle_get_telemetry<S: RunStore, A: AuditLog, C: Clock>(
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    match control.get_run(&RunId(run_id.to_owned())) {
+        Ok(record) => HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "run_id": record.run_id.0,
+                "generation": record.generation,
+                "observed_state": record.observed_state,
+                "telemetry": record.telemetry,
+            }),
+        ),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_list_orders<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let run_key = RunId(run_id.to_owned());
+    if let Err(error) = control.get_run(&run_key) {
+        return map_control_error(error);
+    }
+    let query = match parse_telemetry_query(request, run_id) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
+    match control.list_orders(&query) {
+        Ok(orders) => HttpResponse::json(200, "OK", &json!({ "orders": orders })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_list_fills<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let run_key = RunId(run_id.to_owned());
+    if let Err(error) = control.get_run(&run_key) {
+        return map_control_error(error);
+    }
+    let query = match parse_telemetry_query(request, run_id) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
+    match control.list_fills(&query) {
+        Ok(fills) => HttpResponse::json(200, "OK", &json!({ "fills": fills })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn parse_telemetry_query(
+    request: &HttpRequest,
+    run_id: &str,
+) -> Result<TelemetryQuery, HttpResponse> {
+    let limit = match request.query.get("limit") {
+        None => None,
+        Some(raw) => Some(raw.parse::<usize>().map_err(|_| {
+            HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_query",
+                "query parameter 'limit' must be a non-negative integer",
+            )
+        })?),
+    };
+    let generation = match request.query.get("generation") {
+        None => None,
+        Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
+            HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_query",
+                "query parameter 'generation' must be a non-negative integer",
+            )
+        })?),
+    };
+    Ok(TelemetryQuery {
+        run_id: Some(run_id.to_owned()),
+        generation,
+        limit,
+    })
 }
 
 fn handle_list_audit<S: RunStore, A: AuditLog, C: Clock>(

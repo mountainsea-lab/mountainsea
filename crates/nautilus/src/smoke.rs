@@ -9,10 +9,13 @@ use nautilus_model::{
 };
 use nautilus_trading::{
     nautilus_strategy,
-    strategy::{StrategyConfig, StrategyCore},
+    strategy::{Strategy, StrategyConfig, StrategyCore},
 };
 
-use crate::readiness::StrategyReadinessReporter;
+use crate::{
+    readiness::StrategyReadinessReporter,
+    telemetry::{PaperAccountSnapshot, PaperPositionSnapshot, PaperTelemetrySink},
+};
 
 #[derive(Clone, Debug)]
 struct SubscriptionPlan {
@@ -31,8 +34,10 @@ pub struct NautilusSmokeStrategy {
     plans: Vec<SubscriptionPlan>,
     requested_instruments: HashSet<InstrumentId>,
     readiness: Option<StrategyReadinessReporter>,
+    telemetry: Option<PaperTelemetrySink>,
     logged_instruments: HashSet<InstrumentId>,
     logged_first_market_data: bool,
+    market_data_events: u64,
 }
 
 impl NautilusSmokeStrategy {
@@ -76,9 +81,91 @@ impl NautilusSmokeStrategy {
             plans,
             requested_instruments,
             readiness,
+            telemetry: None,
             logged_instruments: HashSet::new(),
             logged_first_market_data: false,
+            market_data_events: 0,
         })
+    }
+
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: PaperTelemetrySink) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+
+    fn refresh_portfolio_telemetry(&self) {
+        let Some(ref telemetry) = self.telemetry else {
+            return;
+        };
+        let Some(first_instrument) = self.requested_instruments.iter().next().copied() else {
+            return;
+        };
+        let portfolio = self.portfolio();
+        let venue = first_instrument.venue;
+        let equity = portfolio
+            .equity(&venue, None)
+            .into_iter()
+            .map(|(currency, money)| (currency.to_string(), money.to_string()))
+            .collect();
+        let balances_locked = portfolio
+            .balances_locked(&venue, None)
+            .into_iter()
+            .map(|(currency, money)| (currency.to_string(), money.to_string()))
+            .collect();
+        let unrealized_pnls = portfolio
+            .unrealized_pnls(&venue, None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(currency, money)| (currency.to_string(), money.to_string()))
+            .collect();
+        let realized_pnls = portfolio
+            .realized_pnls(&venue, None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(currency, money)| (currency.to_string(), money.to_string()))
+            .collect();
+        let total_pnls = portfolio
+            .total_pnls(&venue, None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(currency, money)| (currency.to_string(), money.to_string()))
+            .collect();
+
+        let mut instruments: Vec<InstrumentId> =
+            self.requested_instruments.iter().copied().collect();
+        instruments.sort_by_key(|id| id.to_string());
+        let positions = instruments
+            .into_iter()
+            .map(|instrument_id| PaperPositionSnapshot {
+                instrument_id: instrument_id.to_string(),
+                net_position: portfolio.net_position(&instrument_id).to_string(),
+                net_exposure: portfolio
+                    .net_exposure(&instrument_id, None)
+                    .map(|money| money.to_string()),
+                unrealized_pnl: portfolio
+                    .unrealized_pnl(&instrument_id)
+                    .map(|money| money.to_string()),
+                realized_pnl: portfolio
+                    .realized_pnl(&instrument_id)
+                    .map(|money| money.to_string()),
+                total_pnl: portfolio
+                    .total_pnl(&instrument_id)
+                    .map(|money| money.to_string()),
+            })
+            .collect();
+
+        telemetry.update_portfolio(
+            Some(PaperAccountSnapshot {
+                venue: venue.to_string(),
+                equity,
+                balances_locked,
+                unrealized_pnls,
+                realized_pnls,
+                total_pnls,
+            }),
+            positions,
+        );
     }
 
     fn note_instrument_ready(&mut self, instrument_id: InstrumentId, source: &'static str) {
@@ -105,6 +192,7 @@ nautilus_strategy!(NautilusSmokeStrategy, {
         if let Some(readiness) = &self.readiness {
             readiness.on_strategy_started();
         }
+        self.refresh_portfolio_telemetry();
 
         let plans = self.plans.clone();
         for plan in plans {
@@ -154,6 +242,17 @@ impl DataActor for NautilusSmokeStrategy {
         if let Some(readiness) = &self.readiness {
             readiness.on_quote(quote);
         }
+        if let Some(ref telemetry) = self.telemetry {
+            telemetry.record_quote(
+                quote.bid_price.to_string(),
+                quote.ask_price.to_string(),
+                quote.ts_event.as_u64(),
+            );
+        }
+        self.market_data_events = self.market_data_events.saturating_add(1);
+        if self.market_data_events == 1 || self.market_data_events % 20 == 0 {
+            self.refresh_portfolio_telemetry();
+        }
         Ok(())
     }
 
@@ -173,6 +272,13 @@ impl DataActor for NautilusSmokeStrategy {
         }
         if let Some(readiness) = &self.readiness {
             readiness.on_trade(trade);
+        }
+        if let Some(ref telemetry) = self.telemetry {
+            telemetry.record_trade(trade.price.to_string(), trade.ts_event.as_u64());
+        }
+        self.market_data_events = self.market_data_events.saturating_add(1);
+        if self.market_data_events == 1 || self.market_data_events % 20 == 0 {
+            self.refresh_portfolio_telemetry();
         }
         Ok(())
     }

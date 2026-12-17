@@ -249,6 +249,88 @@ fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
     assert_eq!(status, 200);
     assert_eq!(audit["events"].as_array().unwrap().len(), 3);
 
+    // 10. Record fenced Paper telemetry and verify /telemetry, /orders, /fills routes.
+    let spec_hash =
+        mountainsea_core::SpecHash::from_hex(created["spec_hash_hex"].as_str().unwrap()).unwrap();
+    let control_reopen = LocalRunControl::in_state_dir(dir.path());
+    control_reopen
+        .record_paper_telemetry(mountainsea_control::PaperTelemetryProjection {
+            run_id: mountainsea_core::RunId("http-paper-1".into()),
+            generation: 1,
+            spec_hash,
+            quotes_received: 25,
+            trades_received: 10,
+            orders_submitted: 1,
+            orders_accepted: 1,
+            orders_rejected: 0,
+            orders_canceled: 0,
+            fills_observed: 1,
+            last_quote_bid: Some("50000.00".into()),
+            last_quote_ask: Some("50000.10".into()),
+            last_trade_price: Some("50000.05".into()),
+            last_market_data_ts_ns: Some(1_700_000_000_000_000_000),
+            account: Some(mountainsea_control::ControlAccountSnapshot {
+                venue: "BINANCE".into(),
+                equity: std::collections::BTreeMap::from([("USDT".into(), "10000.00 USDT".into())]),
+                balances_locked: std::collections::BTreeMap::new(),
+                unrealized_pnls: std::collections::BTreeMap::new(),
+                realized_pnls: std::collections::BTreeMap::new(),
+                total_pnls: std::collections::BTreeMap::new(),
+            }),
+            positions: vec![mountainsea_control::ControlPositionSnapshot {
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                net_position: "0.010".into(),
+                net_exposure: Some("500.00 USDT".into()),
+                unrealized_pnl: Some("0.50 USDT".into()),
+                realized_pnl: Some("0.00 USDT".into()),
+                total_pnl: Some("0.50 USDT".into()),
+            }],
+            new_orders: vec![mountainsea_control::OrderEventInput {
+                client_order_id: "O-1".into(),
+                venue_order_id: Some("V-1".into()),
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                status: "accepted".into(),
+                side: Some("buy".into()),
+                quantity: Some("0.010".into()),
+                price: None,
+                reason: None,
+                ts_event_ns: 1_700_000_000_000_000_000,
+            }],
+            new_fills: vec![mountainsea_control::FillEventInput {
+                client_order_id: "O-1".into(),
+                venue_order_id: Some("V-1".into()),
+                trade_id: Some("T-1".into()),
+                instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                side: "buy".into(),
+                quantity: "0.010".into(),
+                price: "50000.10".into(),
+                commission: "0.25 USDT".into(),
+                liquidity_side: "TAKER".into(),
+                ts_event_ns: 1_700_000_000_000_000_001,
+            }],
+        })
+        .unwrap();
+
+    let (status, telem) = send_http(addr, "GET", "/v1/runs/http-paper-1/telemetry", None, None);
+    assert_eq!(status, 200);
+    assert_eq!(telem["telemetry"]["quotes_received"], 25);
+    assert_eq!(telem["telemetry"]["fills_observed"], 1);
+    assert_eq!(telem["telemetry"]["positions"][0]["net_position"], "0.010");
+
+    let (status, orders) = send_http(addr, "GET", "/v1/runs/http-paper-1/orders", None, None);
+    assert_eq!(status, 200);
+    assert_eq!(orders["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(orders["orders"][0]["client_order_id"], "O-1");
+
+    let (status, fills) = send_http(addr, "GET", "/v1/runs/http-paper-1/fills", None, None);
+    assert_eq!(status, 200);
+    assert_eq!(fills["fills"].as_array().unwrap().len(), 1);
+    assert_eq!(fills["fills"][0]["price"], "50000.10");
+
+    let (status, missing_telem) = send_http(addr, "GET", "/v1/runs/missing/telemetry", None, None);
+    assert_eq!(status, 404);
+    assert_eq!(missing_telem["error_code"], "run_not_found");
+
     handle.shutdown();
 }
 
