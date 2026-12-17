@@ -1,0 +1,33 @@
+[Unit]
+Description=MountainSea Local Control Plane HTTP/1.1 API
+Documentation=file:///opt/mountainsea/docs/mvp-v1-linux-deployment-runbook.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mountainsea
+Group=mountainsea
+WorkingDirectory=/opt/mountainsea
+EnvironmentFile=-/etc/mountainsea/control-api.env
+ExecStart=/opt/mountainsea/bin/mountainsea-control-api \
+  --state-dir /var/lib/mountainsea/control \
+  --bind 127.0.0.1:8080
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+
+# Process and filesystem hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadWritePaths=/var/lib/mountainsea/control
+
+[Install]
+WantedBy=multi-user.target
