@@ -8,6 +8,7 @@
 - [Paper 验收记录与边界说明](data-execution-clients/paper-acceptance.md)
 - [Paper 服务器逐项验证手册](data-execution-clients/server-validation-runbook.md)
 - [MVP v1 Linux 部署与运维手册](mvp-v1-linux-deployment-runbook.md)（`deploy/systemd/` 模板、`ops/*.env.example`、`deploy/scripts/verify-mvp-linux.sh` 与 `VM-0-14-ubuntu` 签收表）
+- [M4 开发任务规划：策略、数据与风控产品化](m4-strategy-data-risk-plan.md)（M4.1 多标的与 Bar 管线、M4.2 意图扩展与业务策略、M4.3 硬风控与运行期控制命令、M4.4 Parquet Catalog 流式回测、M4.5 增强指标与独立 HTML 报告）
 - [Paper Readiness 生命周期接线设计](superpowers/specs/2026-12-14-paper-readiness-wiring-design.md)（TASK7 V6 纯 MountainSea 零改上游设计）
 - [TASK1–TASK3 伪代码实现草案](data-execution-clients/config-driven-client-builders-tasks-1-3-pseudocode.md)（历史审查草案）
 
