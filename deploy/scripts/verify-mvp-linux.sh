@@ -47,12 +47,14 @@ cargo build -p mountainsea-worker --features paper-live-node --bin mountainsea-t
 
 echo "=== [4/6] Offline unit, parity, Sandbox acceptance, and HTTP API tests ==="
 cargo test --workspace --offline
+cargo test -p mountainsea-strategy --features nautilus --offline
 cargo test -p mountainsea-cli --features "binance-usdm-data backtest-engine" --offline
 cargo test -p mountainsea-nautilus --features "paper-live-node binance-usdm-data backtest-engine" --lib --tests --offline
 cargo test -p mountainsea-worker --features "paper-live-node backtest-engine" --offline
 
 echo "=== [5/6] Strict Clippy (-D warnings) ==="
 cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo clippy -p mountainsea-strategy --features nautilus --all-targets --offline -- -D warnings
 cargo clippy -p mountainsea-cli --features "binance-usdm-data backtest-engine" --all-targets --offline -- -D warnings
 cargo clippy -p mountainsea-nautilus --features "paper-live-node binance-usdm-data backtest-engine" --lib --tests --offline -- -D warnings
 cargo clippy -p mountainsea-backtest --features backtest-engine --all-targets --offline -- -D warnings
@@ -67,8 +69,10 @@ STATE_DIR="${TMP_DIR}/control-state"
 ./target/debug/mountainsea-cli validate examples/binance-usdm-btc-paper.toml
 ./target/debug/mountainsea-cli validate examples/binance-usdm-btc-paper-ema-cross.toml
 ./target/debug/mountainsea-cli validate examples/binance-usdm-multi-paper.toml
+./target/debug/mountainsea-cli validate examples/binance-usdm-multi-paper-native.toml
 ./target/debug/mountainsea-cli validate-backtest examples/binance-usdm-btc-backtest.toml
 ./target/debug/mountainsea-cli validate-backtest examples/binance-usdm-btc-backtest-bars.toml
+./target/debug/mountainsea-cli validate-backtest examples/binance-usdm-btc-backtest-native-bar.toml
 ./target/debug/mountainsea-cli control submit-backtest \
   examples/binance-usdm-btc-backtest.toml \
   --idempotency-key linux-verify-bt-1 \

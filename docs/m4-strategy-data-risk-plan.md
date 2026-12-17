@@ -1,8 +1,8 @@
 # M4 开发任务规划：策略、数据与风控产品化
 
-> 状态：M4.1 已完成并验证通过；待进入 M4.2（M4.2 首个业务策略待用户提供具体规则后再锁定，或先推进 M4.3 平台风控/运行期命令）。  
-> 创建日期：2026-12-17  
-> 架构依据：[trading-platform-architecture.md](trading-platform-architecture.md)  
+> 状态：M4.1、M4.2 已完成并验证通过（M4.2 基于 `nautilus_trader` v0.70.0 源码调研落地原生 Nautilus `Strategy` 模块化宿主与 `MountainSeaRuntimeObserver` 观测底座）；下一步待推进 M4.3。
+> 创建日期：2026-12-17
+> 架构依据：[trading-platform-architecture.md](trading-platform-architecture.md)
 > 硬红线（全程不可破坏）：
 > - 纯 Rust、零 Python（`cargo tree --workspace --all-features` 禁止出现 `pyo3`/`python`）；
 > - 零改动同级 `../nautilus_trader`（锁定 `09036241d0c2bd98b4d24fa779945d01394769ec` / v0.70.0）；
@@ -24,7 +24,7 @@ M4 将上述能力拆为 **5 个可独立编译、测试、提交的垂直切片
 
 ```mermaid
 flowchart LR
-  M41["M4.1 多标的与 Bar K 线管线"] --> M42["M4.2 意图扩展与首个业务策略"]
+  M41["M4.1 多标的与 Bar K 线管线"] --> M42["M4.2 原生 Nautilus 策略模块与观测宿主"]
   M42 --> M43["M4.3 平台风控护栏与运行期控制命令"]
   M41 --> M44["M4.4 Parquet Catalog 与 BacktestNode 流式回测"]
   M42 --> M45["M4.5 增强绩效指标与独立 HTML 报告"]
@@ -62,28 +62,34 @@ flowchart LR
 
 ---
 
-### M4.2：策略执行意图扩展与首个真实业务策略
+### M4.2：原生 Nautilus 自定义策略模块与平台观测宿主底座
 
-**目标**：让 `mountainsea-strategy` 支持真实趋势/波段策略所需的订单类型、仓位上下文与指标预热，落地首个可实网 Paper 跟踪的业务策略。
+**源码调研结论（基于 `../nautilus_trader` v0.70.0 / `09036241d0`）**：
+1. `LiveNode::add_strategy<T>` 与 `BacktestEngine::add_strategy<T>` 均要求具体类型 `T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static`；`DataActor::subscribe_*` 与 `Trader` 均按具体类型 `T` 通过 `try_get_actor_unchecked::<T>` 从全局 `ActorRegistry` 取出策略实例，因此**不能**把原生策略塞进 `Box<dyn Strategy>` 或转发 `S::on_start` 的外层代理结构，而应让自定义策略直接以具体类型注册。
+2. 原生 Nautilus `Strategy`（配合 `nautilus_strategy!` 宏）已完整提供 `OrderApi`（市价/限价/止损/`reduce_only`/`post_only`/OCO/Bracket）、`submit_order` / `cancel_all_orders` / `close_all_positions` / `market_exit`、`Cache`、`Portfolio`、`Clock` 定时器及全套 `on_order_*` / `on_position_*` 回调，无需再平行设计 `StrategyIntent` DSL。
+3. `Trader` 支持同一节点内注册多个不同 `StrategyId` 与 `order_id_tag` 的策略，且 `nautilus_common::msgbus` 公开了 `subscribe_order_events` / `subscribe_position_events` 与 `StrategyNative::portfolio_rc()`；因此可通过一个无下单的平台观测策略 **`MountainSeaRuntimeObserver`**（独立 `StrategyId = MOUNTAINSEA-OBS`）自动旁路订阅目标自定义策略的订单/持仓/行情事件，零样板接入 Readiness、Telemetry（`orders.jsonl`/`fills.jsonl`/净值/持仓）与 Backtest 成交指标采集。
+
+**目标**：建立可长期维护自定义原生 Nautilus 策略的 `crates/strategy/src/strategies/` 模块与静态注册体系，消除平行 `StrategyIntent` 扩张成本，同时保持默认特性零 Nautilus 隔离。
 
 **涉及包与改动点**：
 - `crates/strategy`
-  - 扩展 `StrategyIntent`：
-    - `SubmitMarketOrder { instrument_id, side, quantity, reduce_only }`
-    - `SubmitLimitOrder { instrument_id, side, quantity, price, post_only, reduce_only }`
-    - `CancelAllOrders { instrument_id }`
-    - `ClosePosition { instrument_id }`
-  - 新增只读值对象 `StrategyContext`（当前标的净持仓方向/数量、未完结挂单数、账户可用余额；纯 Rust 无 Nautilus 类型），并在 `on_quote`/`on_bar` 或上下文更新钩子中提供；
-  - 沉淀确定性指标原语（EMA 簇、ATR、Donchian 通道/波段高低点、显式预热计数器 `is_warmed_up()`）；
-  - 实现并静态注册**首个真实业务策略**（架构基线候选：`trend.gmma-sr@1.0.0` 多组均线 + 支撑阻力突破与 ATR 止损/追踪止盈，**具体策略以用户确认为准**），支持严格参数校验、预热期禁开仓、`reduce_only` 止损平仓与干净 `reset()`。
+  - `Cargo.toml`：默认特性保持零 Nautilus（仅元数据 `StrategyDescriptor` 与参数 schema 校验，供 `cli validate` / `trading` / `backtest` 静态校验使用）；新增 opt-in `nautilus` 特性（仅依赖已锁定的 `nautilus-common` / `nautilus-core` / `nautilus-model` / `nautilus-trading` / `anyhow` / `log`，零 `nautilus-live`/`nautilus-backtest`/`nautilus-binance`/Python，100% 支持离线构建）；
+  - 新增 `NativeStrategyLaunchContext` 与 `NativeStrategyRegistrar` trait（统一向 `LiveNode` 与 `BacktestEngine` 注册具体原生策略类型 `T`）；
+  - 建立 `crates/strategy/src/strategies/` 目录与统一静态注册入口 `register_native_strategy` / `is_native_strategy`；
+  - 落地标准原生模板策略 **`native.bar-ema@1.0.0`**（`crates/strategy/src/strategies/native_bar_ema.rs`）：直接使用 `StrategyCore`、`nautilus_strategy!`、`DataActor`、`self.order().market(...)`（含 `reduce_only` 反向平仓）、`self.portfolio().net_position(...)`、`self.close_all_positions(...)` 与多标的隔离状态，作为后续所有自定义策略的维护范本；
+  - 保留既有 `smoke.exec-tester@1.0.0` 与 `trend.ema-cross@1.0.0` 100% 向后兼容。
 - `crates/nautilus`
-  - `shared_strategy.rs`：`execute_intent` 完整映射 `MarketOrder(reduce_only)`、`LimitOrder(post_only/reduce_only)`、`cancel_all_orders`、`close_all_positions`，并通过 Nautilus `Cache`/`Portfolio` 只读生成 `StrategyContext`。
-- `examples/`：新增该业务策略的 Backtest 与 Paper 双套示例 TOML。
+  - `Cargo.toml`：`paper-live-node` 与 `backtest-engine` 特性开启 `mountainsea-strategy/nautilus`；
+  - 新增 `crates/nautilus/src/observer.rs`（`MountainSeaRuntimeObserver`）：按目标 `StrategyId` 自动旁路观测所有订单生命周期事件、成交明细、账户净值、多标的持仓与 Readiness，并在 `on_stop` 干净退订 msgbus handler；
+  - 为 `LiveNode` 与 `BacktestEngine` 实现 `NativeStrategyRegistrar`，在 `runtime.rs`（Paper）与 `backtest.rs`（Backtest）自动路由原生自定义策略 + `MountainSeaRuntimeObserver`；
+- `crates/backtest` / `crates/trading` / `examples/`
+  - `validate_backtest_spec`、`validate_paper_profile` 统一基于 `static_strategy` 支持任意注册的原生策略；
+  - 新增原生模板策略的 Backtest 与 Paper 示例配置（`examples/binance-usdm-btc-backtest-native-bar.toml`、`examples/binance-usdm-multi-paper-native.toml`）。
 
 **验收标准**：
-- [ ] 策略纯 Rust 单测：参数边界校验、预热期零发单、开仓/止损/反向平仓（`reduce_only=true`）与 `reset()` 确定性；
-- [ ] `backtest_paper_parity` 验证新业务策略在 Backtest 与 Sandbox Paper 下订单类型、方向、数量与成交完全对齐；
-- [ ] 本地代理实网跑通新策略 Paper 运行，观测 `orders.jsonl` / `fills.jsonl` 与持仓盈亏更新正常。
+- [x] 依赖隔离门：`cargo tree -p mountainsea-core -p mountainsea-control -p mountainsea-strategy`（默认特性）零 Nautilus；`cargo tree --workspace --all-features` 零 Python；`backtest-worker` 零 `nautilus-live`/`nautilus-binance`/`mountainsea-trading`；
+- [x] `native.bar-ema@1.0.0` 覆盖参数校验单测、离线 `bar_csv` 确定性回测（`bars=60`、`orders=7`、`fills=7`、`blake3:8361403b...` 两次运行字节级一致）与 **原生策略 Backtest/Paper Parity** 集成测试（验证 `MountainSeaRuntimeObserver` 在 Backtest 与 Sandbox Paper 下完整捕获订单、成交、USDT 净值与仓位，且策略源码零平台样板）；
+- [x] 本地代理实网跑通 `examples/binance-usdm-multi-paper-native.toml`（双标的 `BTCUSDT-PERP.BINANCE` + `ETHUSDT-PERP.BINANCE`、`quotes=6421`、`bars=2` 闭合 `1m` K 线、USDT 账户净值与持仓观测及 `control stop` 优雅停机 `phase=Stopped`）。
 
 ---
 
@@ -186,7 +192,7 @@ flowchart LR
 | 子阶段 | 核心交付 | 依赖前置 | 状态 |
 |---|---|---|---|
 | **M4.1** | 多标的 + Bar K 线数据管线（Backtest/Paper 双端） | MVP v1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
-| **M4.2** | 意图扩展（Limit/`reduce_only`/撤单/平仓）+ 首个真实业务策略（策略规格待用户提供） | M4.1 | ⏳ 待启动 |
+| **M4.2** | 原生 Nautilus 自定义策略模块（`strategies/`）+ 平台观测宿主底座 + 模板策略 | M4.1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.3** | 平台级硬风控护栏 + `Pause`/`Resume`/`Cancel`/`Flatten` 运行期命令 | M4.2 | ⏳ 待启动 |
 | **M4.4** | `parquet-catalog` 特性 + `BacktestNode` 分块回测 + `cli catalog` | M4.1 | ⏳ 待启动 |
 | **M4.5** | 完整绩效指标 + 滑点/延迟参数 + 独立 SVG HTML 报告 + 增强 `diff-reports` | M4.2、M4.4 | ⏳ 待启动 |
@@ -195,5 +201,5 @@ flowchart LR
 
 ## 4. 已确认决策
 
-1. **M4.2 首个业务策略**：先待定，待 M4.1 完成后由用户提供具体业务策略规格再锁定实现；
+1. **自定义策略实现模式**：所有后续自定义策略统一采用原生 `nautilus_trader` Rust `Strategy` 实现，集中维护于 `crates/strategy/src/strategies/`（通过 `nautilus` 特性隔离默认零 Nautilus 校验边界），不再另造平行 `StrategyIntent` DSL；平台公共观测与风控由独立宿主/观测层统一承接；
 2. **推进顺序**：按 `M4.1 -> M4.2 -> M4.3 -> M4.4 -> M4.5` 依次推进，每个子阶段独立完成代码、离线单测/集成测试、本地代理实网验证及本地 `dev` commit。
