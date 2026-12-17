@@ -268,22 +268,38 @@ fn run_control_paper(
         })),
         on_stop_requested: Some(Box::new(move || {
             let ctl = LocalRunControl::in_state_dir(&stop_state_dir);
-            let _ = ctl.record_worker_state(WorkerStateProjection {
-                run_id: stop_run_id.clone(),
-                generation: stop_generation,
-                spec_hash: stop_spec_hash,
-                next_state: RunState::StopRequested,
-                detail: Some("stop signal received by Paper worker".into()),
-                failure_reason: None,
-            });
-            let _ = ctl.record_worker_state(WorkerStateProjection {
-                run_id: stop_run_id.clone(),
-                generation: stop_generation,
-                spec_hash: stop_spec_hash,
-                next_state: RunState::Draining,
-                detail: Some("draining Paper runtime".into()),
-                failure_reason: None,
-            });
+            let current_state = ctl.get_run(&stop_run_id).ok().map(|r| r.observed_state);
+            if !matches!(
+                current_state,
+                Some(
+                    RunState::StopRequested
+                        | RunState::Draining
+                        | RunState::Stopped
+                        | RunState::Failed
+                )
+            ) {
+                let _ = ctl.record_worker_state(WorkerStateProjection {
+                    run_id: stop_run_id.clone(),
+                    generation: stop_generation,
+                    spec_hash: stop_spec_hash,
+                    next_state: RunState::StopRequested,
+                    detail: Some("stop signal received by Paper worker".into()),
+                    failure_reason: None,
+                });
+            }
+            if !matches!(
+                current_state,
+                Some(RunState::Draining | RunState::Stopped | RunState::Failed)
+            ) {
+                let _ = ctl.record_worker_state(WorkerStateProjection {
+                    run_id: stop_run_id.clone(),
+                    generation: stop_generation,
+                    spec_hash: stop_spec_hash,
+                    next_state: RunState::Draining,
+                    detail: Some("draining Paper runtime".into()),
+                    failure_reason: None,
+                });
+            }
         })),
         poll_stop: Some(Box::new(move || {
             let ctl = LocalRunControl::in_state_dir(&poll_state_dir);

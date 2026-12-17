@@ -1,0 +1,324 @@
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
+};
+
+use mountainsea_control::{
+    API_SCHEMA_VERSION_V1, ControlHttpConfig, ControlHttpServer, LocalRunControl,
+};
+use serde_json::{Value, json};
+
+fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    body: Option<&str>,
+    auth_header: Option<&str>,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let payload = body.unwrap_or("");
+    let auth_line = auth_header
+        .map(|value| format!("Authorization: {value}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth_line}Connection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body_text) = raw.split_once("\r\n\r\n").unwrap();
+    let status_line = head.lines().next().unwrap();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let json_body: Value = serde_json::from_str(body_text).unwrap();
+    (status, json_body)
+}
+
+fn valid_paper_submit_body(run_id: &str, idempotency_key: &str) -> Value {
+    json!({
+        "api_schema_version": API_SCHEMA_VERSION_V1,
+        "idempotency_key": idempotency_key,
+        "requested_run": {
+            "run_id": run_id,
+            "trading_profile": "paper",
+            "strategy": {
+                "key": "trend.ema-cross",
+                "version": "1.0.0",
+                "parameters": {
+                    "fast_period": 5,
+                    "slow_period": 15,
+                    "trade_size": "0.010"
+                }
+            },
+            "data_clients": [{
+                "client_id": "binance-usdm-md",
+                "venue": "binance",
+                "product": "usd_m",
+                "instruments": ["BTCUSDT-PERP.BINANCE"],
+                "subscriptions": ["quotes", "trades"],
+                "credential_reference_id": null
+            }],
+            "execution": {
+                "client_id": "binance-paper-sim",
+                "mode": "sandbox",
+                "venue": "binance",
+                "product": "usd_m",
+                "account_binding_id": "paper:btc"
+            },
+            "risk_profile": "paper-conservative"
+        }
+    })
+}
+
+fn valid_backtest_submit_body(run_id: &str, idempotency_key: &str) -> Value {
+    json!({
+        "api_schema_version": API_SCHEMA_VERSION_V1,
+        "idempotency_key": idempotency_key,
+        "data_base_dir": "examples",
+        "spec": {
+            "schema_version": 1,
+            "run_id": run_id,
+            "kind": "backtest",
+            "trading_profile": "backtest",
+            "strategy": {
+                "key": "trend.ema-cross",
+                "version": "1.0.0"
+            },
+            "strategy_parameters": {
+                "fast_period": 5,
+                "slow_period": 15,
+                "trade_size": "0.010"
+            },
+            "venue": {
+                "venue": "binance",
+                "product": "usd_m",
+                "oms_type": "netting",
+                "account_type": "margin",
+                "book_type": "l1_mbp",
+                "starting_balance": "10000.00",
+                "base_currency": "USDT",
+                "maker_fee_bps": "2",
+                "taker_fee_bps": "5"
+            },
+            "instrument": {
+                "id": "BTCUSDT-PERP.BINANCE",
+                "raw_symbol": "BTCUSDT",
+                "base_currency": "BTC",
+                "quote_currency": "USDT",
+                "settlement_currency": "USDT",
+                "price_precision": 2,
+                "size_precision": 3,
+                "price_increment": "0.10",
+                "size_increment": "0.001",
+                "margin_init": "0.05",
+                "margin_maint": "0.025"
+            },
+            "data": {
+                "format": "quote_csv",
+                "path": "data/btcusdt-perp-sample-quotes.csv"
+            },
+            "start_ts_ns": null,
+            "end_ts_ns": null,
+            "risk_profile": "backtest-default"
+        }
+    })
+}
+
+#[test]
+fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(LocalRunControl::in_state_dir(dir.path()));
+    let server =
+        ControlHttpServer::bind("127.0.0.1:0", control, ControlHttpConfig::default()).unwrap();
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    // 1. Health check.
+    let (status, health) = send_http(addr, "GET", "/healthz", None, None);
+    assert_eq!(status, 200);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["api_schema_version"], API_SCHEMA_VERSION_V1);
+
+    // 2. Submit Paper run -> 201 Created.
+    let body =
+        serde_json::to_string(&valid_paper_submit_body("http-paper-1", "idem-http-1")).unwrap();
+    let (status, created) = send_http(addr, "POST", "/v1/runs", Some(&body), None);
+    assert_eq!(status, 201);
+    assert_eq!(created["run_id"], "http-paper-1");
+    assert_eq!(created["generation"], 1);
+    assert_eq!(created["replayed"], false);
+
+    // 3. Idempotent replay -> 200 OK.
+    let (status, replayed) = send_http(addr, "POST", "/v1/runs", Some(&body), None);
+    assert_eq!(status, 200);
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["command_id"], created["command_id"]);
+
+    // 4. Conflicting spec with same idempotency key -> 409 Conflict.
+    let mut conflict = valid_paper_submit_body("http-paper-1", "idem-http-1");
+    conflict["requested_run"]["risk_profile"] = json!("different-risk");
+    let conflict_body = serde_json::to_string(&conflict).unwrap();
+    let (status, conflict_resp) = send_http(addr, "POST", "/v1/runs", Some(&conflict_body), None);
+    assert_eq!(status, 409);
+    assert_eq!(conflict_resp["error_code"], "idempotency_conflict");
+
+    // 5. Submit Backtest run -> 201 Created.
+    let bt_body =
+        serde_json::to_string(&valid_backtest_submit_body("http-bt-1", "idem-bt-1")).unwrap();
+    let (status, bt_created) = send_http(addr, "POST", "/v1/runs/backtest", Some(&bt_body), None);
+    assert_eq!(status, 201);
+    assert_eq!(bt_created["run_id"], "http-bt-1");
+
+    // 6. List runs + get status + 404 unknown run.
+    let (status, list) = send_http(addr, "GET", "/v1/runs", None, None);
+    assert_eq!(status, 200);
+    assert_eq!(list["runs"].as_array().unwrap().len(), 2);
+
+    let (status, fetched) = send_http(addr, "GET", "/v1/runs/http-paper-1", None, None);
+    assert_eq!(status, 200);
+    assert_eq!(fetched["observed_state"], "queued");
+
+    let (status, missing) = send_http(addr, "GET", "/v1/runs/does-not-exist", None, None);
+    assert_eq!(status, 404);
+    assert_eq!(missing["error_code"], "run_not_found");
+
+    // 7. Stop with stale generation -> 409 Conflict.
+    let stale_stop = serde_json::to_string(&json!({
+        "api_schema_version": 1,
+        "idempotency_key": "stop-stale",
+        "expected_generation": 99,
+        "stop_policy": "graceful"
+    }))
+    .unwrap();
+    let (status, stale_resp) = send_http(
+        addr,
+        "POST",
+        "/v1/runs/http-paper-1/stop",
+        Some(&stale_stop),
+        None,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(stale_resp["error_code"], "stale_generation");
+
+    // 8. Stop with exact generation -> 200 OK.
+    let good_stop = serde_json::to_string(&json!({
+        "api_schema_version": 1,
+        "idempotency_key": "stop-good",
+        "expected_generation": 1,
+        "stop_policy": "graceful",
+        "reason": "http stop test"
+    }))
+    .unwrap();
+    let (status, stopped) = send_http(
+        addr,
+        "POST",
+        "/v1/runs/http-paper-1/stop",
+        Some(&good_stop),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(stopped["record"]["observed_state"], "stop_requested");
+    assert_eq!(stopped["record"]["desired_state"], "stopped");
+
+    // 9. Outbox & Audit query endpoints.
+    let (status, outbox) = send_http(
+        addr,
+        "GET",
+        "/v1/outbox?run_id=http-paper-1&all=true",
+        None,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(outbox["entries"].as_array().unwrap().len(), 2);
+
+    let (status, audit) = send_http(
+        addr,
+        "GET",
+        "/v1/audit?run_id=http-paper-1&limit=3",
+        None,
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(audit["events"].as_array().unwrap().len(), 3);
+
+    handle.shutdown();
+}
+
+#[test]
+fn http_api_rejects_unknown_fields_oversized_body_and_never_echoes_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(LocalRunControl::in_state_dir(dir.path()));
+    let server =
+        ControlHttpServer::bind("127.0.0.1:0", control, ControlHttpConfig::default()).unwrap();
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    let sentinel = "HTTP_API_SECRET_SENTINEL_999";
+    let mut injected = valid_paper_submit_body("http-bad", "idem-bad");
+    injected["requested_run"]["provider_uri"] = json!(format!("https://evil/{sentinel}"));
+    let injected_body = serde_json::to_string(&injected).unwrap();
+    let (status, resp) = send_http(addr, "POST", "/v1/runs", Some(&injected_body), None);
+    assert_eq!(status, 400);
+    assert!(!resp.to_string().contains(sentinel));
+
+    // Oversized Content-Length rejected with 413 without reading/allocating 10 MiB.
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .write_all(
+            b"POST /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 413 Payload Too Large"));
+
+    handle.shutdown();
+}
+
+#[test]
+fn http_api_enforces_optional_bearer_token_and_keeps_healthz_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(LocalRunControl::in_state_dir(dir.path()));
+    let token = "CONTROL_BEARER_SECRET_TOKEN_XYZ";
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        control,
+        ControlHttpConfig {
+            bearer_token: Some(token.into()),
+        },
+    )
+    .unwrap();
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    let (status, _) = send_http(addr, "GET", "/healthz", None, None);
+    assert_eq!(status, 200);
+
+    let (status, unauth) = send_http(addr, "GET", "/v1/runs", None, None);
+    assert_eq!(status, 401);
+    assert!(!unauth.to_string().contains(token));
+
+    let (status, wrong) = send_http(addr, "GET", "/v1/runs", None, Some("Bearer wrong-token"));
+    assert_eq!(status, 401);
+    assert!(!wrong.to_string().contains(token));
+
+    let (status, ok) = send_http(
+        addr,
+        "GET",
+        "/v1/runs",
+        None,
+        Some(&format!("Bearer {token}")),
+    );
+    assert_eq!(status, 200);
+    assert!(ok["runs"].is_array());
+
+    handle.shutdown();
+}

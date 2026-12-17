@@ -17,3 +17,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[[bin]]
+name = "mountainsea-control-api"
+path = "src/bin/control-api.rs"

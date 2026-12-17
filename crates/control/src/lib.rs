@@ -4,6 +4,7 @@ use mountainsea_core::{RunId, RunSpec, RunState, config::ConfigError};
 use serde::{Deserialize, Serialize};
 
 pub mod audit;
+pub mod http;
 pub mod service;
 pub mod store;
 pub mod wire;
@@ -11,6 +12,10 @@ pub mod wire;
 pub use audit::{
     AUDIT_SCHEMA_VERSION_V1, AuditEventDraft, AuditEventKind, AuditEventV1, AuditLog, AuditQuery,
     InMemoryAuditLog, JsonlAuditLog,
+};
+pub use http::{
+    ApiErrorResponseV1, ApiStopRunRequestV1, ApiSubmitBacktestRequestV1, ControlHttpConfig,
+    ControlHttpHandle, ControlHttpServer,
 };
 pub use service::{
     BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedStopCommand, Clock,

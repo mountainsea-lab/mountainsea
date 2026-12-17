@@ -1,0 +1,129 @@
+use std::{
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+use mountainsea_control::{ControlHttpConfig, ControlHttpServer, LocalRunControl};
+
+const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    state_dir: PathBuf,
+    bind: String,
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static str> {
+    let mut args = args.into_iter();
+    let mut state_dir: Option<PathBuf> = None;
+    let mut bind = DEFAULT_BIND_ADDR.to_owned();
+
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--state-dir") => {
+                if state_dir.is_some() {
+                    return Err("duplicate --state-dir");
+                }
+                let Some(dir) = args.next() else {
+                    return Err("missing path after --state-dir");
+                };
+                state_dir = Some(PathBuf::from(dir));
+            }
+            Some("--bind") => {
+                let Some(addr) = args.next() else {
+                    return Err("missing address after --bind");
+                };
+                let addr = addr.into_string().map_err(|_| "non-utf8 --bind")?;
+                if addr.trim().is_empty() {
+                    return Err("empty --bind");
+                }
+                bind = addr;
+            }
+            Some("--help") | Some("-h") => {
+                return Err("help");
+            }
+            _ => return Err("unexpected argument"),
+        }
+    }
+
+    let Some(state_dir) = state_dir else {
+        return Err("missing required --state-dir");
+    };
+    Ok(Args { state_dir, bind })
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("mountainsea control api: {error}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args_os();
+    let _program = args.next();
+    let parsed = parse_args(args).map_err(|_| {
+        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>]\nOptional env: MOUNTAINSEA_CONTROL_API_TOKEN (enables Bearer auth on /v1/*)"
+    })?;
+
+    let bearer_token = env::var("MOUNTAINSEA_CONTROL_API_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let auth_label = if bearer_token.is_some() {
+        "bearer-token-enabled (redacted)"
+    } else {
+        "unauthenticated"
+    };
+
+    let control = Arc::new(LocalRunControl::in_state_dir(&parsed.state_dir));
+    let server =
+        ControlHttpServer::bind(&parsed.bind, control, ControlHttpConfig { bearer_token })?;
+    eprintln!(
+        "mountainsea-control-api listening on http://{} state_dir={} auth={}",
+        server.local_addr(),
+        parsed.state_dir.display(),
+        auth_label
+    );
+
+    let shutdown = AtomicBool::new(false);
+    server.serve_until(&shutdown);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, DEFAULT_BIND_ADDR, parse_args};
+    use std::{ffi::OsString, path::PathBuf};
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_state_dir_and_optional_bind_address() {
+        assert_eq!(
+            parse_args(args(&["--state-dir", "control-state"])),
+            Ok(Args {
+                state_dir: PathBuf::from("control-state"),
+                bind: DEFAULT_BIND_ADDR.into(),
+            })
+        );
+        assert_eq!(
+            parse_args(args(&["--state-dir", "state", "--bind", "127.0.0.1:9090"])),
+            Ok(Args {
+                state_dir: PathBuf::from("state"),
+                bind: "127.0.0.1:9090".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_state_dir_or_bad_flags() {
+        assert!(parse_args(args(&[])).is_err());
+        assert!(parse_args(args(&["--state-dir"])).is_err());
+        assert!(parse_args(args(&["--state-dir", "s", "--bind", ""])).is_err());
+        assert!(parse_args(args(&["--state-dir", "s", "--unknown"])).is_err());
+    }
+}

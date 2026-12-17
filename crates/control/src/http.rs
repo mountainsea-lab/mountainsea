@@ -1,0 +1,870 @@
+//! Pure-Rust HTTP/1.1 JSON ingress adapter for the local control plane.
+//!
+//! Intentionally depends only on `std::net` + `serde_json` + `mountainsea-control` domain types:
+//! no Nautilus runtime, no Python, no `unsafe`, bounded request sizes, and zero secret echoing.
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use mountainsea_core::{BacktestRunSpec, RunId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, AuditLog, AuditQuery, Clock, ControlError,
+    LocalRunControl, RunStore, StopRunCommand, SubmitBacktestCommand, WORKER_PROTOCOL_VERSION_V1,
+    WorkerStopPolicyV1,
+};
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSubmitBacktestRequestV1 {
+    pub api_schema_version: u32,
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub data_base_dir: Option<String>,
+    pub spec: BacktestRunSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiStopRunRequestV1 {
+    pub api_schema_version: u32,
+    pub idempotency_key: String,
+    pub expected_generation: u64,
+    #[serde(default = "default_graceful_stop")]
+    pub stop_policy: WorkerStopPolicyV1,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+const fn default_graceful_stop() -> WorkerStopPolicyV1 {
+    WorkerStopPolicyV1::Graceful
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorResponseV1 {
+    pub error_code: &'static str,
+    pub message: String,
+}
+
+/// Configuration for [`ControlHttpServer`].
+#[derive(Clone, Default)]
+pub struct ControlHttpConfig {
+    /// Optional bearer token required on `/v1/*` routes (`Authorization: Bearer <token>`).
+    /// `/healthz` remains accessible for liveness checks. Never logged or echoed.
+    pub bearer_token: Option<String>,
+}
+
+impl std::fmt::Debug for ControlHttpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlHttpConfig")
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Bound pure-Rust HTTP/1.1 server exposing the v1 control-plane JSON routes.
+pub struct ControlHttpServer<S, A, C> {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    control: Arc<LocalRunControl<S, A, C>>,
+    config: ControlHttpConfig,
+}
+
+/// Background server handle supporting clean shutdown and thread join.
+pub struct ControlHttpHandle {
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ControlHttpHandle {
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ControlHttpHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl<S, A, C> ControlHttpServer<S, A, C>
+where
+    S: RunStore + 'static,
+    A: AuditLog + 'static,
+    C: Clock + 'static,
+{
+    /// Binds a TCP listener at `bind_addr` (e.g. `"127.0.0.1:8080"` or `"127.0.0.1:0"`).
+    pub fn bind(
+        bind_addr: &str,
+        control: Arc<LocalRunControl<S, A, C>>,
+        config: ControlHttpConfig,
+    ) -> Result<Self, ControlError> {
+        let listener = TcpListener::bind(bind_addr).map_err(|error| {
+            ControlError::Storage(format!(
+                "failed to bind control HTTP listener ({})",
+                error.kind()
+            ))
+        })?;
+        let local_addr = listener.local_addr().map_err(|error| {
+            ControlError::Storage(format!(
+                "failed to inspect bound control HTTP address ({})",
+                error.kind()
+            ))
+        })?;
+        listener.set_nonblocking(true).map_err(|error| {
+            ControlError::Storage(format!(
+                "failed to configure nonblocking listener ({})",
+                error.kind()
+            ))
+        })?;
+        Ok(Self {
+            listener,
+            local_addr,
+            control,
+            config,
+        })
+    }
+
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Spawns the HTTP accept loop on a dedicated background thread and returns a shutdown handle.
+    pub fn spawn(self) -> ControlHttpHandle {
+        let local_addr = self.local_addr;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown);
+        let join = thread::spawn(move || {
+            self.serve_until(&shutdown_flag);
+        });
+        ControlHttpHandle {
+            local_addr,
+            shutdown,
+            join: Some(join),
+        }
+    }
+
+    /// Runs the HTTP accept loop on the current thread until `shutdown` becomes `true`.
+    pub fn serve_until(self, shutdown: &AtomicBool) {
+        let config = Arc::new(self.config);
+        while !shutdown.load(Ordering::SeqCst) {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    let control = Arc::clone(&self.control);
+                    let config = Arc::clone(&config);
+                    thread::spawn(move || {
+                        handle_connection(stream, control.as_ref(), config.as_ref());
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(_) => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+            }
+        }
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct HttpResponse {
+    status: u16,
+    reason: &'static str,
+    body: String,
+}
+
+impl HttpResponse {
+    fn json(status: u16, reason: &'static str, value: &Value) -> Self {
+        let body = serde_json::to_string_pretty(value).unwrap_or_else(|_| {
+            "{\"error_code\":\"internal\",\"message\":\"serialization error\"}".into()
+        });
+        Self {
+            status,
+            reason,
+            body,
+        }
+    }
+
+    fn error(
+        status: u16,
+        reason: &'static str,
+        error_code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        let payload = ApiErrorResponseV1 {
+            error_code,
+            message: message.into(),
+        };
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| {
+            "{\"error_code\":\"internal\",\"message\":\"serialization error\"}".into()
+        });
+        Self {
+            status,
+            reason,
+            body,
+        }
+    }
+}
+
+fn handle_connection<S: RunStore, A: AuditLog, C: Clock>(
+    mut stream: TcpStream,
+    control: &LocalRunControl<S, A, C>,
+    config: &ControlHttpConfig,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+
+    let response = match read_http_request(&mut stream) {
+        Ok(request) => route_request(&request, control, config),
+        Err(response) => response,
+    };
+
+    let _ = write_http_response(&mut stream, &response);
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let bytes_read =
+        read_bounded_line(&mut reader, &mut request_line, MAX_HEADER_BYTES).map_err(|_| {
+            HttpResponse::error(
+                400,
+                "Bad Request",
+                "bad_request",
+                "invalid HTTP request line",
+            )
+        })?;
+    if bytes_read == 0 {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "bad_request",
+            "empty HTTP request",
+        ));
+    }
+
+    let parts: Vec<&str> = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split(' ')
+        .collect();
+    if parts.len() != 3 {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "bad_request",
+            "malformed HTTP request line",
+        ));
+    }
+    let method = parts[0].to_owned();
+    let raw_target = parts[1];
+    let version = parts[2];
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpResponse::error(
+            505,
+            "HTTP Version Not Supported",
+            "unsupported_http_version",
+            "only HTTP/1.0 and HTTP/1.1 are supported",
+        ));
+    }
+
+    let (path, query) = parse_target(raw_target)?;
+
+    let mut headers = BTreeMap::new();
+    let mut header_bytes = bytes_read;
+    let mut header_count = 0usize;
+    loop {
+        let mut line = String::new();
+        let count = read_bounded_line(
+            &mut reader,
+            &mut line,
+            MAX_HEADER_BYTES.saturating_sub(header_bytes),
+        )
+        .map_err(|_| {
+            HttpResponse::error(
+                431,
+                "Request Header Fields Too Large",
+                "headers_too_large",
+                "HTTP headers exceed limit",
+            )
+        })?;
+        if count == 0 {
+            break;
+        }
+        header_bytes = header_bytes.saturating_add(count);
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(HttpResponse::error(
+                431,
+                "Request Header Fields Too Large",
+                "too_many_headers",
+                "too many HTTP headers",
+            ));
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            return Err(HttpResponse::error(
+                400,
+                "Bad Request",
+                "bad_header",
+                "malformed HTTP header",
+            ));
+        };
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+    }
+
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|val| !val.eq_ignore_ascii_case("identity"))
+    {
+        return Err(HttpResponse::error(
+            501,
+            "Not Implemented",
+            "unsupported_transfer_encoding",
+            "chunked transfer encoding is not supported; send Content-Length",
+        ));
+    }
+
+    let content_length = match headers.get("content-length") {
+        None => 0usize,
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_content_length",
+                "invalid Content-Length header",
+            )
+        })?,
+    };
+    if content_length > MAX_BODY_BYTES {
+        return Err(HttpResponse::error(
+            413,
+            "Payload Too Large",
+            "payload_too_large",
+            format!("request body exceeds {MAX_BODY_BYTES} byte limit"),
+        ));
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).map_err(|_| {
+            HttpResponse::error(
+                400,
+                "Bad Request",
+                "incomplete_body",
+                "failed to read full HTTP request body",
+            )
+        })?;
+    }
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> Result<usize, ()> {
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf().map_err(|_| ())?;
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        let (consume, found_newline) = match buf.iter().position(|byte| *byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (buf.len(), false),
+        };
+        if total + consume > max_bytes {
+            return Err(());
+        }
+        let chunk = std::str::from_utf8(&buf[..consume]).map_err(|_| ())?;
+        out.push_str(chunk);
+        reader.consume(consume);
+        total += consume;
+        if found_newline {
+            return Ok(total);
+        }
+    }
+}
+
+fn parse_target(target: &str) -> Result<(String, BTreeMap<String, String>), HttpResponse> {
+    if !target.starts_with('/') {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "bad_target",
+            "request path must start with '/'",
+        ));
+    }
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    let path = percent_decode(raw_path).map_err(|_| {
+        HttpResponse::error(
+            400,
+            "Bad Request",
+            "bad_path_encoding",
+            "invalid percent-encoding in URL path",
+        )
+    })?;
+    let mut query = BTreeMap::new();
+    if let Some(raw_query) = raw_query {
+        for pair in raw_query.split('&').filter(|entry| !entry.is_empty()) {
+            let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode(raw_key).map_err(|_| {
+                HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "bad_query_encoding",
+                    "invalid percent-encoding in query key",
+                )
+            })?;
+            let value = percent_decode(raw_value).map_err(|_| {
+                HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "bad_query_encoding",
+                    "invalid percent-encoding in query value",
+                )
+            })?;
+            query.insert(key, value);
+        }
+    }
+    Ok((path, query))
+}
+
+fn percent_decode(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = decode_hex(bytes[i + 1]).ok_or(())?;
+            let lo = decode_hex(bytes[i + 2]).ok_or(())?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+const fn decode_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn route_request<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+    config: &ControlHttpConfig,
+) -> HttpResponse {
+    if request.path == "/healthz" {
+        if request.method != "GET" {
+            return method_not_allowed();
+        }
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "status": "ok",
+                "api_schema_version": API_SCHEMA_VERSION_V1,
+                "worker_protocol_version": WORKER_PROTOCOL_VERSION_V1,
+            }),
+        );
+    }
+
+    if let Some(ref expected_token) = config.bearer_token
+        && !is_authorized(&request.headers, expected_token)
+    {
+        return HttpResponse::error(
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid bearer token",
+        );
+    }
+
+    let segments: Vec<&str> = request
+        .path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+
+    match (request.method.as_str(), segments.as_slice()) {
+        ("POST", ["v1", "runs"]) => handle_submit_paper(request, control),
+        ("POST", ["v1", "runs", "backtest"]) => handle_submit_backtest(request, control),
+        ("GET", ["v1", "runs"]) => match control.list_runs() {
+            Ok(runs) => HttpResponse::json(200, "OK", &json!({ "runs": runs })),
+            Err(error) => map_control_error(error),
+        },
+        ("GET", ["v1", "runs", run_id]) => match control.get_run(&RunId((*run_id).to_owned())) {
+            Ok(record) => HttpResponse::json(200, "OK", &json!(record)),
+            Err(error) => map_control_error(error),
+        },
+        ("POST", ["v1", "runs", run_id, "stop"]) => handle_stop_run(request, run_id, control),
+        ("GET", ["v1", "outbox"]) => handle_list_outbox(request, control),
+        ("GET", ["v1", "audit"]) => handle_list_audit(request, control),
+        (_, ["v1", "runs"])
+        | (_, ["v1", "runs", "backtest"])
+        | (_, ["v1", "runs", _])
+        | (_, ["v1", "runs", _, "stop"])
+        | (_, ["v1", "outbox"])
+        | (_, ["v1", "audit"]) => method_not_allowed(),
+        _ => HttpResponse::error(404, "Not Found", "not_found", "route not found"),
+    }
+}
+
+fn handle_submit_paper<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiSubmitRunRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiSubmitRunRequestV1 JSON payload",
+            );
+        }
+    };
+    match control.submit_api_request_v1(payload, Vec::new()) {
+        Ok(result) => {
+            let (status, reason) = if result.replayed {
+                (200, "OK")
+            } else {
+                (201, "Created")
+            };
+            HttpResponse::json(
+                status,
+                reason,
+                &json!({
+                    "run_id": result.accepted.run_id.0,
+                    "generation": result.accepted.generation,
+                    "replayed": result.replayed,
+                    "command_id": result.command_id,
+                    "spec_hash_hex": result.spec_hash_hex,
+                    "record": result.record,
+                    "outbox_entry": result.outbox_entry,
+                }),
+            )
+        }
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_submit_backtest<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiSubmitBacktestRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiSubmitBacktestRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.submit_backtest_run(SubmitBacktestCommand {
+        idempotency_key: payload.idempotency_key,
+        generation: payload.generation,
+        spec: payload.spec,
+        data_base_dir: payload.data_base_dir,
+    }) {
+        Ok(result) => {
+            let (status, reason) = if result.replayed {
+                (200, "OK")
+            } else {
+                (201, "Created")
+            };
+            HttpResponse::json(
+                status,
+                reason,
+                &json!({
+                    "run_id": result.accepted.run_id.0,
+                    "generation": result.accepted.generation,
+                    "replayed": result.replayed,
+                    "command_id": result.command_id,
+                    "spec_hash_hex": result.spec_hash_hex,
+                    "record": result.record,
+                    "outbox_entry": result.outbox_entry,
+                }),
+            )
+        }
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_stop_run<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiStopRunRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiStopRunRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.request_stop(StopRunCommand {
+        idempotency_key: payload.idempotency_key,
+        run_id: RunId(run_id.to_owned()),
+        expected_generation: payload.expected_generation,
+        stop_policy: payload.stop_policy,
+        reason: payload.reason,
+    }) {
+        Ok(accepted) => HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "run_id": accepted.run_id.0,
+                "generation": accepted.generation,
+                "replayed": accepted.replayed,
+                "command_id": accepted.command_id,
+                "record": accepted.record,
+            }),
+        ),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_list_outbox<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let run_id = request.query.get("run_id").map(|id| RunId(id.clone()));
+    let all = match request.query.get("all").map(String::as_str) {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_query",
+                "query parameter 'all' must be true or false",
+            );
+        }
+    };
+    match control.list_outbox(run_id.as_ref(), !all) {
+        Ok(entries) => HttpResponse::json(200, "OK", &json!({ "entries": entries })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_list_audit<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let run_id = request.query.get("run_id").cloned();
+    let limit = match request.query.get("limit") {
+        None => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "invalid_query",
+                    "query parameter 'limit' must be a non-negative integer",
+                );
+            }
+        },
+    };
+    match control.list_audit(&AuditQuery { run_id, limit }) {
+        Ok(events) => HttpResponse::json(200, "OK", &json!({ "events": events })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn map_control_error(error: ControlError) -> HttpResponse {
+    match error {
+        ControlError::EmptyIdempotencyKey => HttpResponse::error(
+            400,
+            "Bad Request",
+            "empty_idempotency_key",
+            error.to_string(),
+        ),
+        ControlError::Rejected(_) => {
+            HttpResponse::error(400, "Bad Request", "rejected", error.to_string())
+        }
+        ControlError::Wire(_) => HttpResponse::error(
+            400,
+            "Bad Request",
+            "wire_validation_failed",
+            error.to_string(),
+        ),
+        ControlError::Validation(_) => HttpResponse::error(
+            400,
+            "Bad Request",
+            "static_validation_failed",
+            error.to_string(),
+        ),
+        ControlError::RunNotFound { .. } => {
+            HttpResponse::error(404, "Not Found", "run_not_found", error.to_string())
+        }
+        ControlError::IdempotencyConflict { .. } => {
+            HttpResponse::error(409, "Conflict", "idempotency_conflict", error.to_string())
+        }
+        ControlError::RunAlreadyExists { .. } => {
+            HttpResponse::error(409, "Conflict", "run_already_exists", error.to_string())
+        }
+        ControlError::StaleGeneration { .. } => {
+            HttpResponse::error(409, "Conflict", "stale_generation", error.to_string())
+        }
+        ControlError::SpecHashMismatch { .. } => {
+            HttpResponse::error(409, "Conflict", "spec_hash_mismatch", error.to_string())
+        }
+        ControlError::InvalidStateTransition { .. } => HttpResponse::error(
+            409,
+            "Conflict",
+            "invalid_state_transition",
+            error.to_string(),
+        ),
+        ControlError::Storage(_) => HttpResponse::error(
+            500,
+            "Internal Server Error",
+            "storage_error",
+            error.to_string(),
+        ),
+    }
+}
+
+fn method_not_allowed() -> HttpResponse {
+    HttpResponse::error(
+        405,
+        "Method Not Allowed",
+        "method_not_allowed",
+        "HTTP method not allowed for this route",
+    )
+}
+
+fn is_authorized(headers: &BTreeMap<String, String>, expected_token: &str) -> bool {
+    let Some(header) = headers.get("authorization") else {
+        return false;
+    };
+    let Some(provided) = header.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+fn write_http_response(stream: &mut TcpStream, response: &HttpResponse) -> std::io::Result<()> {
+    let body_bytes = response.body.as_bytes();
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        response.status,
+        response.reason,
+        body_bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body_bytes)?;
+    stream.flush()
+}
