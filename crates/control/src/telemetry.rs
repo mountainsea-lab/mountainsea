@@ -59,6 +59,12 @@ pub struct ControlTelemetrySummary {
     pub last_market_data_ts_ns: Option<u64>,
     pub account: Option<ControlAccountSnapshot>,
     pub positions: Vec<ControlPositionSnapshot>,
+    #[serde(default)]
+    pub strategy_paused: bool,
+    #[serde(default)]
+    pub risk_kill_switch_tripped: bool,
+    #[serde(default)]
+    pub risk_denials: u64,
     pub updated_at_unix_ms: u64,
 }
 

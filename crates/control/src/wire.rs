@@ -2,8 +2,8 @@
 //! Convert between these DTOs and domain `RunSpec` through explicit, validated mappings.
 use mountainsea_core::{
     AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
-    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef,
-    SpecHash, StrategyRef, TradingProfile, Venue,
+    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RiskLimitsSpec, RunId, RunKind,
+    RunSpec, SecretRef, SpecHash, StrategyRef, TradingProfile, Venue,
     config::{ConfigError, canonical_spec_hash, validate_static},
     empty_strategy_parameters,
 };
@@ -55,6 +55,8 @@ pub struct ApiRunInputV1 {
     pub data_clients: Vec<ApiDataClientInputV1>,
     pub execution: ApiPaperExecutionInputV1,
     pub risk_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_limits: Option<RiskLimitsSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +103,38 @@ pub struct WorkerCommandEnvelopeV1 {
     pub command: WorkerCommandV1,
 }
 
+/// Operator-initiated runtime control action for an active Paper/trading run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeControlAction {
+    PauseStrategy,
+    ResumeStrategy,
+    CancelOpenOrders,
+    FlattenPositions,
+}
+
+impl RuntimeControlAction {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PauseStrategy => "pause_strategy",
+            Self::ResumeStrategy => "resume_strategy",
+            Self::CancelOpenOrders => "cancel_open_orders",
+            Self::FlattenPositions => "flatten_positions",
+        }
+    }
+
+    #[must_use]
+    pub const fn command_prefix(self) -> &'static str {
+        match self {
+            Self::PauseStrategy => "paper-pause",
+            Self::ResumeStrategy => "paper-resume",
+            Self::CancelOpenOrders => "paper-cancel-orders",
+            Self::FlattenPositions => "paper-flatten",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
@@ -113,6 +147,10 @@ pub enum WorkerCommandV1 {
     StopRun {
         stop_policy: WorkerStopPolicyV1,
     },
+    PauseStrategy,
+    ResumeStrategy,
+    CancelOpenOrders,
+    FlattenPositions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +164,8 @@ pub struct WorkerRunSpecV1 {
     pub data_clients: Vec<ApiDataClientInputV1>,
     pub execution: ApiPaperExecutionInputV1,
     pub risk_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_limits: Option<RiskLimitsSpec>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +240,9 @@ pub enum ValidatedWorkerAction {
     },
     StopRun {
         stop_policy: WorkerStopPolicyV1,
+    },
+    RuntimeControl {
+        action: RuntimeControlAction,
     },
 }
 
@@ -296,6 +339,7 @@ impl WorkerRunSpecV1 {
                 )?,
             },
             risk_profile: require_non_empty(spec.risk_profile.clone(), "risk_profile")?,
+            risk_limits: spec.risk_limits.clone().filter(|limits| !limits.is_empty()),
         })
     }
 }
@@ -318,6 +362,7 @@ pub fn map_api_submit_request_v1(
         run.data_clients,
         run.execution,
         run.risk_profile,
+        run.risk_limits,
     )?;
     let spec_hash = canonical_spec_hash(&spec);
     Ok(ValidatedApiSubmission {
@@ -358,6 +403,7 @@ pub fn map_worker_command_envelope_v1(
                 run_spec.data_clients,
                 run_spec.execution,
                 run_spec.risk_profile,
+                run_spec.risk_limits,
             )?;
             let computed_hash = canonical_spec_hash(&spec);
             if computed_hash != envelope.spec_hash {
@@ -369,6 +415,18 @@ pub fn map_worker_command_envelope_v1(
             }
         }
         WorkerCommandV1::StopRun { stop_policy } => ValidatedWorkerAction::StopRun { stop_policy },
+        WorkerCommandV1::PauseStrategy => ValidatedWorkerAction::RuntimeControl {
+            action: RuntimeControlAction::PauseStrategy,
+        },
+        WorkerCommandV1::ResumeStrategy => ValidatedWorkerAction::RuntimeControl {
+            action: RuntimeControlAction::ResumeStrategy,
+        },
+        WorkerCommandV1::CancelOpenOrders => ValidatedWorkerAction::RuntimeControl {
+            action: RuntimeControlAction::CancelOpenOrders,
+        },
+        WorkerCommandV1::FlattenPositions => ValidatedWorkerAction::RuntimeControl {
+            action: RuntimeControlAction::FlattenPositions,
+        },
     };
 
     Ok(ValidatedWorkerCommand {
@@ -389,6 +447,7 @@ fn map_common_run_fields(
     data_clients: Vec<ApiDataClientInputV1>,
     execution: ApiPaperExecutionInputV1,
     risk_profile: String,
+    risk_limits: Option<RiskLimitsSpec>,
 ) -> Result<RunSpec, WireMappingError> {
     let run_id = RunId(require_non_empty(run_id, "run_id")?);
     if !strategy.parameters.is_object() {
@@ -418,6 +477,7 @@ fn map_common_run_fields(
         data_clients,
         execution,
         risk_profile,
+        risk_limits: risk_limits.filter(|limits| !limits.is_empty()),
     };
     validate_static(&spec)?;
     Ok(spec)
@@ -599,6 +659,7 @@ mod tests {
                     account_binding_id: "paper:btc".into(),
                 },
                 risk_profile: "paper-conservative".into(),
+                risk_limits: None,
             },
         }
     }
@@ -639,6 +700,7 @@ mod tests {
                         account_binding_id: "acct".into(),
                     },
                     risk_profile: "r".into(),
+                    risk_limits: None,
                 },
                 authorization_refs: vec!["auth-ref-1".into()],
             },
@@ -686,7 +748,8 @@ mod tests {
                 assert_eq!(*spec, submission.spec);
                 assert_eq!(authorization_refs, vec!["auth-ref-1".to_owned()]);
             }
-            ValidatedWorkerAction::StopRun { .. } => panic!("expected StartPaperRun"),
+            ValidatedWorkerAction::StopRun { .. }
+            | ValidatedWorkerAction::RuntimeControl { .. } => panic!("expected StartPaperRun"),
         }
     }
 
@@ -879,7 +942,8 @@ mod tests {
                     validated.spec.data_clients[0].subscriptions
                 );
             }
-            ValidatedWorkerAction::StopRun { .. } => panic!("expected StartPaperRun"),
+            ValidatedWorkerAction::StopRun { .. }
+            | ValidatedWorkerAction::RuntimeControl { .. } => panic!("expected StartPaperRun"),
         }
 
         // Second-level bars must be rejected on wire boundary.

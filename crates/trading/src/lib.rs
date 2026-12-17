@@ -201,12 +201,13 @@ pub use mountainsea_nautilus::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use mountainsea_nautilus::{
-    PaperAccountSnapshot, PaperControlHooks, PaperFillEvent, PaperNodeCoordinator,
-    PaperNodeRegistrations, PaperOrderEvent, PaperPhase, PaperPositionSnapshot,
-    PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle, PaperTelemetryDelta,
-    PaperTelemetryHandle, PaperTelemetrySink, PaperTelemetrySnapshot, ReadinessFailure,
-    ReadinessReport, ShutdownConfig, get_nautilus_runtime, run_paper_node,
-    run_paper_node_with_hooks,
+    CompletedRuntimeCommand, PaperAccountSnapshot, PaperControlHooks, PaperFillEvent,
+    PaperNodeCoordinator, PaperNodeRegistrations, PaperOrderEvent, PaperPhase,
+    PaperPositionSnapshot, PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle,
+    PaperTelemetryDelta, PaperTelemetryHandle, PaperTelemetrySink, PaperTelemetrySnapshot,
+    PlatformRiskLimits, PlatformRiskSnapshot, ReadinessFailure, ReadinessReport,
+    RuntimeControlCallback, RuntimeControlCommandKind, RuntimeControlHandle, ShutdownConfig,
+    get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
 };
 #[cfg(feature = "paper-live-node")]
 pub use paper_runtime::{PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run};
@@ -248,6 +249,7 @@ mod tests {
                 account_binding: AccountBinding("paper:btc".into()),
             },
             risk_profile: "paper-conservative".into(),
+            risk_limits: None,
         }
     }
 

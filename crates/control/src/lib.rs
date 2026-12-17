@@ -15,14 +15,15 @@ pub use audit::{
     InMemoryAuditLog, JsonlAuditLog,
 };
 pub use http::{
-    ApiErrorResponseV1, ApiStopRunRequestV1, ApiSubmitBacktestRequestV1, ControlHttpConfig,
-    ControlHttpHandle, ControlHttpServer,
+    ApiErrorResponseV1, ApiRuntimeControlRequestV1, ApiStopRunRequestV1,
+    ApiSubmitBacktestRequestV1, ControlHttpConfig, ControlHttpHandle, ControlHttpServer,
 };
 pub use service::{
-    BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedStopCommand, Clock,
-    DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl, PaperOutcomeProjection,
-    PaperTelemetryProjection, StopRunAccepted, StopRunCommand, SubmitBacktestCommand,
-    SubmitRunResult, SystemClock, WorkerStateProjection,
+    BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedRuntimeCommand,
+    ClaimedStopCommand, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl,
+    PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck, RuntimeControlAccepted,
+    RuntimeControlCommand, StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult,
+    SystemClock, WorkerStateProjection,
 };
 pub use store::{
     BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
@@ -37,10 +38,10 @@ pub use telemetry::{
 };
 pub use wire::{
     API_SCHEMA_VERSION_V1, ApiDataClientInputV1, ApiPaperExecutionInputV1, ApiRunInputV1,
-    ApiStrategyRefV1, ApiSubmitRunRequestV1, ValidatedApiSubmission, ValidatedWorkerAction,
-    ValidatedWorkerCommand, WORKER_PROTOCOL_VERSION_V1, WORKER_SPEC_SCHEMA_VERSION_V1,
-    WireMappingError, WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1,
-    WorkerStopPolicyV1, map_api_submit_request_v1, map_worker_command_envelope_v1,
+    ApiStrategyRefV1, ApiSubmitRunRequestV1, RuntimeControlAction, ValidatedApiSubmission,
+    ValidatedWorkerAction, ValidatedWorkerCommand, WORKER_PROTOCOL_VERSION_V1,
+    WORKER_SPEC_SCHEMA_VERSION_V1, WireMappingError, WorkerCommandEnvelopeV1, WorkerCommandV1,
+    WorkerRunSpecV1, WorkerStopPolicyV1, map_api_submit_request_v1, map_worker_command_envelope_v1,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

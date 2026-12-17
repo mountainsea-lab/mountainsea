@@ -5,9 +5,10 @@ use std::{fmt::Write as _, path::Path};
 use mountainsea_backtest::{BacktestOrchestrationError, BacktestReportV1, validate_backtest_spec};
 use mountainsea_control::{
     AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry, ControlFillRecord,
-    ControlOrderEventRecord, LocalRunControl, OutboxPayload, RunRecord, StartRunCommand,
-    StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult, TelemetryQuery,
-    WorkerCommandV1, WorkerStateProjection, WorkerStopPolicyV1,
+    ControlOrderEventRecord, LocalRunControl, OutboxPayload, RunRecord, RuntimeControlAccepted,
+    RuntimeControlAction, RuntimeControlCommand, StartRunCommand, StopRunAccepted, StopRunCommand,
+    SubmitBacktestCommand, SubmitRunResult, TelemetryQuery, WorkerCommandV1, WorkerStateProjection,
+    WorkerStopPolicyV1,
 };
 use mountainsea_core::{
     RunId, RunState, SpecHash,
@@ -87,6 +88,26 @@ pub fn request_stop_run(
         run_id: RunId(run_id.to_owned()),
         expected_generation,
         stop_policy,
+        reason,
+    })?)
+}
+
+/// Issues a fenced runtime control command (`pause` / `resume` / `cancel-orders` / `flatten`)
+/// against an active Paper trading run.
+pub fn request_runtime_control(
+    state_dir: &Path,
+    run_id: &str,
+    expected_generation: u64,
+    idempotency_key: String,
+    action: RuntimeControlAction,
+    reason: Option<String>,
+) -> Result<RuntimeControlAccepted, CliError> {
+    let control = LocalRunControl::in_state_dir(state_dir);
+    Ok(control.issue_runtime_control(RuntimeControlCommand {
+        idempotency_key,
+        run_id: RunId(run_id.to_owned()),
+        expected_generation,
+        action,
         reason,
     })?)
 }
@@ -243,6 +264,20 @@ pub fn format_stop_result_text(result: &StopRunAccepted) -> String {
 }
 
 #[must_use]
+pub fn format_runtime_control_result_text(result: &RuntimeControlAccepted) -> String {
+    format!(
+        "Control runtime command accepted. run_id={} generation={} action={} replayed={} command_id={} desired={} observed={}",
+        result.run_id.0,
+        result.generation,
+        result.action.as_str(),
+        result.replayed,
+        result.command_id,
+        result.record.desired_state.as_str(),
+        result.record.observed_state.as_str()
+    )
+}
+
+#[must_use]
 pub fn format_run_record_text(record: &RunRecord) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "run_id: {}", record.run_id.0);
@@ -310,6 +345,11 @@ pub fn format_run_record_text(record: &RunRecord) -> String {
             telemetry.orders_canceled,
             telemetry.fills_observed
         );
+        let _ = writeln!(
+            out,
+            "risk: paused={} kill_switch={} denials={}",
+            telemetry.strategy_paused, telemetry.risk_kill_switch_tripped, telemetry.risk_denials
+        );
         if let Some(ref account) = telemetry.account {
             let _ = writeln!(
                 out,
@@ -365,6 +405,11 @@ pub fn format_telemetry_text(record: &RunRecord) -> String {
         telemetry.orders_rejected,
         telemetry.orders_canceled,
         telemetry.fills_observed
+    );
+    let _ = writeln!(
+        out,
+        "risk: paused={} kill_switch={} denials={}",
+        telemetry.strategy_paused, telemetry.risk_kill_switch_tripped, telemetry.risk_denials
     );
     if let Some(ref account) = telemetry.account {
         let _ = writeln!(
@@ -475,6 +520,10 @@ pub fn format_outbox_text(entries: &[CommandOutboxEntry]) -> String {
             OutboxPayload::PaperWorker(envelope) => match envelope.command {
                 WorkerCommandV1::StartPaperRun { .. } => "paper:start",
                 WorkerCommandV1::StopRun { .. } => "paper:stop",
+                WorkerCommandV1::PauseStrategy => "paper:pause",
+                WorkerCommandV1::ResumeStrategy => "paper:resume",
+                WorkerCommandV1::CancelOpenOrders => "paper:cancel-orders",
+                WorkerCommandV1::FlattenPositions => "paper:flatten",
             },
             OutboxPayload::BacktestJob(_) => "backtest:start",
         };

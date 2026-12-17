@@ -34,6 +34,7 @@ nautilus-sandbox = { path = "../nautilus_trader/crates/adapters/sandbox", defaul
 nautilus-live = { path = "../nautilus_trader/crates/live", default-features = false }
 nautilus-backtest = { path = "../nautilus_trader/crates/backtest", default-features = false }
 nautilus-execution = { path = "../nautilus_trader/crates/execution", default-features = false }
+nautilus-portfolio = { path = "../nautilus_trader/crates/portfolio", default-features = false }
 nautilus-trading = { path = "../nautilus_trader/crates/trading", default-features = false }
 rust_decimal = "1"
 

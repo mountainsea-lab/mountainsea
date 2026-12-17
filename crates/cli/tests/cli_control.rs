@@ -406,6 +406,9 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
             orders_rejected: 0,
             orders_canceled: 0,
             fills_observed: 1,
+            strategy_paused: false,
+            risk_kill_switch_tripped: false,
+            risk_denials: 2,
             last_quote_bid: Some("50100.00".into()),
             last_quote_ask: Some("50100.50".into()),
             last_trade_price: Some("50100.20".into()),
@@ -462,6 +465,7 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
     let telem_stdout = String::from_utf8_lossy(&telem.stdout);
     assert!(telem_stdout.contains("quotes=12"));
     assert!(telem_stdout.contains("bars=2"));
+    assert!(telem_stdout.contains("risk: paused=false kill_switch=false denials=2"));
     assert!(telem_stdout.contains("10000.00 USDT"));
     assert!(telem_stdout.contains("net_position=0.010"));
 
@@ -483,4 +487,152 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
     let parsed_fills: serde_json::Value = serde_json::from_slice(&fills.stdout).unwrap();
     assert_eq!(parsed_fills.as_array().unwrap().len(), 1);
     assert_eq!(parsed_fills[0]["price"], "50100.50");
+}
+
+#[test]
+fn cli_control_runtime_commands_pause_cancel_flatten_resume_enforce_fencing_and_idempotency() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let spec_path = dir.path().join("paper.toml");
+    fs::write(&spec_path, PAPER_SPEC_TOML).unwrap();
+
+    let submit = cli()
+        .args(["control", "submit-paper"])
+        .arg(&spec_path)
+        .args(["--idempotency-key", "idem-rc-submit", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(submit.status.success());
+
+    for state in ["configuring", "starting", "ready", "running"] {
+        let out = cli()
+            .args([
+                "control",
+                "record-state",
+                "paper-control-cli",
+                "--generation",
+                "1",
+                "--state",
+                state,
+                "--state-dir",
+            ])
+            .arg(&state_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "record-state {state} failed");
+    }
+
+    // Pause (JSON) + idempotent replay
+    let pause = cli()
+        .args([
+            "control",
+            "pause",
+            "paper-control-cli",
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "idem-cli-pause",
+            "--reason",
+            "risk inspection",
+            "--json",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        pause.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pause.stderr)
+    );
+    let pause_json: serde_json::Value = serde_json::from_slice(&pause.stdout).unwrap();
+    assert_eq!(pause_json["action"], "pause_strategy");
+    assert_eq!(pause_json["replayed"], false);
+    let pause_cmd_id = pause_json["command_id"].as_str().unwrap().to_owned();
+
+    let pause_replay = cli()
+        .args([
+            "control",
+            "pause",
+            "paper-control-cli",
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "idem-cli-pause",
+            "--json",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(pause_replay.status.success());
+    let replay_json: serde_json::Value = serde_json::from_slice(&pause_replay.stdout).unwrap();
+    assert_eq!(replay_json["replayed"], true);
+    assert_eq!(replay_json["command_id"], pause_cmd_id);
+
+    // Cancel orders, flatten, resume
+    for (subcmd, key, expected_action) in [
+        ("cancel-orders", "idem-cli-cancel", "cancel_open_orders"),
+        ("flatten", "idem-cli-flatten", "flatten_positions"),
+        ("resume", "idem-cli-resume", "resume_strategy"),
+    ] {
+        let out = cli()
+            .args([
+                "control",
+                subcmd,
+                "paper-control-cli",
+                "--generation",
+                "1",
+                "--idempotency-key",
+                key,
+                "--state-dir",
+            ])
+            .arg(&state_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "subcmd {subcmd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(&format!("action={expected_action}")));
+    }
+
+    // Stale generation is fenced off
+    let stale = cli()
+        .args([
+            "control",
+            "flatten",
+            "paper-control-cli",
+            "--generation",
+            "99",
+            "--idempotency-key",
+            "idem-cli-stale",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!stale.status.success());
+
+    // Outbox lists all 4 runtime commands cleanly
+    let outbox = cli()
+        .args([
+            "control",
+            "outbox",
+            "--run-id",
+            "paper-control-cli",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(outbox.status.success());
+    let outbox_stdout = String::from_utf8_lossy(&outbox.stdout);
+    assert!(outbox_stdout.contains("action=paper:pause"));
+    assert!(outbox_stdout.contains("action=paper:cancel-orders"));
+    assert!(outbox_stdout.contains("action=paper:flatten"));
+    assert!(outbox_stdout.contains("action=paper:resume"));
 }

@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::{
     AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
-    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef,
-    StrategyRef, TradingProfile, Venue, empty_strategy_parameters,
+    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RiskLimitsSpec, RunId, RunKind,
+    RunSpec, SecretRef, StrategyRef, TradingProfile, Venue, empty_strategy_parameters,
 };
 
 use super::migration::canonical_spec_hash;
@@ -82,6 +82,8 @@ pub struct ExecutionClientFileV1 {
 #[serde(deny_unknown_fields)]
 pub struct RiskFileV1 {
     pub profile: String,
+    #[serde(default)]
+    pub limits: Option<RiskLimitsSpec>,
 }
 
 fn default_public_stream() -> String {
@@ -140,6 +142,7 @@ fn map_v1_to_runspec(input: LocalRunFileV1) -> Result<RunSpec, ConfigError> {
         data_clients,
         execution,
         risk_profile: input.risk.profile,
+        risk_limits: input.risk.limits.filter(|limits| !limits.is_empty()),
     };
     validate_static(&spec)?;
     Ok(spec)
@@ -290,7 +293,58 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             });
         }
     }
+    if let Some(ref limits) = spec.risk_limits {
+        validate_risk_limits(limits, "risk.limits")?;
+    }
     // Hash computation is deterministic over sorted sets and stable client ordering.
     let _ = canonical_spec_hash(spec);
+    Ok(())
+}
+
+pub(crate) fn validate_risk_limits(
+    limits: &RiskLimitsSpec,
+    prefix: &str,
+) -> Result<(), ConfigError> {
+    if let Some(ref raw) = limits.max_order_notional_usdt {
+        validate_strictly_positive_decimal(raw, &format!("{prefix}.max_order_notional_usdt"))?;
+    }
+    if let Some(ref raw) = limits.max_position_notional_usdt {
+        validate_strictly_positive_decimal(raw, &format!("{prefix}.max_position_notional_usdt"))?;
+    }
+    if let Some(ref raw) = limits.max_daily_loss_usdt {
+        validate_strictly_positive_decimal(raw, &format!("{prefix}.max_daily_loss_usdt"))?;
+    }
+    if matches!(limits.max_orders_per_minute, Some(0)) {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: format!("{prefix}.max_orders_per_minute"),
+            reason: "max_orders_per_minute must be >= 1".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_strictly_positive_decimal(raw: &str, path: &str) -> Result<(), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| !matches!(b, b'0'..=b'9' | b'.'))
+        || trimmed.matches('.').count() > 1
+    {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: path.to_owned(),
+            reason: "must be a plain positive decimal string".to_owned(),
+        });
+    }
+    let parsed: f64 = trimmed
+        .parse()
+        .map_err(|_| ConfigError::UnsupportedProfileCombination {
+            path: path.to_owned(),
+            reason: "is not a valid decimal number".to_owned(),
+        })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: path.to_owned(),
+            reason: "must be strictly greater than zero".to_owned(),
+        });
+    }
     Ok(())
 }

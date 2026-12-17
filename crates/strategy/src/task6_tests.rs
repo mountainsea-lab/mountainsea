@@ -19,6 +19,7 @@ fn run_spec(strategy: StrategyRef) -> RunSpec {
             account_binding: mountainsea_core::AccountBinding("paper:btc".into()),
         },
         risk_profile: "paper-conservative".into(),
+        risk_limits: None,
     }
 }
 

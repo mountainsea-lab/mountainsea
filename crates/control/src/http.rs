@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use crate::{
     API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, AuditLog, AuditQuery, Clock, ControlError,
-    LocalRunControl, RunStore, StopRunCommand, SubmitBacktestCommand, TelemetryQuery,
-    WORKER_PROTOCOL_VERSION_V1, WorkerStopPolicyV1,
+    LocalRunControl, RunStore, RuntimeControlAction, RuntimeControlCommand, StopRunCommand,
+    SubmitBacktestCommand, TelemetryQuery, WORKER_PROTOCOL_VERSION_V1, WorkerStopPolicyV1,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -51,6 +51,16 @@ pub struct ApiStopRunRequestV1 {
     pub expected_generation: u64,
     #[serde(default = "default_graceful_stop")]
     pub stop_policy: WorkerStopPolicyV1,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiRuntimeControlRequestV1 {
+    pub api_schema_version: u32,
+    pub idempotency_key: String,
+    pub expected_generation: u64,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -571,6 +581,30 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         ("GET", ["v1", "runs", run_id, "orders"]) => handle_list_orders(request, run_id, control),
         ("GET", ["v1", "runs", run_id, "fills"]) => handle_list_fills(request, run_id, control),
         ("POST", ["v1", "runs", run_id, "stop"]) => handle_stop_run(request, run_id, control),
+        ("POST", ["v1", "runs", run_id, "pause"]) => handle_runtime_control(
+            request,
+            run_id,
+            RuntimeControlAction::PauseStrategy,
+            control,
+        ),
+        ("POST", ["v1", "runs", run_id, "resume"]) => handle_runtime_control(
+            request,
+            run_id,
+            RuntimeControlAction::ResumeStrategy,
+            control,
+        ),
+        ("POST", ["v1", "runs", run_id, "cancel-orders"]) => handle_runtime_control(
+            request,
+            run_id,
+            RuntimeControlAction::CancelOpenOrders,
+            control,
+        ),
+        ("POST", ["v1", "runs", run_id, "flatten"]) => handle_runtime_control(
+            request,
+            run_id,
+            RuntimeControlAction::FlattenPositions,
+            control,
+        ),
         ("GET", ["v1", "outbox"]) => handle_list_outbox(request, control),
         ("GET", ["v1", "audit"]) => handle_list_audit(request, control),
         (_, ["v1", "runs"])
@@ -580,6 +614,10 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         | (_, ["v1", "runs", _, "orders"])
         | (_, ["v1", "runs", _, "fills"])
         | (_, ["v1", "runs", _, "stop"])
+        | (_, ["v1", "runs", _, "pause"])
+        | (_, ["v1", "runs", _, "resume"])
+        | (_, ["v1", "runs", _, "cancel-orders"])
+        | (_, ["v1", "runs", _, "flatten"])
         | (_, ["v1", "outbox"])
         | (_, ["v1", "audit"]) => method_not_allowed(),
         _ => HttpResponse::error(404, "Not Found", "not_found", "route not found"),
@@ -727,6 +765,64 @@ fn handle_stop_run<S: RunStore, A: AuditLog, C: Clock>(
                 "record": accepted.record,
             }),
         ),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_runtime_control<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    action: RuntimeControlAction,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiRuntimeControlRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiRuntimeControlRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.issue_runtime_control(RuntimeControlCommand {
+        idempotency_key: payload.idempotency_key,
+        run_id: RunId(run_id.to_owned()),
+        expected_generation: payload.expected_generation,
+        action,
+        reason: payload.reason,
+    }) {
+        Ok(accepted) => {
+            let (status, reason) = if accepted.replayed {
+                (200, "OK")
+            } else {
+                (202, "Accepted")
+            };
+            HttpResponse::json(
+                status,
+                reason,
+                &json!({
+                    "run_id": accepted.run_id.0,
+                    "generation": accepted.generation,
+                    "action": accepted.action.as_str(),
+                    "replayed": accepted.replayed,
+                    "command_id": accepted.command_id,
+                    "record": accepted.record,
+                }),
+            )
+        }
         Err(error) => map_control_error(error),
     }
 }

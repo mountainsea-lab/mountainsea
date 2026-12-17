@@ -3,13 +3,14 @@ use std::{path::PathBuf, process::ExitCode};
 use mountainsea_cli::{
     CliError, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text, format_fills_text,
     format_orders_text, format_outbox_text, format_run_list_text, format_run_record_text,
-    format_stop_result_text, format_submit_result_text, format_telemetry_text, get_run_status,
-    list_control_audit, list_control_fills, list_control_orders, list_control_outbox,
-    list_control_runs, record_backtest_report_file, record_worker_state_transition,
-    render_report_summary_file, request_stop_run, submit_backtest_run_file, submit_paper_run_file,
-    validate_backtest_file, validate_file,
+    format_runtime_control_result_text, format_stop_result_text, format_submit_result_text,
+    format_telemetry_text, get_run_status, list_control_audit, list_control_fills,
+    list_control_orders, list_control_outbox, list_control_runs, record_backtest_report_file,
+    record_worker_state_transition, render_report_summary_file, request_runtime_control,
+    request_stop_run, submit_backtest_run_file, submit_paper_run_file, validate_backtest_file,
+    validate_file,
 };
-use mountainsea_control::WorkerStopPolicyV1;
+use mountainsea_control::{RuntimeControlAction, WorkerStopPolicyV1};
 use mountainsea_core::RunState;
 
 fn main() -> ExitCode {
@@ -65,11 +66,11 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
 }
 
 fn main_help() -> &'static str {
-    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli control <submit-paper|submit-backtest|stop|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, and local control-plane state management."
+    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli control <submit-paper|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, and local control-plane state management."
 }
 
 fn control_help() -> &'static str {
-    "Usage:\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control telemetry <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control orders <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control fills <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control list [--state-dir <dir>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir>] [--json]"
+    "Usage:\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control pause <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control resume <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control cancel-orders <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control flatten <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control telemetry <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control orders <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control fills <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control list [--state-dir <dir>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir>] [--json]"
 }
 
 fn run_control(args: &[String]) -> Result<String, CliError> {
@@ -81,6 +82,10 @@ fn run_control(args: &[String]) -> Result<String, CliError> {
         "submit-paper" => run_submit(rest, false),
         "submit-backtest" => run_submit(rest, true),
         "stop" => run_stop(rest),
+        "pause" => run_runtime_control(rest, RuntimeControlAction::PauseStrategy),
+        "resume" => run_runtime_control(rest, RuntimeControlAction::ResumeStrategy),
+        "cancel-orders" => run_runtime_control(rest, RuntimeControlAction::CancelOpenOrders),
+        "flatten" => run_runtime_control(rest, RuntimeControlAction::FlattenPositions),
         "record-state" => run_record_state(rest),
         "record-backtest-report" => run_record_backtest_report(rest),
         "status" => run_status(rest),
@@ -211,6 +216,67 @@ fn run_stop(args: &[String]) -> Result<String, CliError> {
         })))
     } else {
         Ok(format_stop_result_text(&accepted))
+    }
+}
+
+fn run_runtime_control(args: &[String], action: RuntimeControlAction) -> Result<String, CliError> {
+    let Some((run_id, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut idempotency_key: Option<String> = None;
+    let mut generation: Option<u64> = None;
+    let mut reason: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+            }
+            "--idempotency-key" => {
+                idempotency_key = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--generation" => {
+                generation = Some(
+                    next_flag_value(flags, &mut i)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments)?,
+                );
+            }
+            "--reason" => {
+                reason = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
+    let expected_generation = generation.ok_or(CliError::InvalidArguments)?;
+    let accepted = request_runtime_control(
+        &state_dir,
+        run_id,
+        expected_generation,
+        idempotency_key,
+        action,
+        reason,
+    )?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&serde_json::json!({
+            "run_id": accepted.run_id.0,
+            "generation": accepted.generation,
+            "action": accepted.action.as_str(),
+            "replayed": accepted.replayed,
+            "command_id": accepted.command_id,
+            "record": accepted.record,
+        })))
+    } else {
+        Ok(format_runtime_control_result_text(&accepted))
     }
 }
 

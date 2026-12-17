@@ -75,6 +75,9 @@ pub struct PaperTelemetrySnapshot {
     pub last_market_data_ts_ns: Option<u64>,
     pub account: Option<PaperAccountSnapshot>,
     pub positions: Vec<PaperPositionSnapshot>,
+    pub strategy_paused: bool,
+    pub risk_kill_switch_tripped: bool,
+    pub risk_denials: u64,
 }
 
 /// Incremental telemetry batch returned by [`PaperTelemetryHandle::drain_delta`].
@@ -197,6 +200,24 @@ impl PaperTelemetrySink {
                 guard.snapshot.positions = positions;
                 guard.version = guard.version.saturating_add(1);
             }
+        }
+    }
+
+    pub fn update_risk_state(
+        &self,
+        strategy_paused: bool,
+        risk_kill_switch_tripped: bool,
+        risk_denials: u64,
+    ) {
+        if let Ok(mut guard) = self.state.lock()
+            && (guard.snapshot.strategy_paused != strategy_paused
+                || guard.snapshot.risk_kill_switch_tripped != risk_kill_switch_tripped
+                || guard.snapshot.risk_denials != risk_denials)
+        {
+            guard.snapshot.strategy_paused = strategy_paused;
+            guard.snapshot.risk_kill_switch_tripped = risk_kill_switch_tripped;
+            guard.snapshot.risk_denials = risk_denials;
+            guard.version = guard.version.saturating_add(1);
         }
     }
 }

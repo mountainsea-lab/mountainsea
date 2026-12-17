@@ -119,3 +119,45 @@ fn canonical_hash_is_order_independent_but_sensitive_to_semantic_fields() {
     first.risk_profile = "paper-more-conservative".into();
     assert_ne!(canonical_spec_hash(&first), canonical_spec_hash(&second));
 }
+
+#[test]
+fn risk_limits_validate_merge_presets_and_affect_spec_hash() {
+    use crate::{AllowedSides, RiskLimitsSpec, resolve_risk_limits};
+
+    let base = parse_local_run_file(PAPER_TOML).unwrap();
+    assert!(base.risk_limits.is_none());
+
+    let preset = resolve_risk_limits("paper-conservative", None);
+    assert_eq!(preset.max_order_notional_usdt.as_deref(), Some("5000.00"));
+    assert_eq!(preset.max_daily_loss_usdt.as_deref(), Some("1000.00"));
+    assert_eq!(preset.max_orders_per_minute, Some(30));
+    assert_eq!(preset.effective_allowed_sides(), AllowedSides::Both);
+
+    let with_limits_toml = format!(
+        "{PAPER_TOML}\n[risk.limits]\nmax_order_notional_usdt = \"750.00\"\nmax_position_notional_usdt = \"1500.00\"\nmax_daily_loss_usdt = \"150.00\"\nmax_orders_per_minute = 12\nallowed_sides = \"long_only\"\n"
+    );
+    let limited = parse_local_run_file(&with_limits_toml).unwrap();
+    assert_ne!(canonical_spec_hash(&base), canonical_spec_hash(&limited));
+    let merged = resolve_risk_limits(&limited.risk_profile, limited.risk_limits.as_ref());
+    assert_eq!(merged.max_order_notional_usdt.as_deref(), Some("750.00"));
+    assert_eq!(
+        merged.max_position_notional_usdt.as_deref(),
+        Some("1500.00")
+    );
+    assert_eq!(merged.max_daily_loss_usdt.as_deref(), Some("150.00"));
+    assert_eq!(merged.max_orders_per_minute, Some(12));
+    assert_eq!(merged.effective_allowed_sides(), AllowedSides::LongOnly);
+
+    // Zero / negative / invalid risk limits must fail static validation.
+    let zero_notional = format!("{PAPER_TOML}\n[risk.limits]\nmax_order_notional_usdt = \"0\"\n");
+    assert!(parse_local_run_file(&zero_notional).is_err());
+
+    let negative_loss = format!("{PAPER_TOML}\n[risk.limits]\nmax_daily_loss_usdt = \"-10\"\n");
+    assert!(parse_local_run_file(&negative_loss).is_err());
+
+    let zero_rate = format!("{PAPER_TOML}\n[risk.limits]\nmax_orders_per_minute = 0\n");
+    assert!(parse_local_run_file(&zero_rate).is_err());
+
+    let empty_override = RiskLimitsSpec::default();
+    assert!(empty_override.is_empty());
+}

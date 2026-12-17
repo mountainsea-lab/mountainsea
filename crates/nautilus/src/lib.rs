@@ -14,6 +14,8 @@ mod observed_client;
 mod observer;
 #[cfg(feature = "paper-live-node")]
 mod readiness;
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+mod risk_guard;
 #[cfg(feature = "paper-live-node")]
 mod runtime;
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
@@ -54,10 +56,20 @@ pub use readiness::{
     ReadinessFailure, ReadinessReport, ReadinessTracker, StrategyReadinessReporter,
 };
 #[cfg(feature = "paper-live-node")]
+pub use risk_guard::{
+    CompletedRuntimeCommand, QueuedRuntimeCommand, RuntimeControlCommandKind, RuntimeControlHandle,
+    TargetStrategyActions,
+};
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+pub use risk_guard::{
+    PlatformRiskGuard, PlatformRiskLimits, PlatformRiskSnapshot, RiskDenial, RiskOrderCheck,
+    SharedRiskGuard,
+};
+#[cfg(feature = "paper-live-node")]
 pub use runtime::{
     LiveNodeStrategyRegistrar, PaperControlHooks, PaperNodeCoordinator, PaperRunOutcome,
-    PaperShutdownHandle, ReadyCallback, ShutdownConfig, StopCallback, StopPollCallback,
-    TelemetryCallback, run_paper_node, run_paper_node_with_hooks,
+    PaperShutdownHandle, ReadyCallback, RuntimeControlCallback, ShutdownConfig, StopCallback,
+    StopPollCallback, TelemetryCallback, run_paper_node, run_paper_node_with_hooks,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
 pub use shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};

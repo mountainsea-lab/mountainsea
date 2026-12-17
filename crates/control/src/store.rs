@@ -58,6 +58,10 @@ pub enum IdempotencyOperation {
     StartPaperRun,
     StartBacktestRun,
     StopRun,
+    PauseStrategy,
+    ResumeStrategy,
+    CancelOpenOrders,
+    FlattenPositions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

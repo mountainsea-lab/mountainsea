@@ -13,7 +13,11 @@ use mountainsea_core::{DataSubscription, InstrumentId as DomainInstrumentId};
 use mountainsea_strategy::{
     BarSnapshot, OrderSide as DomainOrderSide, QuoteSnapshot, SignalStrategy, StrategyIntent,
 };
-use nautilus_common::actor::DataActor;
+use nautilus_common::actor::{DataActor, DataActorNative};
+#[cfg(feature = "paper-live-node")]
+use nautilus_common::timer::TimeEvent;
+#[cfg(feature = "paper-live-node")]
+use nautilus_core::DurationNanos;
 #[cfg(feature = "paper-live-node")]
 use nautilus_model::data::TradeTick;
 #[cfg(feature = "paper-live-node")]
@@ -31,19 +35,30 @@ use nautilus_model::{
 };
 use nautilus_trading::{
     nautilus_strategy,
-    strategy::{Strategy, StrategyConfig, StrategyCore},
+    strategy::{Strategy, StrategyConfig, StrategyCore, StrategyNative},
 };
+use rust_decimal::Decimal;
 
-use crate::builders::{from_nautilus_bar_specification, to_nautilus_bar_type};
+use crate::{
+    builders::{from_nautilus_bar_specification, to_nautilus_bar_type},
+    risk_guard::{
+        SharedRiskGuard, extract_usdt_total_pnl, install_risk_interceptor,
+        restore_default_risk_endpoint,
+    },
+};
 
 #[cfg(feature = "paper-live-node")]
 use crate::{
     readiness::StrategyReadinessReporter,
+    risk_guard::{CompletedRuntimeCommand, RuntimeControlCommandKind, RuntimeControlHandle},
     telemetry::{
         PaperAccountSnapshot, PaperFillEvent, PaperOrderEvent, PaperPositionSnapshot,
         PaperTelemetrySink,
     },
 };
+
+#[cfg(feature = "paper-live-node")]
+const SHARED_RUNTIME_CONTROL_TIMER_NAME: &str = "mountainsea-shared-runtime-control";
 
 /// Deterministic execution fill fact captured from Nautilus `OrderFilled` callbacks without
 /// host- or run-specific UUID noise.
@@ -145,6 +160,11 @@ pub struct NautilusSharedStrategy {
     readiness: Option<StrategyReadinessReporter>,
     #[cfg(feature = "paper-live-node")]
     telemetry: Option<PaperTelemetrySink>,
+    risk_guard: Option<SharedRiskGuard>,
+    #[cfg(feature = "paper-live-node")]
+    runtime_control: Option<RuntimeControlHandle>,
+    #[cfg(feature = "paper-live-node")]
+    control_timer_armed: bool,
 }
 
 impl NautilusSharedStrategy {
@@ -188,7 +208,26 @@ impl NautilusSharedStrategy {
             readiness: None,
             #[cfg(feature = "paper-live-node")]
             telemetry: None,
+            risk_guard: None,
+            #[cfg(feature = "paper-live-node")]
+            runtime_control: None,
+            #[cfg(feature = "paper-live-node")]
+            control_timer_armed: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_risk_guard(mut self, risk_guard: SharedRiskGuard) -> Self {
+        self.risk_guard = Some(risk_guard);
+        self
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    #[must_use]
+    pub fn with_runtime_control(mut self, runtime_control: RuntimeControlHandle) -> Self {
+        self.risk_guard = Some(runtime_control.risk_guard().clone());
+        self.runtime_control = Some(runtime_control);
+        self
     }
 
     #[cfg(feature = "paper-live-node")]
@@ -277,6 +316,120 @@ impl NautilusSharedStrategy {
         telemetry.update_portfolio(account, positions);
     }
 
+    fn evaluate_risk_pnl(&self) {
+        let Some(ref risk_guard) = self.risk_guard else {
+            return;
+        };
+        let Some(first_instrument) = self.instruments.first().copied() else {
+            return;
+        };
+        let portfolio_rc = self.portfolio_rc();
+        if let Ok(mut pf) = portfolio_rc.try_borrow_mut()
+            && let Some(total_pnl) = extract_usdt_total_pnl(&mut pf, first_instrument.venue)
+        {
+            let _ = risk_guard.evaluate_daily_pnl(total_pnl);
+        }
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn sync_risk_telemetry(&self) {
+        self.evaluate_risk_pnl();
+        if let (Some(telemetry), Some(risk_guard)) = (&self.telemetry, &self.risk_guard) {
+            let snap = risk_guard.snapshot();
+            telemetry.update_risk_state(
+                snap.strategy_paused,
+                snap.kill_switch_tripped,
+                snap.denials_count,
+            );
+        }
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn process_runtime_control_commands(&mut self) {
+        let Some(control) = self.runtime_control.clone() else {
+            return;
+        };
+        let pending = control.drain_pending();
+        if pending.is_empty() {
+            return;
+        }
+        let instruments = self.instruments.clone();
+        for cmd in pending {
+            let (succeeded, detail) = match cmd.kind {
+                RuntimeControlCommandKind::PauseStrategy => {
+                    control.risk_guard().set_paused(true);
+                    (true, "strategy paused by runtime control".to_owned())
+                }
+                RuntimeControlCommandKind::ResumeStrategy => {
+                    match control.risk_guard().try_resume() {
+                        Ok(()) => (true, "strategy resumed by runtime control".to_owned()),
+                        Err(reason) => (false, reason.to_owned()),
+                    }
+                }
+                RuntimeControlCommandKind::CancelOpenOrders => {
+                    let mut canceled = 0usize;
+                    let mut error: Option<String> = None;
+                    for &instrument_id in &instruments {
+                        if let Err(err) =
+                            self.cancel_all_orders(instrument_id, None, None, true, None)
+                        {
+                            error = Some(err.to_string());
+                            break;
+                        }
+                        canceled += 1;
+                    }
+                    match error {
+                        Some(msg) => (false, msg),
+                        None => (
+                            true,
+                            format!("dispatched cancel_all_orders across {canceled} instrument(s)"),
+                        ),
+                    }
+                }
+                RuntimeControlCommandKind::FlattenPositions => {
+                    let mut flattened = 0usize;
+                    let mut error: Option<String> = None;
+                    for &instrument_id in &instruments {
+                        let net_pos = self.portfolio().net_position(&instrument_id);
+                        if !net_pos.is_zero() {
+                            if let Err(err) = self.close_all_positions(
+                                instrument_id,
+                                None,
+                                None,
+                                None,
+                                Some(TimeInForce::Gtc),
+                                Some(true),
+                                None,
+                                None,
+                            ) {
+                                error = Some(err.to_string());
+                                break;
+                            }
+                            flattened += 1;
+                        }
+                    }
+                    match error {
+                        Some(msg) => (false, msg),
+                        None => (
+                            true,
+                            format!(
+                                "submitted reduce_only flatten for {flattened} open instrument(s)"
+                            ),
+                        ),
+                    }
+                }
+            };
+            control.record_outcome(CompletedRuntimeCommand {
+                command_id: cmd.command_id,
+                kind: cmd.kind,
+                succeeded,
+                detail,
+            });
+        }
+        self.refresh_portfolio_telemetry();
+        self.sync_risk_telemetry();
+    }
+
     fn execute_intent(&mut self, intent: StrategyIntent) -> anyhow::Result<()> {
         match intent {
             StrategyIntent::SubmitMarketOrder {
@@ -306,7 +459,6 @@ impl NautilusSharedStrategy {
                     None,
                 );
                 self.submit_order(order, None, None, None)?;
-                self.metrics.record_order_submitted();
                 Ok(())
             }
         }
@@ -315,6 +467,7 @@ impl NautilusSharedStrategy {
 
 nautilus_strategy!(NautilusSharedStrategy, {
     fn on_order_submitted(&mut self, event: OrderSubmitted) {
+        self.metrics.record_order_submitted();
         #[cfg(feature = "paper-live-node")]
         if let Some(ref telemetry) = self.telemetry {
             telemetry.record_order_event(PaperOrderEvent {
@@ -354,18 +507,21 @@ nautilus_strategy!(NautilusSharedStrategy, {
 
     fn on_order_denied(&mut self, event: OrderDenied) {
         #[cfg(feature = "paper-live-node")]
-        if let Some(ref telemetry) = self.telemetry {
-            telemetry.record_order_event(PaperOrderEvent {
-                client_order_id: event.client_order_id.to_string(),
-                venue_order_id: None,
-                instrument_id: event.instrument_id.to_string(),
-                status: "denied".into(),
-                side: None,
-                quantity: None,
-                price: None,
-                reason: Some(event.reason.to_string()),
-                ts_event_ns: event.ts_event.as_u64(),
-            });
+        {
+            if let Some(ref telemetry) = self.telemetry {
+                telemetry.record_order_event(PaperOrderEvent {
+                    client_order_id: event.client_order_id.to_string(),
+                    venue_order_id: None,
+                    instrument_id: event.instrument_id.to_string(),
+                    status: "denied".into(),
+                    side: None,
+                    quantity: None,
+                    price: None,
+                    reason: Some(event.reason.to_string()),
+                    ts_event_ns: event.ts_event.as_u64(),
+                });
+            }
+            self.sync_risk_telemetry();
         }
         #[cfg(not(feature = "paper-live-node"))]
         let _ = event;
@@ -489,6 +645,27 @@ nautilus_strategy!(NautilusSharedStrategy, {
 
 impl DataActor for NautilusSharedStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        if let Some(ref risk_guard) = self.risk_guard {
+            install_risk_interceptor(
+                risk_guard.clone(),
+                self.cache_rc(),
+                self.portfolio_rc(),
+                self.clock_rc(),
+            );
+        }
+        #[cfg(feature = "paper-live-node")]
+        if self.runtime_control.is_some() {
+            self.clock_mut().set_timer_ns(
+                SHARED_RUNTIME_CONTROL_TIMER_NAME,
+                DurationNanos::from_millis(100),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            self.control_timer_armed = true;
+        }
         let instruments = self.instruments.clone();
         let subscriptions = self.subscriptions.clone();
         #[cfg(feature = "paper-live-node")]
@@ -501,7 +678,10 @@ impl DataActor for NautilusSharedStrategy {
             }
         }
         #[cfg(feature = "paper-live-node")]
-        self.refresh_portfolio_telemetry();
+        {
+            self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
+        }
         for instrument_id in instruments {
             if self.client_id.is_some() {
                 self.subscribe_instrument(instrument_id, self.client_id, None);
@@ -526,7 +706,15 @@ impl DataActor for NautilusSharedStrategy {
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
         #[cfg(feature = "paper-live-node")]
-        self.refresh_portfolio_telemetry();
+        {
+            if self.control_timer_armed {
+                self.clock_mut()
+                    .cancel_timer(SHARED_RUNTIME_CONTROL_TIMER_NAME);
+                self.control_timer_armed = false;
+            }
+            self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
+        }
         let instruments = self.instruments.clone();
         let subscriptions = self.subscriptions.clone();
         for instrument_id in instruments {
@@ -563,6 +751,18 @@ impl DataActor for NautilusSharedStrategy {
         if !self.instruments.contains(&quote.instrument_id) {
             return Ok(());
         }
+        if let Some(ref risk_guard) = self.risk_guard
+            && let (Ok(bid), Ok(ask)) = (
+                Decimal::from_str(&quote.bid_price.to_string()),
+                Decimal::from_str(&quote.ask_price.to_string()),
+            )
+        {
+            risk_guard.record_market_price(
+                &quote.instrument_id.to_string(),
+                (bid + ask) / Decimal::from(2),
+            );
+        }
+        self.evaluate_risk_pnl();
         self.metrics.record_quote();
         #[cfg(feature = "paper-live-node")]
         {
@@ -579,6 +779,7 @@ impl DataActor for NautilusSharedStrategy {
             let quote_count = self.metrics.quotes_received();
             if quote_count == 1 || quote_count % 10 == 0 {
                 self.refresh_portfolio_telemetry();
+                self.sync_risk_telemetry();
             }
         }
         let snapshot = QuoteSnapshot {
@@ -613,6 +814,12 @@ impl DataActor for NautilusSharedStrategy {
         if !self.instruments.contains(&instrument_id) {
             return Ok(());
         }
+        if let Some(ref risk_guard) = self.risk_guard
+            && let Ok(close) = Decimal::from_str(&bar.close.to_string())
+        {
+            risk_guard.record_market_price(&instrument_id.to_string(), close);
+        }
+        self.evaluate_risk_pnl();
         self.metrics.record_bar();
         #[cfg(feature = "paper-live-node")]
         {
@@ -623,6 +830,7 @@ impl DataActor for NautilusSharedStrategy {
                 telemetry.record_bar(bar.close.to_string(), bar.ts_event.as_u64());
             }
             self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
         }
         if let Some(interval) = from_nautilus_bar_specification(bar.bar_type.spec()) {
             let snapshot = BarSnapshot {
@@ -645,6 +853,21 @@ impl DataActor for NautilusSharedStrategy {
 
     fn on_reset(&mut self) -> anyhow::Result<()> {
         self.strategy.reset();
+        Ok(())
+    }
+
+    fn on_dispose(&mut self) -> anyhow::Result<()> {
+        if self.risk_guard.is_some() {
+            restore_default_risk_endpoint();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == SHARED_RUNTIME_CONTROL_TIMER_NAME {
+            self.process_runtime_control_commands();
+        }
         Ok(())
     }
 }

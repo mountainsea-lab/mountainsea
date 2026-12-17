@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    BarInterval, InstrumentId, Product, RunId, RunKind, StrategyRef, TradingProfile, Venue,
+    BarInterval, InstrumentId, Product, RiskLimitsSpec, RunId, RunKind, StrategyRef,
+    TradingProfile, Venue,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -91,4 +92,6 @@ pub struct BacktestRunSpec {
     pub start_ts_ns: Option<u64>,
     pub end_ts_ns: Option<u64>,
     pub risk_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_limits: Option<RiskLimitsSpec>,
 }

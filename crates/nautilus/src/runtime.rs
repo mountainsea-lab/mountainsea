@@ -5,10 +5,14 @@ use mountainsea_strategy::{
     NativeStrategyLaunchContext, NativeStrategyRegistrar, is_native_strategy,
     register_native_strategy,
 };
-use nautilus_common::{actor::DataActorNative, component::Component};
+use nautilus_common::{
+    actor::{DataActorNative, registry::try_get_actor_unchecked},
+    component::Component,
+};
 use nautilus_live::node::{LiveNode, LiveNodeBuilder, NodeRunMode};
-use nautilus_model::identifiers::{
-    ClientId as NautilusClientId, InstrumentId as NautilusInstrumentId, StrategyId,
+use nautilus_model::{
+    enums::TimeInForce,
+    identifiers::{ClientId as NautilusClientId, InstrumentId as NautilusInstrumentId, StrategyId},
 };
 use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
 use tokio::sync::watch;
@@ -22,14 +26,37 @@ use crate::{
         PaperPhase, PaperReadinessHandle, PaperReadinessSink, ReadinessFailure, ReadinessReport,
         StrategyReadinessReporter,
     },
+    risk_guard::{
+        PlatformRiskLimits, RuntimeControlHandle, SharedRiskGuard, TargetStrategyActions,
+    },
     shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics},
     smoke::NautilusSmokeStrategy,
     telemetry::{PaperTelemetryHandle, PaperTelemetrySink},
 };
 
 /// Bridges `mountainsea-strategy`'s [`NativeStrategyRegistrar`] trait directly onto a concrete
-/// Nautilus [`LiveNode`].
-pub struct LiveNodeStrategyRegistrar<'a>(pub &'a mut LiveNode);
+/// Nautilus [`LiveNode`], optionally capturing concrete-type cancel/flatten closures for
+/// [`MountainSeaRuntimeObserver`] runtime control execution.
+pub struct LiveNodeStrategyRegistrar<'a> {
+    node: &'a mut LiveNode,
+    target_actions: Option<TargetStrategyActions>,
+}
+
+impl<'a> LiveNodeStrategyRegistrar<'a> {
+    pub fn new(node: &'a mut LiveNode) -> Self {
+        Self {
+            node,
+            target_actions: None,
+        }
+    }
+
+    pub fn with_actions(node: &'a mut LiveNode, target_actions: TargetStrategyActions) -> Self {
+        Self {
+            node,
+            target_actions: Some(target_actions),
+        }
+    }
+}
 
 impl NativeStrategyRegistrar for LiveNodeStrategyRegistrar<'_> {
     fn register_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
@@ -41,7 +68,49 @@ impl NativeStrategyRegistrar for LiveNodeStrategyRegistrar<'_> {
             + std::fmt::Debug
             + 'static,
     {
-        self.0.add_strategy(strategy)
+        let configured_id = strategy.strategy_core().strategy_id();
+        self.node.add_strategy(strategy)?;
+        if let (Some(actions), Some(strategy_id)) = (&self.target_actions, configured_id) {
+            let actor_id_cancel = strategy_id.inner();
+            let cancel_fn = Box::new(move |instruments: &[NautilusInstrumentId]| {
+                let Some(mut target) = try_get_actor_unchecked::<T>(&actor_id_cancel) else {
+                    anyhow::bail!("native strategy {actor_id_cancel} not found for cancel");
+                };
+                let mut count = 0usize;
+                for &instrument_id in instruments {
+                    target.cancel_all_orders(instrument_id, None, None, true, None)?;
+                    count += 1;
+                }
+                Ok(count)
+            });
+
+            let actor_id_flatten = strategy_id.inner();
+            let flatten_fn = Box::new(move |instruments: &[NautilusInstrumentId]| {
+                let Some(mut target) = try_get_actor_unchecked::<T>(&actor_id_flatten) else {
+                    anyhow::bail!("native strategy {actor_id_flatten} not found for flatten");
+                };
+                let mut count = 0usize;
+                for &instrument_id in instruments {
+                    let net_pos = target.portfolio().net_position(&instrument_id);
+                    if !net_pos.is_zero() {
+                        target.close_all_positions(
+                            instrument_id,
+                            None,
+                            None,
+                            None,
+                            Some(TimeInForce::Gtc),
+                            Some(true),
+                            None,
+                            None,
+                        )?;
+                        count += 1;
+                    }
+                }
+                Ok(count)
+            });
+            actions.install(cancel_fn, flatten_fn);
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +262,7 @@ pub struct PaperNodeCoordinator {
     sink: PaperReadinessSink,
     readiness: PaperReadinessHandle,
     telemetry: PaperTelemetryHandle,
+    runtime_control: RuntimeControlHandle,
     shutdown: PaperShutdownHandle,
     shutdown_config: ShutdownConfig,
 }
@@ -215,6 +285,12 @@ impl PaperNodeCoordinator {
             .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
             .collect::<Vec<_>>();
         let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
+        let risk_limits =
+            PlatformRiskLimits::from_profile(&run_spec.risk_profile, run_spec.risk_limits.as_ref())
+                .map_err(|msg| anyhow::anyhow!("invalid Paper risk limits: {msg}"))?;
+        let risk_guard = SharedRiskGuard::new(risk_limits);
+        let runtime_control = RuntimeControlHandle::new(risk_guard);
+        let runtime_control_for_strategy = runtime_control.clone();
         let mut coordinator = Self::build_hosted(
             builder,
             data_observer,
@@ -261,9 +337,11 @@ impl PaperNodeCoordinator {
                         }
                     }
                     let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
+                    let target_actions = TargetStrategyActions::new();
 
                     // Register platform observer BEFORE the native strategy so MessageBus
-                    // order/position listeners are armed before custom `on_start` executes.
+                    // order/position listeners and the hard Risk Guard interceptor are armed
+                    // before custom `on_start` executes.
                     let observer = MountainSeaRuntimeObserver::new(
                         native_strategy_id,
                         instruments.clone(),
@@ -272,7 +350,8 @@ impl PaperNodeCoordinator {
                         Arc::new(SharedStrategyMetrics::default()),
                     )
                     .with_readiness(reporter)
-                    .with_telemetry(telemetry_sink);
+                    .with_telemetry(telemetry_sink)
+                    .with_runtime_control(runtime_control_for_strategy, target_actions.clone());
                     node.add_strategy(observer)?;
 
                     let ctx = NativeStrategyLaunchContext {
@@ -283,7 +362,8 @@ impl PaperNodeCoordinator {
                         bar_types,
                         parameters: run_spec.strategy_parameters.clone(),
                     };
-                    let mut registrar = LiveNodeStrategyRegistrar(node);
+                    let mut registrar =
+                        LiveNodeStrategyRegistrar::with_actions(node, target_actions);
                     let registered = register_native_strategy(
                         &run_spec.strategy.key,
                         &run_spec.strategy.version,
@@ -330,12 +410,14 @@ impl PaperNodeCoordinator {
                         Arc::new(SharedStrategyMetrics::default()),
                     )
                     .with_readiness(reporter)
-                    .with_telemetry(telemetry_sink);
+                    .with_telemetry(telemetry_sink)
+                    .with_runtime_control(runtime_control_for_strategy);
                     node.add_strategy(strategy)
                 }
             },
         )?;
         coordinator.telemetry = telemetry_handle;
+        coordinator.runtime_control = runtime_control;
         Ok(coordinator)
     }
 
@@ -382,6 +464,7 @@ impl PaperNodeCoordinator {
             sink,
             readiness,
             telemetry,
+            runtime_control: RuntimeControlHandle::new(SharedRiskGuard::unrestricted()),
             shutdown: PaperShutdownHandle::new(),
             shutdown_config,
         })
@@ -398,6 +481,11 @@ impl PaperNodeCoordinator {
     }
 
     #[must_use]
+    pub fn runtime_control(&self) -> RuntimeControlHandle {
+        self.runtime_control.clone()
+    }
+
+    #[must_use]
     pub fn shutdown_handle(&self) -> PaperShutdownHandle {
         self.shutdown.clone()
     }
@@ -410,6 +498,7 @@ impl PaperNodeCoordinator {
             sink,
             readiness: _,
             telemetry: _,
+            runtime_control: _,
             shutdown,
             shutdown_config,
         } = self;
@@ -573,6 +662,7 @@ pub type ReadyCallback = Box<dyn Fn(&ReadinessReport) + Send + Sync>;
 pub type StopCallback = Box<dyn Fn() + Send + Sync>;
 pub type StopPollCallback = Box<dyn Fn() -> bool + Send + Sync>;
 pub type TelemetryCallback = Box<dyn Fn(&PaperTelemetryHandle) + Send + Sync>;
+pub type RuntimeControlCallback = Box<dyn Fn(&RuntimeControlHandle) + Send + Sync>;
 
 /// Optional lifecycle hooks for control-plane-driven Paper workers without exposing `tokio` or
 /// Nautilus runtime types across crate boundaries.
@@ -581,6 +671,7 @@ pub struct PaperControlHooks {
     pub on_stop_requested: Option<StopCallback>,
     pub poll_stop: Option<StopPollCallback>,
     pub on_telemetry_tick: Option<TelemetryCallback>,
+    pub on_runtime_control_tick: Option<RuntimeControlCallback>,
     pub poll_interval: Duration,
 }
 
@@ -591,6 +682,7 @@ impl Default for PaperControlHooks {
             on_stop_requested: None,
             poll_stop: None,
             on_telemetry_tick: None,
+            on_runtime_control_tick: None,
             poll_interval: Duration::from_millis(250),
         }
     }
@@ -622,9 +714,17 @@ pub async fn run_paper_node_with_hooks(
     let coordinator = PaperNodeCoordinator::prepare(registrations, shutdown_config)?;
     let readiness = coordinator.readiness();
     let telemetry = coordinator.telemetry();
+    let runtime_control = coordinator.runtime_control();
     let shutdown = coordinator.shutdown_handle();
-    let outcome =
-        drive_run_with_hooks(coordinator.run(), readiness, telemetry, shutdown, hooks).await;
+    let outcome = drive_run_with_hooks(
+        coordinator.run(),
+        readiness,
+        telemetry,
+        runtime_control,
+        shutdown,
+        hooks,
+    )
+    .await;
     Ok(outcome)
 }
 
@@ -641,6 +741,7 @@ async fn drive_run_with_hooks<F>(
     run_fut: F,
     readiness: PaperReadinessHandle,
     telemetry: PaperTelemetryHandle,
+    runtime_control: RuntimeControlHandle,
     hooks_shutdown: PaperShutdownHandle,
     hooks: PaperControlHooks,
 ) -> PaperRunOutcome
@@ -654,13 +755,14 @@ where
     let mut ctrl_c_armed = true;
     let mut stop_notified = false;
     let mut stop_poll_armed = hooks.poll_stop.is_some();
-    let mut poll_interval =
-        (hooks.poll_stop.is_some() || hooks.on_telemetry_tick.is_some()).then(|| {
-            let mut ticker =
-                tokio::time::interval(hooks.poll_interval.max(Duration::from_millis(10)));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker
-        });
+    let mut poll_interval = (hooks.poll_stop.is_some()
+        || hooks.on_telemetry_tick.is_some()
+        || hooks.on_runtime_control_tick.is_some())
+    .then(|| {
+        let mut ticker = tokio::time::interval(hooks.poll_interval.max(Duration::from_millis(10)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker
+    });
 
     let outcome = loop {
         tokio::select! {
@@ -681,6 +783,9 @@ where
                 }
             }
             () = next_poll_tick(&mut poll_interval), if poll_interval.is_some() => {
+                if let Some(ref on_control) = hooks.on_runtime_control_tick {
+                    on_control(&runtime_control);
+                }
                 if let Some(ref on_telemetry) = hooks.on_telemetry_tick {
                     on_telemetry(&telemetry);
                 }
@@ -689,7 +794,7 @@ where
                     && poll_stop()
                 {
                     stop_poll_armed = false;
-                    if hooks.on_telemetry_tick.is_none() {
+                    if hooks.on_telemetry_tick.is_none() && hooks.on_runtime_control_tick.is_none() {
                         poll_interval = None;
                     }
                     log::info!("Received control-plane stop request; requesting bounded Paper node shutdown...");
@@ -721,6 +826,9 @@ where
         }
     };
 
+    if let Some(ref on_control) = hooks.on_runtime_control_tick {
+        on_control(&runtime_control);
+    }
     if let Some(ref on_telemetry) = hooks.on_telemetry_tick {
         on_telemetry(&telemetry);
     }
@@ -1158,6 +1266,7 @@ mod tests {
                 let _ = handle.drain_delta();
                 telem_ticks_hook.fetch_add(1, Ordering::SeqCst);
             })),
+            on_runtime_control_tick: None,
             poll_interval: Duration::from_millis(15),
         };
 
@@ -1173,6 +1282,9 @@ mod tests {
             ),
             handle.clone(),
             telem_handle,
+            crate::risk_guard::RuntimeControlHandle::new(
+                crate::risk_guard::SharedRiskGuard::unrestricted(),
+            ),
             shutdown.clone(),
             hooks,
         )

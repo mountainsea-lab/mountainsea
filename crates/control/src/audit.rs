@@ -28,6 +28,10 @@ pub enum AuditEventKind {
     BacktestOutcomeRecorded,
     PaperOutcomeRecorded,
     PaperFillsRecorded,
+    RuntimeControlRequested,
+    RuntimeControlReplayed,
+    RuntimeControlExecuted,
+    RuntimeControlFailed,
     CommandRejected,
 }
 
@@ -46,6 +50,10 @@ impl AuditEventKind {
             Self::BacktestOutcomeRecorded => "backtest_outcome_recorded",
             Self::PaperOutcomeRecorded => "paper_outcome_recorded",
             Self::PaperFillsRecorded => "paper_fills_recorded",
+            Self::RuntimeControlRequested => "runtime_control_requested",
+            Self::RuntimeControlReplayed => "runtime_control_replayed",
+            Self::RuntimeControlExecuted => "runtime_control_executed",
+            Self::RuntimeControlFailed => "runtime_control_failed",
             Self::CommandRejected => "command_rejected",
         }
     }

@@ -238,6 +238,99 @@ pub struct ExecutionSpec {
     pub account_binding: AccountBinding,
 }
 
+/// Allowed trading direction policy enforced by the platform hard risk guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedSides {
+    #[default]
+    Both,
+    LongOnly,
+    ShortOnly,
+}
+
+impl AllowedSides {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::LongOnly => "long_only",
+            Self::ShortOnly => "short_only",
+        }
+    }
+}
+
+/// Optional platform-level hard risk limits attached to a [`RunSpec`] or [`BacktestRunSpec`].
+///
+/// Enforced uniformly across Backtest and Paper/Sandbox independently of strategy implementation.
+/// `reduce_only` closing orders and cancel commands are always exempt from opening limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskLimitsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order_notional_usdt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position_notional_usdt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_loss_usdt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_orders_per_minute: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sides: Option<AllowedSides>,
+}
+
+impl RiskLimitsSpec {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.max_order_notional_usdt.is_none()
+            && self.max_position_notional_usdt.is_none()
+            && self.max_daily_loss_usdt.is_none()
+            && self.max_orders_per_minute.is_none()
+            && self.allowed_sides.is_none()
+    }
+
+    #[must_use]
+    pub fn effective_allowed_sides(&self) -> AllowedSides {
+        self.allowed_sides.unwrap_or(AllowedSides::Both)
+    }
+}
+
+/// Resolves effective platform risk limits by merging explicit run overrides over known
+/// `risk_profile` presets (`paper-conservative`, etc.).
+#[must_use]
+pub fn resolve_risk_limits(profile: &str, overrides: Option<&RiskLimitsSpec>) -> RiskLimitsSpec {
+    let preset = match profile {
+        "paper-conservative" => RiskLimitsSpec {
+            max_order_notional_usdt: Some("5000.00".into()),
+            max_position_notional_usdt: Some("10000.00".into()),
+            max_daily_loss_usdt: Some("1000.00".into()),
+            max_orders_per_minute: Some(30),
+            allowed_sides: Some(AllowedSides::Both),
+        },
+        _ => RiskLimitsSpec::default(),
+    };
+    let Some(overrides) = overrides else {
+        return preset;
+    };
+    RiskLimitsSpec {
+        max_order_notional_usdt: overrides
+            .max_order_notional_usdt
+            .clone()
+            .or(preset.max_order_notional_usdt),
+        max_position_notional_usdt: overrides
+            .max_position_notional_usdt
+            .clone()
+            .or(preset.max_position_notional_usdt),
+        max_daily_loss_usdt: overrides
+            .max_daily_loss_usdt
+            .clone()
+            .or(preset.max_daily_loss_usdt),
+        max_orders_per_minute: overrides
+            .max_orders_per_minute
+            .or(preset.max_orders_per_minute),
+        allowed_sides: overrides.allowed_sides.or(preset.allowed_sides),
+    }
+}
+
 /// Versioned, serializable user intent. It never stores resolved secret material or Nautilus types.
 /// This domain type is distinct from both local TOML input and API/worker wire DTOs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +345,8 @@ pub struct RunSpec {
     pub data_clients: Vec<DataClientSpec>,
     pub execution: ExecutionSpec,
     pub risk_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_limits: Option<RiskLimitsSpec>,
 }
 
 /// Stable SHA-256 digest of canonical JSON for the owned domain RunSpec.

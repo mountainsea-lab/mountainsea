@@ -57,6 +57,7 @@ fn paper_spec(profile: MarketDataProfile, credential_ref: Option<SecretRef>) -> 
             account_binding: mountainsea_core::AccountBinding("paper:btc".into()),
         },
         risk_profile: "paper-default".into(),
+        risk_limits: None,
     }
 }
 

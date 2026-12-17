@@ -44,6 +44,7 @@ use serde_json::Value;
 use crate::{
     builders::to_nautilus_bar_type,
     observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID},
+    risk_guard::{PlatformRiskLimits, SharedRiskGuard},
     shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics},
 };
 
@@ -88,6 +89,7 @@ pub struct BacktestExecutionOutput {
     pub total_orders: usize,
     pub total_positions: usize,
     pub fills_observed: usize,
+    pub risk_denials: u64,
     pub filled_sides: Vec<DomainOrderSide>,
     pub fills: Vec<RecordedFill>,
     pub summary: BTreeMap<String, String>,
@@ -557,6 +559,10 @@ fn run_backtest_engine_data(
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
     let metrics = Arc::new(SharedStrategyMetrics::default());
+    let risk_limits =
+        PlatformRiskLimits::from_profile(&spec.risk_profile, spec.risk_limits.as_ref())
+            .map_err(BacktestEngineError::InvalidSpec)?;
+    let risk_guard = SharedRiskGuard::new(risk_limits);
     if native_mode {
         let mut bar_types = Vec::new();
         for subscription in &subscriptions {
@@ -567,14 +573,15 @@ fn run_backtest_engine_data(
         let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
 
         // Register observer BEFORE native strategy so order/position MessageBus handlers
-        // are armed before the native strategy starts.
+        // and the hard Risk Guard interceptor are armed before the native strategy starts.
         let observer = MountainSeaRuntimeObserver::new(
             native_strategy_id,
             vec![instrument_id],
             subscriptions.clone(),
             None,
             Arc::clone(&metrics),
-        );
+        )
+        .with_risk_guard(risk_guard.clone());
         guard
             .0
             .add_strategy(observer)
@@ -609,7 +616,8 @@ fn run_backtest_engine_data(
             None,
             signal_strategy,
             Arc::clone(&metrics),
-        );
+        )
+        .with_risk_guard(risk_guard.clone());
         guard
             .0
             .add_strategy(strategy)
@@ -667,6 +675,7 @@ fn run_backtest_engine_data(
         total_orders: result.total_orders,
         total_positions: result.total_positions,
         fills_observed: metrics.fills_observed(),
+        risk_denials: risk_guard.snapshot().denials_count,
         filled_sides: metrics.filled_sides(),
         fills: metrics.fills(),
         summary,
@@ -796,6 +805,7 @@ mod tests {
             start_ts_ns: None,
             end_ts_ns: None,
             risk_profile: "backtest-default".into(),
+            risk_limits: None,
         }
     }
 

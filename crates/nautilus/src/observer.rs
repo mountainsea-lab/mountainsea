@@ -7,17 +7,21 @@
 //! - Order and fill lifecycle events via Nautilus's public `MessageBus` (`events.order.<id>`)
 //! - Position and portfolio equity snapshots via `PortfolioApi` and `events.position.<id>`
 
-use std::sync::Arc;
+use std::{str::FromStr, sync::Arc};
 
 use mountainsea_core::DataSubscription;
 use mountainsea_strategy::OrderSide as DomainOrderSide;
+#[cfg(feature = "paper-live-node")]
+use nautilus_common::timer::TimeEvent;
 use nautilus_common::{
-    actor::{Actor, DataActor, registry::try_get_actor_unchecked},
+    actor::{Actor, DataActor, DataActorNative, registry::try_get_actor_unchecked},
     msgbus::{
         self, MStr, Pattern, TypedHandler,
         switchboard::{get_event_order_topic, get_event_position_topic},
     },
 };
+#[cfg(feature = "paper-live-node")]
+use nautilus_core::DurationNanos;
 #[cfg(feature = "paper-live-node")]
 use nautilus_model::{data::TradeTick, instruments::Instrument};
 use nautilus_model::{
@@ -31,22 +35,34 @@ use nautilus_model::{
 use nautilus_trading::strategy::Strategy;
 use nautilus_trading::{
     nautilus_strategy,
-    strategy::{StrategyConfig, StrategyCore},
+    strategy::{StrategyConfig, StrategyCore, StrategyNative},
 };
+use rust_decimal::Decimal;
 
 use crate::{
     builders::to_nautilus_bar_type,
+    risk_guard::{
+        SharedRiskGuard, extract_usdt_total_pnl, install_risk_interceptor,
+        restore_default_risk_endpoint,
+    },
     shared_strategy::{RecordedFill, SharedStrategyMetrics},
 };
 
 #[cfg(feature = "paper-live-node")]
 use crate::{
     readiness::StrategyReadinessReporter,
+    risk_guard::{
+        CompletedRuntimeCommand, RuntimeControlCommandKind, RuntimeControlHandle,
+        TargetStrategyActions,
+    },
     telemetry::{
         PaperAccountSnapshot, PaperFillEvent, PaperOrderEvent, PaperPositionSnapshot,
         PaperTelemetrySink,
     },
 };
+
+#[cfg(feature = "paper-live-node")]
+const RUNTIME_CONTROL_TIMER_NAME: &str = "mountainsea-runtime-control";
 
 /// Strategy ID assigned to the platform-owned order-free observer sibling.
 pub const OBSERVER_STRATEGY_ID: &str = "MOUNTAINSEA-OBS";
@@ -67,6 +83,13 @@ pub struct MountainSeaRuntimeObserver {
     readiness: Option<StrategyReadinessReporter>,
     #[cfg(feature = "paper-live-node")]
     telemetry: Option<PaperTelemetrySink>,
+    risk_guard: Option<SharedRiskGuard>,
+    #[cfg(feature = "paper-live-node")]
+    runtime_control: Option<RuntimeControlHandle>,
+    #[cfg(feature = "paper-live-node")]
+    target_actions: Option<TargetStrategyActions>,
+    #[cfg(feature = "paper-live-node")]
+    control_timer_armed: bool,
     order_subscription: Option<(MStr<Pattern>, TypedHandler<OrderEventAny>)>,
     position_subscription: Option<(MStr<Pattern>, TypedHandler<PositionEvent>)>,
 }
@@ -94,9 +117,35 @@ impl MountainSeaRuntimeObserver {
             readiness: None,
             #[cfg(feature = "paper-live-node")]
             telemetry: None,
+            risk_guard: None,
+            #[cfg(feature = "paper-live-node")]
+            runtime_control: None,
+            #[cfg(feature = "paper-live-node")]
+            target_actions: None,
+            #[cfg(feature = "paper-live-node")]
+            control_timer_armed: false,
             order_subscription: None,
             position_subscription: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_risk_guard(mut self, risk_guard: SharedRiskGuard) -> Self {
+        self.risk_guard = Some(risk_guard);
+        self
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    #[must_use]
+    pub fn with_runtime_control(
+        mut self,
+        runtime_control: RuntimeControlHandle,
+        target_actions: TargetStrategyActions,
+    ) -> Self {
+        self.risk_guard = Some(runtime_control.risk_guard().clone());
+        self.runtime_control = Some(runtime_control);
+        self.target_actions = Some(target_actions);
+        self
     }
 
     #[cfg(feature = "paper-live-node")]
@@ -205,18 +254,21 @@ impl MountainSeaRuntimeObserver {
             }
             OrderEventAny::Denied(ev) => {
                 #[cfg(feature = "paper-live-node")]
-                if let Some(ref telemetry) = self.telemetry {
-                    telemetry.record_order_event(PaperOrderEvent {
-                        client_order_id: ev.client_order_id.to_string(),
-                        venue_order_id: None,
-                        instrument_id: ev.instrument_id.to_string(),
-                        status: "denied".into(),
-                        side: None,
-                        quantity: None,
-                        price: None,
-                        reason: Some(ev.reason.to_string()),
-                        ts_event_ns: ev.ts_event.as_u64(),
-                    });
+                {
+                    if let Some(ref telemetry) = self.telemetry {
+                        telemetry.record_order_event(PaperOrderEvent {
+                            client_order_id: ev.client_order_id.to_string(),
+                            venue_order_id: None,
+                            instrument_id: ev.instrument_id.to_string(),
+                            status: "denied".into(),
+                            side: None,
+                            quantity: None,
+                            price: None,
+                            reason: Some(ev.reason.to_string()),
+                            ts_event_ns: ev.ts_event.as_u64(),
+                        });
+                    }
+                    self.sync_risk_telemetry();
                 }
                 #[cfg(not(feature = "paper-live-node"))]
                 let _ = ev;
@@ -313,6 +365,7 @@ impl MountainSeaRuntimeObserver {
                         });
                     }
                     self.refresh_portfolio_telemetry();
+                    self.sync_risk_telemetry();
                 }
             }
             _ => {}
@@ -320,8 +373,100 @@ impl MountainSeaRuntimeObserver {
     }
 
     fn observe_position_event(&self, _event: &PositionEvent) {
+        self.evaluate_risk_pnl();
         #[cfg(feature = "paper-live-node")]
+        {
+            self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
+        }
+    }
+
+    fn evaluate_risk_pnl(&self) {
+        let Some(ref risk_guard) = self.risk_guard else {
+            return;
+        };
+        let Some(first_instrument) = self.instruments.first().copied() else {
+            return;
+        };
+        let portfolio_rc = self.portfolio_rc();
+        if let Ok(mut pf) = portfolio_rc.try_borrow_mut()
+            && let Some(total_pnl) = extract_usdt_total_pnl(&mut pf, first_instrument.venue)
+        {
+            let _ = risk_guard.evaluate_daily_pnl(total_pnl);
+        }
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn sync_risk_telemetry(&self) {
+        self.evaluate_risk_pnl();
+        if let (Some(telemetry), Some(risk_guard)) = (&self.telemetry, &self.risk_guard) {
+            let snap = risk_guard.snapshot();
+            telemetry.update_risk_state(
+                snap.strategy_paused,
+                snap.kill_switch_tripped,
+                snap.denials_count,
+            );
+        }
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn process_runtime_control_commands(&mut self) {
+        let Some(control) = self.runtime_control.clone() else {
+            return;
+        };
+        let pending = control.drain_pending();
+        if pending.is_empty() {
+            return;
+        }
+        let instruments = self.instruments.clone();
+        for cmd in pending {
+            let (succeeded, detail) = match cmd.kind {
+                RuntimeControlCommandKind::PauseStrategy => {
+                    control.risk_guard().set_paused(true);
+                    (true, "strategy paused by runtime control".to_owned())
+                }
+                RuntimeControlCommandKind::ResumeStrategy => {
+                    match control.risk_guard().try_resume() {
+                        Ok(()) => (true, "strategy resumed by runtime control".to_owned()),
+                        Err(reason) => (false, reason.to_owned()),
+                    }
+                }
+                RuntimeControlCommandKind::CancelOpenOrders => match &self.target_actions {
+                    Some(actions) => match actions.cancel_open_orders(&instruments) {
+                        Ok(count) => (
+                            true,
+                            format!("dispatched cancel_all_orders across {count} instrument(s)"),
+                        ),
+                        Err(err) => (false, err.to_string()),
+                    },
+                    None => (
+                        false,
+                        "target strategy cancel action is unavailable".to_owned(),
+                    ),
+                },
+                RuntimeControlCommandKind::FlattenPositions => match &self.target_actions {
+                    Some(actions) => match actions.flatten_positions(&instruments) {
+                        Ok(count) => (
+                            true,
+                            format!("submitted reduce_only flatten for {count} open instrument(s)"),
+                        ),
+                        Err(err) => (false, err.to_string()),
+                    },
+                    None => (
+                        false,
+                        "target strategy flatten action is unavailable".to_owned(),
+                    ),
+                },
+            };
+            control.record_outcome(CompletedRuntimeCommand {
+                command_id: cmd.command_id,
+                kind: cmd.kind,
+                succeeded,
+                detail,
+            });
+        }
         self.refresh_portfolio_telemetry();
+        self.sync_risk_telemetry();
     }
 
     #[cfg(feature = "paper-live-node")]
@@ -401,7 +546,29 @@ nautilus_strategy!(MountainSeaRuntimeObserver, {});
 
 impl DataActor for MountainSeaRuntimeObserver {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        if let Some(ref risk_guard) = self.risk_guard {
+            install_risk_interceptor(
+                risk_guard.clone(),
+                self.cache_rc(),
+                self.portfolio_rc(),
+                self.clock_rc(),
+            );
+        }
         self.subscribe_event_handlers();
+
+        #[cfg(feature = "paper-live-node")]
+        if self.runtime_control.is_some() {
+            self.clock_mut().set_timer_ns(
+                RUNTIME_CONTROL_TIMER_NAME,
+                DurationNanos::from_millis(100),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            self.control_timer_armed = true;
+        }
 
         let instruments = self.instruments.clone();
         let subscriptions = self.subscriptions.clone();
@@ -415,7 +582,10 @@ impl DataActor for MountainSeaRuntimeObserver {
             }
         }
         #[cfg(feature = "paper-live-node")]
-        self.refresh_portfolio_telemetry();
+        {
+            self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
+        }
 
         for instrument_id in instruments {
             if self.client_id.is_some() {
@@ -441,7 +611,14 @@ impl DataActor for MountainSeaRuntimeObserver {
 
     fn on_stop(&mut self) -> anyhow::Result<()> {
         #[cfg(feature = "paper-live-node")]
-        self.refresh_portfolio_telemetry();
+        {
+            if self.control_timer_armed {
+                self.clock_mut().cancel_timer(RUNTIME_CONTROL_TIMER_NAME);
+                self.control_timer_armed = false;
+            }
+            self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
+        }
         let instruments = self.instruments.clone();
         let subscriptions = self.subscriptions.clone();
         for instrument_id in instruments {
@@ -467,7 +644,18 @@ impl DataActor for MountainSeaRuntimeObserver {
     }
 
     fn on_dispose(&mut self) -> anyhow::Result<()> {
+        if self.risk_guard.is_some() {
+            restore_default_risk_endpoint();
+        }
         self.unsubscribe_event_handlers();
+        Ok(())
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == RUNTIME_CONTROL_TIMER_NAME {
+            self.process_runtime_control_commands();
+        }
         Ok(())
     }
 
@@ -491,6 +679,18 @@ impl DataActor for MountainSeaRuntimeObserver {
         if !self.instruments.contains(&quote.instrument_id) {
             return Ok(());
         }
+        if let Some(ref risk_guard) = self.risk_guard
+            && let (Ok(bid), Ok(ask)) = (
+                Decimal::from_str(&quote.bid_price.to_string()),
+                Decimal::from_str(&quote.ask_price.to_string()),
+            )
+        {
+            risk_guard.record_market_price(
+                &quote.instrument_id.to_string(),
+                (bid + ask) / Decimal::from(2),
+            );
+        }
+        self.evaluate_risk_pnl();
         self.metrics.record_quote();
         #[cfg(feature = "paper-live-node")]
         {
@@ -507,6 +707,7 @@ impl DataActor for MountainSeaRuntimeObserver {
             let quote_count = self.metrics.quotes_received();
             if quote_count == 1 || quote_count % 10 == 0 {
                 self.refresh_portfolio_telemetry();
+                self.sync_risk_telemetry();
             }
         }
         Ok(())
@@ -531,6 +732,12 @@ impl DataActor for MountainSeaRuntimeObserver {
         if !self.instruments.contains(&instrument_id) {
             return Ok(());
         }
+        if let Some(ref risk_guard) = self.risk_guard
+            && let Ok(close) = Decimal::from_str(&bar.close.to_string())
+        {
+            risk_guard.record_market_price(&instrument_id.to_string(), close);
+        }
+        self.evaluate_risk_pnl();
         self.metrics.record_bar();
         #[cfg(feature = "paper-live-node")]
         {
@@ -541,6 +748,7 @@ impl DataActor for MountainSeaRuntimeObserver {
                 telemetry.record_bar(bar.close.to_string(), bar.ts_event.as_u64());
             }
             self.refresh_portfolio_telemetry();
+            self.sync_risk_telemetry();
         }
         Ok(())
     }

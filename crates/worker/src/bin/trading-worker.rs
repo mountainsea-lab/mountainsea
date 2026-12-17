@@ -2,7 +2,8 @@ use std::{env, ffi::OsString, path::PathBuf, time::Duration};
 
 use mountainsea_control::{
     ControlAccountSnapshot, ControlError, ControlPositionSnapshot, FillEventInput, LocalRunControl,
-    OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, WorkerStateProjection,
+    OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck,
+    RuntimeControlAction, WorkerStateProjection,
 };
 use mountainsea_core::{RunId, RunState};
 
@@ -249,6 +250,11 @@ fn run_control_paper(
     let telemetry_generation = claimed.generation;
     let telemetry_spec_hash = claimed.spec_hash;
 
+    let rc_state_dir = state_dir.clone();
+    let rc_run_id = claimed.run_id.clone();
+    let rc_generation = claimed.generation;
+    let rc_spec_hash = claimed.spec_hash;
+
     let hooks = mountainsea_trading::PaperControlHooks {
         on_ready: Some(Box::new(move |report| {
             let ctl = LocalRunControl::in_state_dir(&ready_state_dir);
@@ -339,6 +345,9 @@ fn run_control_paper(
                 orders_rejected: delta.snapshot.orders_rejected,
                 orders_canceled: delta.snapshot.orders_canceled,
                 fills_observed: delta.snapshot.fills_observed,
+                strategy_paused: delta.snapshot.strategy_paused,
+                risk_kill_switch_tripped: delta.snapshot.risk_kill_switch_tripped,
+                risk_denials: delta.snapshot.risk_denials,
                 last_quote_bid: delta.snapshot.last_quote_bid,
                 last_quote_ask: delta.snapshot.last_quote_ask,
                 last_trade_price: delta.snapshot.last_trade_price,
@@ -397,6 +406,53 @@ fn run_control_paper(
                     })
                     .collect(),
             });
+        })),
+        on_runtime_control_tick: Some(Box::new(move |handle| {
+            let ctl = LocalRunControl::in_state_dir(&rc_state_dir);
+            if let Ok(pending) = ctl.poll_runtime_commands(&rc_run_id, rc_generation) {
+                for cmd in pending {
+                    let kind = match cmd.action {
+                        RuntimeControlAction::PauseStrategy => {
+                            mountainsea_trading::RuntimeControlCommandKind::PauseStrategy
+                        }
+                        RuntimeControlAction::ResumeStrategy => {
+                            mountainsea_trading::RuntimeControlCommandKind::ResumeStrategy
+                        }
+                        RuntimeControlAction::CancelOpenOrders => {
+                            mountainsea_trading::RuntimeControlCommandKind::CancelOpenOrders
+                        }
+                        RuntimeControlAction::FlattenPositions => {
+                            mountainsea_trading::RuntimeControlCommandKind::FlattenPositions
+                        }
+                    };
+                    handle.enqueue(cmd.command_id, kind);
+                }
+            }
+            for outcome in handle.drain_outcomes() {
+                let action = match outcome.kind {
+                    mountainsea_trading::RuntimeControlCommandKind::PauseStrategy => {
+                        RuntimeControlAction::PauseStrategy
+                    }
+                    mountainsea_trading::RuntimeControlCommandKind::ResumeStrategy => {
+                        RuntimeControlAction::ResumeStrategy
+                    }
+                    mountainsea_trading::RuntimeControlCommandKind::CancelOpenOrders => {
+                        RuntimeControlAction::CancelOpenOrders
+                    }
+                    mountainsea_trading::RuntimeControlCommandKind::FlattenPositions => {
+                        RuntimeControlAction::FlattenPositions
+                    }
+                };
+                let _ = ctl.ack_runtime_command(RuntimeCommandAck {
+                    run_id: rc_run_id.clone(),
+                    generation: rc_generation,
+                    spec_hash: rc_spec_hash,
+                    command_id: outcome.command_id,
+                    action,
+                    succeeded: outcome.succeeded,
+                    detail: outcome.detail,
+                });
+            }
         })),
         poll_interval: Duration::from_millis(poll_ms),
     };

@@ -36,9 +36,9 @@ use crate::{
         JsonlTelemetryStore, OrderEventInput, TelemetryQuery, TelemetryStore,
     },
     wire::{
-        ApiSubmitRunRequestV1, ValidatedWorkerAction, WORKER_PROTOCOL_VERSION_V1,
-        WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1, WorkerStopPolicyV1,
-        map_api_submit_request_v1, map_worker_command_envelope_v1,
+        ApiSubmitRunRequestV1, RuntimeControlAction, ValidatedWorkerAction,
+        WORKER_PROTOCOL_VERSION_V1, WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1,
+        WorkerStopPolicyV1, map_api_submit_request_v1, map_worker_command_envelope_v1,
     },
 };
 
@@ -161,6 +161,45 @@ pub struct StopRunAccepted {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeControlCommand {
+    pub idempotency_key: String,
+    pub run_id: RunId,
+    pub expected_generation: u64,
+    pub action: RuntimeControlAction,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeControlAccepted {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub action: RuntimeControlAction,
+    pub replayed: bool,
+    pub command_id: String,
+    pub record: RunRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedRuntimeCommand {
+    pub command_id: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub action: RuntimeControlAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeCommandAck {
+    pub command_id: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub action: RuntimeControlAction,
+    pub succeeded: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerStateProjection {
     pub run_id: RunId,
     pub generation: u64,
@@ -218,6 +257,9 @@ pub struct PaperTelemetryProjection {
     pub last_market_data_ts_ns: Option<u64>,
     pub account: Option<ControlAccountSnapshot>,
     pub positions: Vec<ControlPositionSnapshot>,
+    pub strategy_paused: bool,
+    pub risk_kill_switch_tripped: bool,
+    pub risk_denials: u64,
     pub new_orders: Vec<OrderEventInput>,
     pub new_fills: Vec<FillEventInput>,
 }
@@ -921,6 +963,392 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             command_id,
             record: updated_record,
         })
+    }
+
+    /// Issues an idempotent, generation-fenced runtime control command (`PauseStrategy`,
+    /// `ResumeStrategy`, `CancelOpenOrders`, `FlattenPositions`) for an active Paper/trading run.
+    pub fn issue_runtime_control(
+        &self,
+        command: RuntimeControlCommand,
+    ) -> Result<RuntimeControlAccepted, ControlError> {
+        let idempotency_key = validate_idempotency_key(command.idempotency_key)?;
+        let operation = runtime_action_to_idempotency_op(command.action);
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        if let Some(existing) = snapshot.idempotency_index.get(&idempotency_key).cloned() {
+            if existing.operation == operation
+                && existing.run_id == command.run_id
+                && existing.generation == command.expected_generation
+            {
+                let Some(record) = snapshot.runs.get(&existing.run_id.0).cloned() else {
+                    return Err(ControlError::RunNotFound {
+                        run_id: existing.run_id.0,
+                    });
+                };
+                let command_id = existing.command_id.unwrap_or_default();
+                self.audit.append(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::RuntimeControlReplayed,
+                    run_id: record.run_id.0.clone(),
+                    generation: record.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: format!(
+                        "idempotent replay of runtime control {}",
+                        command.action.as_str()
+                    ),
+                })?;
+                return Ok(RuntimeControlAccepted {
+                    run_id: record.run_id.clone(),
+                    generation: record.generation,
+                    action: command.action,
+                    replayed: true,
+                    command_id,
+                    record,
+                });
+            }
+            self.append_rejection(
+                now_ms,
+                &command.run_id.0,
+                command.expected_generation,
+                None,
+                None,
+                "idempotency key conflict on runtime control request",
+            )?;
+            return Err(ControlError::IdempotencyConflict {
+                run_id: command.run_id.0,
+            });
+        }
+
+        let Some(existing_record) = snapshot.runs.get(&command.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: command.run_id.0,
+            });
+        };
+        if existing_record.kind != RunKind::Trading {
+            return Err(ControlError::Rejected(
+                "runtime control commands are only supported on Trading/Paper runs".into(),
+            ));
+        }
+        if command.expected_generation != existing_record.generation {
+            self.append_rejection(
+                now_ms,
+                &existing_record.run_id.0,
+                command.expected_generation,
+                Some(&existing_record.spec_hash_hex),
+                None,
+                "stale generation on runtime control request",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing_record.run_id.0,
+                expected: existing_record.generation,
+                got: command.expected_generation,
+            });
+        }
+        if existing_record.observed_state.is_terminal() {
+            self.append_rejection(
+                now_ms,
+                &existing_record.run_id.0,
+                existing_record.generation,
+                Some(&existing_record.spec_hash_hex),
+                None,
+                "runtime control request rejected for terminal run",
+            )?;
+            return Err(ControlError::InvalidStateTransition {
+                run_id: existing_record.run_id.0,
+                from: existing_record.observed_state,
+                to: existing_record.observed_state,
+            });
+        }
+
+        let cmd_id = allocate_command_id(&mut snapshot, command.action.command_prefix());
+        let worker_cmd = runtime_action_to_worker_command(command.action);
+        let envelope = WorkerCommandEnvelopeV1 {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            command_id: cmd_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+            run_id: existing_record.run_id.0.clone(),
+            generation: existing_record.generation,
+            expires_at_unix_ms: now_ms.saturating_add(self.command_ttl_ms),
+            spec_hash: existing_record.spec_hash,
+            command: worker_cmd,
+        };
+        map_worker_command_envelope_v1(envelope.clone())?;
+        snapshot.outbox.push(CommandOutboxEntry {
+            command_id: cmd_id.clone(),
+            run_id: existing_record.run_id.clone(),
+            generation: existing_record.generation,
+            idempotency_key: idempotency_key.clone(),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            status: OutboxCommandStatus::Pending,
+            payload: OutboxPayload::PaperWorker(Box::new(envelope)),
+        });
+
+        let mut updated_record = existing_record;
+        updated_record.updated_at_unix_ms = now_ms;
+        updated_record.last_command_id = Some(cmd_id.clone());
+
+        snapshot
+            .runs
+            .insert(updated_record.run_id.0.clone(), updated_record.clone());
+        snapshot.idempotency_index.insert(
+            idempotency_key.clone(),
+            IdempotencyEntry {
+                idempotency_key,
+                operation,
+                run_id: updated_record.run_id.clone(),
+                generation: updated_record.generation,
+                spec_hash: updated_record.spec_hash,
+                command_id: Some(cmd_id.clone()),
+                recorded_at_unix_ms: now_ms,
+            },
+        );
+        self.store.save_snapshot(&snapshot)?;
+
+        let reason_suffix = command
+            .reason
+            .as_deref()
+            .map(|value| sanitize_free_text(value, MAX_DETAIL_CHARS))
+            .filter(|value| !value.is_empty())
+            .map_or_else(String::new, |text| format!(": {text}"));
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::RuntimeControlRequested,
+            run_id: updated_record.run_id.0.clone(),
+            generation: updated_record.generation,
+            spec_hash_hex: Some(updated_record.spec_hash_hex.clone()),
+            command_id: Some(cmd_id.clone()),
+            from_state: Some(updated_record.observed_state),
+            to_state: Some(updated_record.observed_state),
+            detail: format!(
+                "runtime control requested ({}){reason_suffix}",
+                command.action.as_str()
+            ),
+        })?;
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::WorkerCommandIssued,
+            run_id: updated_record.run_id.0.clone(),
+            generation: updated_record.generation,
+            spec_hash_hex: Some(updated_record.spec_hash_hex.clone()),
+            command_id: Some(cmd_id.clone()),
+            from_state: Some(updated_record.observed_state),
+            to_state: Some(updated_record.observed_state),
+            detail: format!("issued fenced {} worker command", command.action.as_str()),
+        })?;
+
+        Ok(RuntimeControlAccepted {
+            run_id: updated_record.run_id.clone(),
+            generation: updated_record.generation,
+            action: command.action,
+            replayed: false,
+            command_id: cmd_id,
+            record: updated_record,
+        })
+    }
+
+    /// Polls pending fenced runtime control commands targeting `(run_id, generation)` in FIFO order.
+    /// Entries remain `Pending` until explicitly acknowledged via [`Self::ack_runtime_command`].
+    pub fn poll_runtime_commands(
+        &self,
+        run_id: &RunId,
+        generation: u64,
+    ) -> Result<Vec<ClaimedRuntimeCommand>, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: run_id.0.clone(),
+            });
+        };
+        if existing.generation != generation {
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: generation,
+            });
+        }
+
+        let mut dirty = false;
+        let mut pending_audits = Vec::new();
+        let mut pending_commands = Vec::new();
+
+        for entry in &mut snapshot.outbox {
+            if entry.status != OutboxCommandStatus::Pending
+                || entry.run_id != *run_id
+                || entry.generation != generation
+            {
+                continue;
+            }
+            let OutboxPayload::PaperWorker(ref envelope) = entry.payload else {
+                continue;
+            };
+            let Some(action) = worker_command_to_runtime_action(&envelope.command) else {
+                continue;
+            };
+
+            if now_ms > envelope.expires_at_unix_ms {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::WorkerCommandExpired,
+                    run_id: run_id.0.clone(),
+                    generation,
+                    spec_hash_hex: Some(existing.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(existing.observed_state),
+                    to_state: Some(existing.observed_state),
+                    detail: format!("expired pending {} envelope", action.as_str()),
+                });
+                continue;
+            }
+
+            if map_worker_command_envelope_v1((**envelope).clone()).is_err()
+                || envelope.spec_hash != existing.spec_hash
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: run_id.0.clone(),
+                    generation,
+                    spec_hash_hex: Some(existing.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(existing.observed_state),
+                    to_state: Some(existing.observed_state),
+                    detail: format!(
+                        "rejected {} envelope failing v1 wire or spec_hash check",
+                        action.as_str()
+                    ),
+                });
+                continue;
+            }
+
+            pending_commands.push(ClaimedRuntimeCommand {
+                command_id: entry.command_id.clone(),
+                run_id: run_id.clone(),
+                generation,
+                spec_hash: envelope.spec_hash,
+                action,
+            });
+        }
+
+        if dirty {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+
+        Ok(pending_commands)
+    }
+
+    /// Records the execution outcome of a fenced runtime control command and appends an audit entry.
+    pub fn ack_runtime_command(&self, ack: RuntimeCommandAck) -> Result<RunRecord, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&ack.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: ack.run_id.0,
+            });
+        };
+        if ack.generation != existing.generation {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                ack.generation,
+                Some(&existing.spec_hash_hex),
+                Some(&ack.command_id),
+                "stale generation on runtime control acknowledgement",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: ack.generation,
+            });
+        }
+        if ack.spec_hash != existing.spec_hash {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                ack.generation,
+                Some(&existing.spec_hash_hex),
+                Some(&ack.command_id),
+                "spec hash mismatch on runtime control acknowledgement",
+            )?;
+            return Err(ControlError::SpecHashMismatch {
+                run_id: existing.run_id.0,
+            });
+        }
+
+        let Some(entry) = snapshot.outbox.iter_mut().find(|candidate| {
+            candidate.command_id == ack.command_id
+                && candidate.run_id == ack.run_id
+                && candidate.generation == ack.generation
+        }) else {
+            return Err(ControlError::Rejected(format!(
+                "runtime control command not found: {}",
+                ack.command_id
+            )));
+        };
+        if entry.status != OutboxCommandStatus::Pending {
+            return Ok(existing);
+        }
+
+        entry.status = if ack.succeeded {
+            OutboxCommandStatus::Acknowledged
+        } else {
+            OutboxCommandStatus::Rejected
+        };
+        entry.updated_at_unix_ms = now_ms;
+
+        let mut updated = existing;
+        updated.updated_at_unix_ms = now_ms;
+        snapshot
+            .runs
+            .insert(updated.run_id.0.clone(), updated.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        let detail = sanitize_free_text(&ack.detail, MAX_DETAIL_CHARS);
+        let detail_suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: if ack.succeeded {
+                AuditEventKind::RuntimeControlExecuted
+            } else {
+                AuditEventKind::RuntimeControlFailed
+            },
+            run_id: updated.run_id.0.clone(),
+            generation: updated.generation,
+            spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+            command_id: Some(ack.command_id),
+            from_state: Some(updated.observed_state),
+            to_state: Some(updated.observed_state),
+            detail: format!(
+                "runtime control {} {}{detail_suffix}",
+                ack.action.as_str(),
+                if ack.succeeded { "executed" } else { "failed" }
+            ),
+        })?;
+
+        Ok(updated)
     }
 
     /// Projects a generation- and spec-hash-fenced worker lifecycle state transition.
@@ -2013,6 +2441,9 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             last_market_data_ts_ns: update.last_market_data_ts_ns,
             account: update.account,
             positions: update.positions,
+            strategy_paused: update.strategy_paused,
+            risk_kill_switch_tripped: update.risk_kill_switch_tripped,
+            risk_denials: update.risk_denials,
             updated_at_unix_ms: now_ms,
         });
 
@@ -2212,6 +2643,36 @@ fn advance_to_stopped(current: RunState, run_id: &str) -> Result<RunState, Contr
     }
 }
 
+fn runtime_action_to_idempotency_op(action: RuntimeControlAction) -> IdempotencyOperation {
+    match action {
+        RuntimeControlAction::PauseStrategy => IdempotencyOperation::PauseStrategy,
+        RuntimeControlAction::ResumeStrategy => IdempotencyOperation::ResumeStrategy,
+        RuntimeControlAction::CancelOpenOrders => IdempotencyOperation::CancelOpenOrders,
+        RuntimeControlAction::FlattenPositions => IdempotencyOperation::FlattenPositions,
+    }
+}
+
+const fn runtime_action_to_worker_command(action: RuntimeControlAction) -> WorkerCommandV1 {
+    match action {
+        RuntimeControlAction::PauseStrategy => WorkerCommandV1::PauseStrategy,
+        RuntimeControlAction::ResumeStrategy => WorkerCommandV1::ResumeStrategy,
+        RuntimeControlAction::CancelOpenOrders => WorkerCommandV1::CancelOpenOrders,
+        RuntimeControlAction::FlattenPositions => WorkerCommandV1::FlattenPositions,
+    }
+}
+
+const fn worker_command_to_runtime_action(
+    command: &WorkerCommandV1,
+) -> Option<RuntimeControlAction> {
+    match command {
+        WorkerCommandV1::PauseStrategy => Some(RuntimeControlAction::PauseStrategy),
+        WorkerCommandV1::ResumeStrategy => Some(RuntimeControlAction::ResumeStrategy),
+        WorkerCommandV1::CancelOpenOrders => Some(RuntimeControlAction::CancelOpenOrders),
+        WorkerCommandV1::FlattenPositions => Some(RuntimeControlAction::FlattenPositions),
+        WorkerCommandV1::StartPaperRun { .. } | WorkerCommandV1::StopRun { .. } => None,
+    }
+}
+
 fn acknowledge_generation_outbox(
     outbox: &mut [CommandOutboxEntry],
     run_id: &RunId,
@@ -2224,6 +2685,20 @@ fn acknowledge_generation_outbox(
             || entry.generation != generation
             || entry.status != OutboxCommandStatus::Pending
         {
+            continue;
+        }
+        let is_runtime_control = matches!(
+            entry.payload,
+            OutboxPayload::PaperWorker(ref env)
+                if worker_command_to_runtime_action(&env.command).is_some()
+        );
+        if is_runtime_control {
+            // Runtime control commands must only be acknowledged by explicit worker execution
+            // (`ack_runtime_command`), or expired if the run terminates before execution.
+            if include_stop {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+            }
             continue;
         }
         let is_stop = matches!(
@@ -2285,6 +2760,7 @@ mod tests {
                 account_binding: AccountBinding("paper:btc".into()),
             },
             risk_profile: "paper-conservative".into(),
+            risk_limits: None,
         }
     }
 
@@ -2335,6 +2811,7 @@ mod tests {
             start_ts_ns: None,
             end_ts_ns: None,
             risk_profile: "backtest-default".into(),
+            risk_limits: None,
         }
     }
 
@@ -2720,6 +3197,7 @@ mod tests {
                     account_binding_id: "paper:btc".into(),
                 },
                 risk_profile: "paper-default".into(),
+                risk_limits: None,
             },
         };
 
@@ -2910,5 +3388,137 @@ mod tests {
                 .observed_state,
             RunState::Draining
         );
+    }
+
+    #[test]
+    fn runtime_control_commands_enforce_fencing_idempotency_polling_and_ack() {
+        let clock = FixedClock::new(10_000);
+        let control = LocalRunControl::new(InMemoryRunStore::new(), InMemoryAuditLog::new(), clock)
+            .with_command_ttl_ms(60_000);
+
+        let paper = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "paper-rc-start".into(),
+                    generation: 1,
+                    spec: sample_paper_spec("paper-rc"),
+                },
+                vec![],
+            )
+            .unwrap();
+        let _ = control
+            .claim_paper_start(Some(&RunId("paper-rc".into())))
+            .unwrap()
+            .unwrap();
+        for state in [RunState::Starting, RunState::Ready, RunState::Running] {
+            control
+                .record_worker_state(WorkerStateProjection {
+                    run_id: RunId("paper-rc".into()),
+                    generation: 1,
+                    spec_hash: paper.spec_hash,
+                    next_state: state,
+                    detail: None,
+                    failure_reason: None,
+                })
+                .unwrap();
+        }
+
+        // Issue pause -> idempotent replay -> conflict on different action with same key.
+        let pause = control
+            .issue_runtime_control(RuntimeControlCommand {
+                idempotency_key: "rc-pause-1".into(),
+                run_id: RunId("paper-rc".into()),
+                expected_generation: 1,
+                action: RuntimeControlAction::PauseStrategy,
+                reason: Some("volatility spike".into()),
+            })
+            .unwrap();
+        assert!(!pause.replayed);
+
+        let pause_replay = control
+            .issue_runtime_control(RuntimeControlCommand {
+                idempotency_key: "rc-pause-1".into(),
+                run_id: RunId("paper-rc".into()),
+                expected_generation: 1,
+                action: RuntimeControlAction::PauseStrategy,
+                reason: None,
+            })
+            .unwrap();
+        assert!(pause_replay.replayed);
+        assert_eq!(pause_replay.command_id, pause.command_id);
+
+        assert!(matches!(
+            control.issue_runtime_control(RuntimeControlCommand {
+                idempotency_key: "rc-pause-1".into(),
+                run_id: RunId("paper-rc".into()),
+                expected_generation: 1,
+                action: RuntimeControlAction::ResumeStrategy,
+                reason: None,
+            }),
+            Err(ControlError::IdempotencyConflict { .. })
+        ));
+
+        // Stale generation rejected.
+        assert!(matches!(
+            control.issue_runtime_control(RuntimeControlCommand {
+                idempotency_key: "rc-flatten-stale".into(),
+                run_id: RunId("paper-rc".into()),
+                expected_generation: 2,
+                action: RuntimeControlAction::FlattenPositions,
+                reason: None,
+            }),
+            Err(ControlError::StaleGeneration {
+                expected: 1,
+                got: 2,
+                ..
+            })
+        ));
+
+        // Poll returns pending command without auto-acknowledging until explicit worker ack.
+        let polled = control
+            .poll_runtime_commands(&RunId("paper-rc".into()), 1)
+            .unwrap();
+        assert_eq!(polled.len(), 1);
+        assert_eq!(polled[0].command_id, pause.command_id);
+        assert_eq!(polled[0].action, RuntimeControlAction::PauseStrategy);
+
+        // Worker acknowledges execution.
+        control
+            .ack_runtime_command(RuntimeCommandAck {
+                command_id: pause.command_id.clone(),
+                run_id: RunId("paper-rc".into()),
+                generation: 1,
+                spec_hash: paper.spec_hash,
+                action: RuntimeControlAction::PauseStrategy,
+                succeeded: true,
+                detail: "strategy paused".into(),
+            })
+            .unwrap();
+        assert!(
+            control
+                .poll_runtime_commands(&RunId("paper-rc".into()), 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Backtest run rejects runtime control commands.
+        control
+            .submit_backtest_run(SubmitBacktestCommand {
+                idempotency_key: "bt-rc-1".into(),
+                generation: 1,
+                spec: sample_backtest_spec("bt-rc"),
+                data_base_dir: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            control.issue_runtime_control(RuntimeControlCommand {
+                idempotency_key: "bt-pause-1".into(),
+                run_id: RunId("bt-rc".into()),
+                expected_generation: 1,
+                action: RuntimeControlAction::PauseStrategy,
+                reason: None,
+            }),
+            Err(ControlError::Rejected(_))
+        ));
     }
 }

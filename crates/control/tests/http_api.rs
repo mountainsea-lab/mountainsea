@@ -287,6 +287,9 @@ fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
                 realized_pnl: Some("0.00 USDT".into()),
                 total_pnl: Some("0.50 USDT".into()),
             }],
+            strategy_paused: false,
+            risk_kill_switch_tripped: false,
+            risk_denials: 0,
             new_orders: vec![mountainsea_control::OrderEventInput {
                 client_order_id: "O-1".into(),
                 venue_order_id: Some("V-1".into()),
@@ -403,6 +406,87 @@ fn http_api_enforces_optional_bearer_token_and_keeps_healthz_open() {
     );
     assert_eq!(status, 200);
     assert!(ok["runs"].is_array());
+
+    handle.shutdown();
+}
+
+#[test]
+fn http_api_runtime_control_routes_enforce_idempotency_fencing_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(LocalRunControl::in_state_dir(dir.path()));
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        Arc::clone(&control),
+        ControlHttpConfig::default(),
+    )
+    .unwrap();
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    let submit_body =
+        serde_json::to_string(&valid_paper_submit_body("http-ctrl-1", "idem-ctrl-start-1"))
+            .unwrap();
+    let (status, _) = send_http(addr, "POST", "/v1/runs", Some(&submit_body), None);
+    assert_eq!(status, 201);
+
+    for (slug, action_name, idem_key) in [
+        ("pause", "pause_strategy", "idem-pause-1"),
+        ("cancel-orders", "cancel_open_orders", "idem-cancel-1"),
+        ("flatten", "flatten_positions", "idem-flatten-1"),
+        ("resume", "resume_strategy", "idem-resume-1"),
+    ] {
+        let route = format!("/v1/runs/http-ctrl-1/{slug}");
+        let body = serde_json::to_string(&json!({
+            "api_schema_version": 1,
+            "idempotency_key": idem_key,
+            "expected_generation": 1,
+            "reason": format!("operator {slug}")
+        }))
+        .unwrap();
+
+        // First request -> 202 Accepted
+        let (status, first) = send_http(addr, "POST", &route, Some(&body), None);
+        assert_eq!(status, 202, "route {route} failed: {first}");
+        assert_eq!(first["action"], action_name);
+        assert_eq!(first["replayed"], false);
+        assert!(first["command_id"].as_str().is_some());
+
+        // Exact replay -> 200 OK with same command_id
+        let (status, replay) = send_http(addr, "POST", &route, Some(&body), None);
+        assert_eq!(status, 200);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["command_id"], first["command_id"]);
+
+        // Stale generation -> 409 stale_generation
+        let stale_body = serde_json::to_string(&json!({
+            "api_schema_version": 1,
+            "idempotency_key": format!("{idem_key}-stale"),
+            "expected_generation": 99
+        }))
+        .unwrap();
+        let (status, stale) = send_http(addr, "POST", &route, Some(&stale_body), None);
+        assert_eq!(status, 409);
+        assert_eq!(stale["error_code"], "stale_generation");
+    }
+
+    // All 4 commands are pending in FIFO order for generation 1.
+    let pending = control
+        .poll_runtime_commands(&mountainsea_core::RunId("http-ctrl-1".into()), 1)
+        .unwrap();
+    assert_eq!(pending.len(), 4);
+
+    // Audit log recorded requested, replayed, and rejected entries.
+    let (status, audit) = send_http(addr, "GET", "/v1/audit?run_id=http-ctrl-1", None, None);
+    assert_eq!(status, 200);
+    let kinds: Vec<&str> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"runtime_control_requested"));
+    assert!(kinds.contains(&"runtime_control_replayed"));
+    assert!(kinds.contains(&"command_rejected"));
 
     handle.shutdown();
 }

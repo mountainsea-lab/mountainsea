@@ -5,10 +5,11 @@ use sha2::{Digest, Sha256};
 use crate::{
     BacktestAccountType, BacktestBookType, BacktestDataFormat, BacktestDataSourceSpec,
     BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, BarInterval,
-    InstrumentId, Product, RunId, RunKind, SpecHash, StrategyRef, TradingProfile, Venue,
+    InstrumentId, Product, RiskLimitsSpec, RunId, RunKind, SpecHash, StrategyRef, TradingProfile,
+    Venue,
 };
 
-use super::{ConfigError, migration::canonicalize_json_value};
+use super::{ConfigError, input::validate_risk_limits, migration::canonicalize_json_value};
 
 /// Strict local TOML schema for offline backtest runs. Kept completely separate from
 /// [`super::LocalRunFileV1`] (Paper/Trading) and control-plane wire DTOs.
@@ -91,6 +92,8 @@ pub struct BacktestWindowFileV1 {
 #[serde(deny_unknown_fields)]
 pub struct BacktestRiskFileV1 {
     pub profile: String,
+    #[serde(default)]
+    pub limits: Option<RiskLimitsSpec>,
 }
 
 fn default_empty_object() -> Value {
@@ -220,6 +223,7 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
         start_ts_ns,
         end_ts_ns,
         risk_profile: input.risk.profile,
+        risk_limits: input.risk.limits.filter(|limits| !limits.is_empty()),
     };
     validate_backtest_static(&spec)?;
     Ok(spec)
@@ -247,6 +251,9 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
         });
     }
     require_non_empty(&spec.risk_profile, "risk.profile")?;
+    if let Some(ref limits) = spec.risk_limits {
+        validate_risk_limits(limits, "risk.limits")?;
+    }
 
     if spec.venue.venue != Venue::Binance || spec.venue.product != Product::UsdM {
         return Err(ConfigError::UnsupportedProfileCombination {

@@ -12,7 +12,8 @@ pub use backtest_spec::{
 pub use run::{RunId, RunState, StateTransitionError, StrategyRef, TradingProfile};
 pub use run_spec::RunSpec;
 pub use run_spec::{
-    AccountBinding, BarInterval, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
-    ExecutionMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunKind, SecretRef,
-    SpecHash, Venue, empty_strategy_parameters, is_canonical_binance_usdm_instrument,
+    AccountBinding, AllowedSides, BarInterval, ClientId, DataClientSpec, DataEnvironment,
+    DataSubscription, ExecutionMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product,
+    RiskLimitsSpec, RunKind, SecretRef, SpecHash, Venue, empty_strategy_parameters,
+    is_canonical_binance_usdm_instrument, resolve_risk_limits,
 };

@@ -46,6 +46,7 @@ fn paper_spec() -> RunSpec {
             account_binding: AccountBinding("paper:btc".into()),
         },
         risk_profile: "paper-conservative".into(),
+        risk_limits: None,
     }
 }
 
