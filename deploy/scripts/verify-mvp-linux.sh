@@ -27,6 +27,11 @@ if cargo tree -p mountainsea-core -p mountainsea-control -p mountainsea-strategy
   echo "ERROR: unexpected Nautilus or Python dependency in core/control/strategy" >&2
   exit 1
 fi
+if cargo tree -p mountainsea-control --features sqlite -e features --offline \
+  | grep -Eq 'nautilus-|tokio|pyo3|python'; then
+  echo "ERROR: unexpected Nautilus/Tokio/Python dependency in control (sqlite)" >&2
+  exit 1
+fi
 if cargo tree --workspace --all-features -e features --offline \
   | grep -Eq 'pyo3|python'; then
   echo "ERROR: unexpected Python/pyo3 dependency in workspace" >&2

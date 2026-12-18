@@ -150,7 +150,7 @@ flowchart LR
 
 **验收标准**：
 - [x] 离线契约与集成测试：验证 `BinanceExecutionClientConfig` 映射（含 `Demo` 默认 `use_ws_trading = false`、代理注入、哨兵密钥零泄露、拒绝 `Live` 环境）、`ObservedExecutionClient` 连接失败/对账失败中止启动（真实 `LiveNode` 集成测试 `venue_execution_lifecycle` 3/3 通过）、`claim_venue_start` 隔离、`ScopedFileSecretProvider` + `prepare_venue_paper_worker` 闭环及 6 项 `cargo tree` 依赖隔离门；
-- [ ] **本地代理实网验收（Binance Futures Testnet / Demo，`127.0.0.1:7897`）**：等待你提供测试网/模拟盘 API Key 后，用 `ops/binance-testnet-secrets.example` 复制到仓库外只读文件并执行 `mountainsea-trading-worker venue-paper-run examples/binance-usdm-btc-testnet-demo.toml --secrets-file <path>`（或 `control-run --secrets-file <path>`）完整验证：连接模拟行情与模拟执行客户端 → 启动账户余额/挂单/持仓对账 → 策略小额挂单/成交或撤单 → `control pause / cancel-orders / flatten / resume` → `orders.jsonl` / `fills.jsonl` 与账户净值投影 → `control stop` 优雅停机（`exit_code = 0`）。
+- [ ] **本地代理实网验收（Binance Futures Testnet / Demo，`127.0.0.1:7897`）**：完整操作流程、注意事项与签收表已整理至 [M5.2 Binance USDⓈ-M 模拟盘本地代理实网验证手册](data-execution-clients/binance-testnet-demo-validation-runbook.md)，等待你用测试网/模拟盘 API Key 统一验证。
 
 ---
 
@@ -201,9 +201,9 @@ flowchart LR
   - `mountainsea-cli control` 新增 `--api-url <http://host:port>`（+ `MOUNTAINSEA_CONTROL_API_TOKEN`）远程操作模式，支持本机 CLI 远程执行 `submit` / `approve` / `status` / `telemetry` / `orders` / `fills` / `pause` / `resume` / `cancel-orders` / `flatten` / `stop` / `audit`，无需 SSH 触碰服务器本地状态目录。
 
 **验收标准**：
-- [ ] `mountainsea-control` 租约与心跳单测：覆盖租约独占、过期降级、旧 generation 续租被 `409 stale_generation` 拒绝、幂等重放；
-- [ ] `SqliteRunStore` 与 `JsonFileRunStore` 共享同一套契约测试全部通过；
-- [ ] `mountainsea-cli control --api-url` -> `mountainsea-control-api` -> `mountainsea-trading-worker control-run --api-url` 全链路离线集成测试通过。
+- [x] `mountainsea-control` 租约与心跳单测：覆盖租约独占、并发 Worker 冲突拦截（`WorkerLeaseConflict` / `409 worker_lease_conflict`）、过期自动降级（`Degraded` + `worker_lease_expired = true` + 幂等审计）、过期接管恢复与旧 generation 续租被 `409 stale_generation` 拒绝；
+- [x] `SqliteRunStore` / `SqliteAuditLog` / `SqliteTelemetryStore`（WAL 模式 + 版本化 SQL 迁移 `crates/control/migrations/0001_control_plane_v1.sql`）与 `JsonFileRunStore` / `JsonlAuditLog` / `JsonlTelemetryStore` 共享契约测试全部通过；
+- [x] `mountainsea-cli control --api-url` -> `mountainsea-control-api` -> `mountainsea-trading-worker control-run --api-url` 全链路离线集成测试（含 Bearer Token 鉴权、心跳租约、遥测、运行期控制与停机）及 7 项依赖隔离门禁全部通过。
 
 ---
 
@@ -234,7 +234,7 @@ flowchart LR
 |---|---|---|---|---|
 | **M5.1** | 多环境执行领域模型（Sandbox / Testnet / Demo / Live）+ 静态矩阵校验 + 受控只读映射文件 `SecretProvider` | M4.5 | 零联网、零下单 | ✅ 已完成（离线全量测试、9 组 Clippy 与 6 项隔离门全通过） |
 | **M5.2** | `binance-usdm-exec` + Binance USDⓈ-M 模拟盘（Testnet/Demo 双支持）执行客户端 + 对账 + `ObservedExecutionClient` | M5.1 | 仅模拟盘，禁止 Live 凭证 | ✅ 离线实现与验收完成（待提供 Testnet/Demo API Key 执行代理实网联调） |
-| **M5.4** | Worker 心跳租约 + SQLite 持久化后端 + 远程 HTTP CLI / Worker 模式 | M5.1 | 零 Nautilus 渗透控制面 | ⏳ 待启动 |
+| **M5.4** | Worker 心跳租约 + SQLite 持久化后端 + 远程 HTTP CLI / Worker 模式 | M5.1 | 零 Nautilus 渗透控制面 | ✅ 已完成（离线单测、SQLite 契约测试、远程 HTTP 端到端集成测试、严格 Clippy 与 7 项隔离门全通过） |
 | **M5.3** | `binance-usdm-live-exec` + Binance USDⓈ-M 正式盘执行客户端 + 四重审批/白名单/风控门禁（原 TASK8） | M5.2、M5.4 | **需独立人工审批，严禁自动实盘下单** | ⏳ 待启动 |
 | **M5.5** | Testnet/Live 隔离 systemd 模板 + `verify-mvp-linux.sh` 更新 + `VM-0-14-ubuntu` 签收 | M5.2、M5.3、M5.4 | 最小权限、零真实密钥入库 | ⏳ 待启动 |
 
