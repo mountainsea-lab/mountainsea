@@ -13,6 +13,7 @@ workspace = true
 default = []
 binance-usdm-data = ["dep:mountainsea-nautilus", "mountainsea-nautilus/binance-usdm-data"]
 paper-live-node = ["dep:mountainsea-nautilus", "binance-usdm-data", "mountainsea-nautilus/paper-live-node"]
+binance-usdm-exec = ["paper-live-node", "mountainsea-nautilus/binance-usdm-exec"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }

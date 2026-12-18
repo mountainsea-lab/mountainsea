@@ -34,9 +34,11 @@ pub use backtest::{
     run_backtest_with_bars, run_backtest_with_quotes,
 };
 pub use builders::{
-    BuiltDataClient, BuiltSimulatedExecutionClient, DataProxyUrl, DataTransportOptions,
+    BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient, DataProxyUrl,
+    DataTransportOptions, VenueExecutionCredentials, build_binance_venue_execution_client,
     build_data_client, build_data_client_with_transport, build_paper_execution_client,
-    from_nautilus_bar_specification, to_nautilus_bar_specification, to_nautilus_bar_type,
+    from_nautilus_bar_specification, map_account_binding_to_nautilus_id,
+    to_nautilus_bar_specification, to_nautilus_bar_type,
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
 #[cfg(feature = "parquet-catalog")]
@@ -48,12 +50,15 @@ pub use catalog::{
 pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
 #[cfg(feature = "paper-live-node")]
 pub use node::{
-    PaperClientBuild, PaperNodeRegistrations, assemble_paper_node, build_paper_clients,
-    build_paper_clients_with_transport,
+    PaperClientBuild, PaperNodeRegistrations, TradingNodeRegistrations, assemble_paper_node,
+    build_paper_clients, build_paper_clients_with_transport,
+    build_venue_paper_clients_with_transport,
 };
 #[cfg(feature = "paper-live-node")]
 pub use observed_client::{
-    DataConnectionObserver, DataConnectionOutcome, ObservedDataClientFactory,
+    DataConnectionObserver, DataConnectionOutcome, ExecutionConnectionOutcome,
+    ExecutionLifecycleObserver, ObservedDataClientFactory, ObservedExecutionClientFactory,
+    ReconciliationOutcome,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
 pub use observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID, OBSERVER_STRATEGY_ID};

@@ -2,21 +2,43 @@
 
 use std::collections::HashSet;
 
-use mountainsea_core::{RunSpec, SpecHash, config::canonical_spec_hash};
+use mountainsea_core::{
+    ExecutionEnvironment, ExecutionMode, RunKind, RunSpec, SpecHash, TradingProfile,
+    config::canonical_spec_hash,
+};
 
 use crate::{
-    BuilderError, BuiltDataClient, BuiltSimulatedExecutionClient, DataConnectionObserver,
-    DataTransportOptions, ObservedDataClientFactory, build_data_client_with_transport,
+    BuilderError, BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient,
+    DataConnectionObserver, DataTransportOptions, ExecutionLifecycleObserver,
+    ObservedDataClientFactory, ObservedExecutionClientFactory, VenueExecutionCredentials,
+    build_binance_venue_execution_client, build_data_client_with_transport,
     build_paper_execution_client,
 };
+
+enum BuiltExecutionClientKind {
+    Simulated(BuiltSimulatedExecutionClient),
+    Venue(BuiltVenueExecutionClient),
+}
+
+impl BuiltExecutionClientKind {
+    fn client_id(&self) -> &str {
+        match self {
+            Self::Simulated(client) => &client.client_id,
+            Self::Venue(client) => &client.client_id,
+        }
+    }
+}
 
 /// Validated MountainSea configuration plus already constructed factory/config pairs.
 pub struct PaperClientBuild {
     pub spec: RunSpec,
     pub spec_hash: SpecHash,
     data_clients: Vec<BuiltDataClient>,
-    execution_client: BuiltSimulatedExecutionClient,
+    execution_client: BuiltExecutionClientKind,
 }
+
+/// Alias highlighting that registrations support both Sandbox Paper and simulated-venue runs.
+pub type TradingNodeRegistrations = PaperNodeRegistrations;
 
 /// Owns a configured LiveNodeBuilder with registered factory/config pairs. It owns no clients and
 /// has no operation that creates or starts the node.
@@ -25,9 +47,11 @@ pub struct PaperNodeRegistrations {
     pub(crate) spec: RunSpec,
     data_client_ids: Vec<String>,
     simulated_execution_client_ids: Vec<String>,
+    venue_execution_client_ids: Vec<String>,
     strategy_key: String,
     strategy_version: String,
     data_observer: DataConnectionObserver,
+    exec_observer: Option<ExecutionLifecycleObserver>,
 }
 
 impl PaperNodeRegistrations {
@@ -38,6 +62,10 @@ impl PaperNodeRegistrations {
     #[must_use]
     pub fn simulated_execution_client_ids(&self) -> &[String] {
         &self.simulated_execution_client_ids
+    }
+    #[must_use]
+    pub fn venue_execution_client_ids(&self) -> &[String] {
+        &self.venue_execution_client_ids
     }
     #[must_use]
     pub fn strategy_key(&self) -> &str {
@@ -56,19 +84,24 @@ impl PaperNodeRegistrations {
         self.builder
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn into_parts(
         self,
     ) -> (
         nautilus_live::node::LiveNodeBuilder,
         RunSpec,
         Vec<String>,
+        Vec<String>,
         DataConnectionObserver,
+        Option<ExecutionLifecycleObserver>,
     ) {
         (
             self.builder,
             self.spec,
             self.data_client_ids,
+            self.venue_execution_client_ids,
             self.data_observer,
+            self.exec_observer,
         )
     }
 }
@@ -172,8 +205,127 @@ pub fn build_paper_clients_with_transport(
         spec: spec.clone(),
         spec_hash: canonical_spec_hash(spec),
         data_clients,
-        execution_client,
+        execution_client: BuiltExecutionClientKind::Simulated(execution_client),
     })
+}
+
+/// Validates a simulated-venue (`Testnet` or `Demo`) Paper run and constructs static Binance data
+/// and execution factory/config pairs using explicit worker-resolved credentials.
+///
+/// Mainnet `Live` runs are strictly rejected here.
+///
+/// # Errors
+///
+/// Returns a safe error when the run is unsupported, missing required features, or has duplicate
+/// client IDs.
+pub fn build_venue_paper_clients_with_transport(
+    spec: &RunSpec,
+    credentials: &VenueExecutionCredentials,
+    transport: &DataTransportOptions,
+) -> Result<PaperClientBuild, BuilderError> {
+    if spec.kind != RunKind::Trading
+        || spec.trading_profile != TradingProfile::Paper
+        || spec.execution.mode != ExecutionMode::Venue
+        || !spec
+            .execution
+            .environment
+            .is_some_and(ExecutionEnvironment::is_simulated_venue)
+    {
+        return Err(BuilderError::Unsupported {
+            path: "trading_profile",
+            value: "Paper simulated-venue (testnet/demo) profile required",
+        });
+    }
+    validate_common_trading_spec(spec)?;
+    let data_clients = spec
+        .data_clients
+        .iter()
+        .map(|client| build_data_client_with_transport(client, transport))
+        .collect::<Result<Vec<_>, _>>()?;
+    let instruments = spec
+        .data_clients
+        .iter()
+        .flat_map(|client| client.instruments.iter().cloned())
+        .collect::<Vec<_>>();
+    let execution_client = build_binance_venue_execution_client(
+        &spec.execution,
+        &instruments,
+        credentials,
+        transport,
+    )?;
+    Ok(PaperClientBuild {
+        spec: spec.clone(),
+        spec_hash: canonical_spec_hash(spec),
+        data_clients,
+        execution_client: BuiltExecutionClientKind::Venue(execution_client),
+    })
+}
+
+fn validate_common_trading_spec(spec: &RunSpec) -> Result<(), BuilderError> {
+    let mut ids = HashSet::new();
+    for id in spec
+        .data_clients
+        .iter()
+        .map(|client| &client.id)
+        .chain(std::iter::once(&spec.execution.id))
+    {
+        if !ids.insert(id.0.as_str()) {
+            return Err(BuilderError::DuplicateClientId(id.0.clone()));
+        }
+    }
+    mountainsea_core::config::validate_static(spec).map_err(|error| match error {
+        mountainsea_core::config::ConfigError::DuplicateClientId(id) => {
+            BuilderError::DuplicateClientId(id)
+        }
+        _ => BuilderError::Unsupported {
+            path: "run_spec",
+            value: "static validation failed",
+        },
+    })?;
+    let mut strategy =
+        mountainsea_strategy::static_strategy(&spec.strategy.key, &spec.strategy.version).map_err(
+            |_| BuilderError::Unsupported {
+                path: "strategy",
+                value: "no static implementation is registered",
+            },
+        )?;
+    strategy
+        .configure(spec, spec.strategy_parameters.clone())
+        .map_err(|_| BuilderError::Unsupported {
+            path: "strategy.parameters",
+            value: "strategy parameters or profile are incompatible",
+        })?;
+    if spec.strategy.key != mountainsea_strategy::SMOKE_STRATEGY_KEY {
+        if mountainsea_strategy::is_native_strategy(&spec.strategy.key, &spec.strategy.version) {
+            mountainsea_strategy::validate_native_strategy_parameters(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                &spec.strategy_parameters,
+            )
+            .map_err(|_| BuilderError::Unsupported {
+                path: "strategy.parameters",
+                value: "native strategy parameters are invalid",
+            })?;
+        } else {
+            let _ = mountainsea_strategy::static_signal_strategy(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                &spec.strategy_parameters,
+            )
+            .map_err(|_| BuilderError::Unsupported {
+                path: "strategy",
+                value: "shared signal strategy is unavailable",
+            })?;
+        }
+        let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
+        if total_instruments == 0 {
+            return Err(BuilderError::Unsupported {
+                path: "clients.data.instruments",
+                value: "Trading strategies require at least one instrument",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Registers preconstructed factories and configs with Nautilus' public builder APIs.
@@ -183,30 +335,39 @@ pub fn build_paper_clients_with_transport(
 /// Returns an error if Nautilus builder registration rejects a client ID.
 pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeRegistrations> {
     use nautilus_common::enums::Environment;
-    use nautilus_model::identifiers::{StrategyId, TraderId};
+    use nautilus_live::config::{LiveExecutionEngineConfig, LiveRiskEngineConfig};
+    use nautilus_model::identifiers::{StrategyId, TraderId, Venue as NautilusVenue};
     use std::collections::HashSet;
 
     let mut client_ids = HashSet::new();
     for id in build
         .data_clients
         .iter()
-        .map(|client| &client.client_id)
-        .chain(std::iter::once(&build.execution_client.client_id))
+        .map(|client| client.client_id.as_str())
+        .chain(std::iter::once(build.execution_client.client_id()))
     {
-        if !client_ids.insert(id.as_str()) {
+        if !client_ids.insert(id) {
             return Err(anyhow::anyhow!(
                 "duplicate client ID in Paper node registration"
             ));
         }
     }
     const PAPER_DELAY_POST_STOP_SECS: u64 = 2;
+    const VENUE_DELAY_POST_STOP_SECS: u64 = 5;
     const PAPER_TIMEOUT_DISCONNECTION_SECS: u64 = 5;
+    const VENUE_TIMEOUT_CONNECTION_SECS: u64 = 30;
+    const VENUE_TIMEOUT_RECONCILIATION_SECS: u64 = 30;
 
+    let is_venue_exec = matches!(build.execution_client, BuiltExecutionClientKind::Venue(_));
     let mut builder = nautilus_live::node::LiveNode::builder(
         TraderId::from("MOUNTAINSEA-001"),
         Environment::Live,
     )?
-    .with_delay_post_stop_secs(PAPER_DELAY_POST_STOP_SECS)
+    .with_delay_post_stop_secs(if is_venue_exec {
+        VENUE_DELAY_POST_STOP_SECS
+    } else {
+        PAPER_DELAY_POST_STOP_SECS
+    })
     .with_timeout_disconnection_secs(PAPER_TIMEOUT_DISCONNECTION_SECS);
     let data_client_ids = build
         .data_clients
@@ -214,7 +375,6 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         .map(|client| client.client_id.clone())
         .collect::<Vec<_>>();
     let data_observer = DataConnectionObserver::new(data_client_ids.clone());
-    let simulated_execution_client_ids = vec![build.execution_client.client_id.clone()];
     for client in build.data_clients {
         let factory = Box::new(ObservedDataClientFactory::wrap(
             client.factory,
@@ -222,8 +382,64 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         ));
         builder = builder.add_data_client(Some(client.client_id), factory, client.config)?;
     }
-    let exec = build.execution_client;
-    builder = builder.add_simulated_exec_client(Some(exec.client_id), exec.factory, exec.config)?;
+
+    let mut simulated_execution_client_ids = Vec::new();
+    let mut venue_execution_client_ids = Vec::new();
+    let exec_observer = match build.execution_client {
+        BuiltExecutionClientKind::Simulated(exec) => {
+            simulated_execution_client_ids.push(exec.client_id.clone());
+            builder = builder.add_simulated_exec_client(
+                Some(exec.client_id),
+                exec.factory,
+                exec.config,
+            )?;
+            None
+        }
+        BuiltExecutionClientKind::Venue(exec) => {
+            let rec = build
+                .spec
+                .execution
+                .reconciliation
+                .clone()
+                .unwrap_or_default();
+            let reconciliation_instrument_ids = build
+                .spec
+                .data_clients
+                .iter()
+                .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
+                .collect::<Vec<_>>();
+            let exec_engine_config = LiveExecutionEngineConfig {
+                reconciliation: true,
+                reconciliation_lookback_mins: rec.lookback_mins,
+                reconciliation_instrument_ids: (!reconciliation_instrument_ids.is_empty())
+                    .then_some(reconciliation_instrument_ids),
+                open_check_interval_secs: rec.open_check_interval_secs.map(|s| s as f64),
+                position_check_interval_secs: rec.position_check_interval_secs.map(|s| s as f64),
+                ..Default::default()
+            };
+            let risk_engine_config = LiveRiskEngineConfig {
+                full_position_exit_venues: vec![NautilusVenue::new("BINANCE")],
+                ..Default::default()
+            };
+            venue_execution_client_ids.push(exec.client_id.clone());
+            let observer = ExecutionLifecycleObserver::new(venue_execution_client_ids.clone());
+            let wrapped_factory = Box::new(ObservedExecutionClientFactory::wrap(
+                exec.factory,
+                observer.clone(),
+            ));
+            builder = builder
+                .with_exec_engine_config(exec_engine_config)
+                .with_risk_engine_config(risk_engine_config)
+                .with_reconciliation(true)
+                .with_timeout_connection_secs(VENUE_TIMEOUT_CONNECTION_SECS)
+                .with_timeout_reconciliation_secs(VENUE_TIMEOUT_RECONCILIATION_SECS)
+                .add_exec_client(Some(exec.client_id), wrapped_factory, exec.config)?;
+            if let Some(mins) = rec.lookback_mins {
+                builder = builder.with_reconciliation_lookback_mins(mins);
+            }
+            Some(observer)
+        }
+    };
     let spec = build.spec;
     let strategy_key = spec.strategy.key.clone();
     let strategy_version = spec.strategy.version.clone();
@@ -324,8 +540,10 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         spec,
         data_client_ids,
         simulated_execution_client_ids,
+        venue_execution_client_ids,
         strategy_key,
         strategy_version,
         data_observer,
+        exec_observer,
     })
 }

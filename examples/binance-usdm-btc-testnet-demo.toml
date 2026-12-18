@@ -1,0 +1,61 @@
+# Example Binance USD-M Futures simulated-venue (Testnet / Demo) run specification.
+#
+# - Zero credentials live in this file; `credential_ref` is an opaque reference resolved strictly
+#   in-process by `ScopedFileSecretProvider` (see `ops/binance-testnet-secrets.example`).
+# - Switch `environment = "testnet"` to `environment = "demo"` (on both data and execution) to
+#   target Binance Demo Trading (`demo-fapi.binance.com`); Demo automatically sets
+#   `use_ws_trading = false` to avoid upstream Testnet WS API fallback.
+# - Mainnet Live execution is strictly disabled under `binance-usdm-exec`.
+
+schema_version = 1
+run_id = "example-btc-testnet-demo"
+trading_profile = "paper"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.002"
+reduce_only_exit = true
+close_on_stop = true
+
+[[clients.data]]
+id = "binance-testnet-md"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+market_data_profile = "public_stream"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "bars:1m"]
+
+[clients.execution]
+id = "binance-testnet-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+account_binding = "testnet:btc-sim"
+credential_ref = "secret:binance:testnet:btc-sim"
+oms_mode = "netting"
+margin_mode = "cross"
+default_leverage = 5
+on_stop_policy = "cancel_open_orders"
+
+[clients.execution.reconciliation]
+enabled = true
+lookback_mins = 60
+open_check_interval_secs = 10
+position_check_interval_secs = 30
+
+[risk]
+profile = "paper-conservative"
+
+[risk.limits]
+max_order_notional_usdt = "500.00"
+max_position_notional_usdt = "1000.00"
+max_daily_loss_usdt = "100.00"
+max_orders_per_minute = 20
+allowed_sides = "both"

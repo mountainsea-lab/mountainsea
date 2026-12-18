@@ -6,13 +6,17 @@ use nautilus_model::{
 };
 use tokio::sync::watch;
 
-use crate::observed_client::DataConnectionOutcome;
+use crate::observed_client::{
+    DataConnectionOutcome, ExecutionConnectionOutcome, ReconciliationOutcome,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaperPhase {
     Prepared,
     NodeConstructed,
     DataConnected,
+    ExecutionConnected,
+    Reconciled,
     InstrumentReady,
     StrategyStarted,
     FirstMarketData,
@@ -27,6 +31,8 @@ pub enum PaperPhase {
 pub enum PaperObservation {
     NodeConstructed,
     DataConnected,
+    ExecutionConnected,
+    Reconciled,
     InstrumentReady,
     StrategyStarted,
     FirstMarketData,
@@ -37,6 +43,8 @@ pub enum PaperObservation {
 pub enum ReadinessFailure {
     NodeConstruction,
     DataConnection,
+    ExecutionConnection,
+    Reconciliation,
     InstrumentAvailability,
     StrategyStartup,
     MarketData,
@@ -49,6 +57,7 @@ pub struct ReadinessError;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaperReadiness {
     phase: PaperPhase,
+    require_execution_gates: bool,
 }
 
 /// Caches independently arriving lifecycle observations and advances the strict phase model only
@@ -56,8 +65,9 @@ pub struct PaperReadiness {
 #[derive(Clone, Debug)]
 pub struct ReadinessTracker {
     readiness: PaperReadiness,
-    observed: [bool; 5],
+    observed: [bool; 7],
     next_index: usize,
+    require_execution_gates: bool,
 }
 
 impl ReadinessTracker {
@@ -65,8 +75,21 @@ impl ReadinessTracker {
     pub const fn new() -> Self {
         Self {
             readiness: PaperReadiness::new(),
-            observed: [false; 5],
+            observed: [false; 7],
             next_index: 0,
+            require_execution_gates: false,
+        }
+    }
+
+    /// Creates a readiness tracker that requires `ExecutionConnected` and `Reconciled` gates
+    /// between `DataConnected` and `InstrumentReady` (used by Venue execution runs).
+    #[must_use]
+    pub const fn with_venue_execution_gates() -> Self {
+        Self {
+            readiness: PaperReadiness::with_venue_execution_gates(),
+            observed: [false; 7],
+            next_index: 0,
+            require_execution_gates: true,
         }
     }
 
@@ -85,25 +108,52 @@ impl ReadinessTracker {
         ) {
             return Err(ReadinessError);
         }
-        let index = match observation {
-            PaperObservation::NodeConstructed => 0,
-            PaperObservation::DataConnected => 1,
-            PaperObservation::InstrumentReady => 2,
-            PaperObservation::StrategyStarted => 3,
-            PaperObservation::FirstMarketData => 4,
-            PaperObservation::Ready => return Err(ReadinessError),
+        let index = if self.require_execution_gates {
+            match observation {
+                PaperObservation::NodeConstructed => 0,
+                PaperObservation::DataConnected => 1,
+                PaperObservation::ExecutionConnected => 2,
+                PaperObservation::Reconciled => 3,
+                PaperObservation::InstrumentReady => 4,
+                PaperObservation::StrategyStarted => 5,
+                PaperObservation::FirstMarketData => 6,
+                PaperObservation::Ready => return Err(ReadinessError),
+            }
+        } else {
+            match observation {
+                PaperObservation::NodeConstructed => 0,
+                PaperObservation::DataConnected => 1,
+                PaperObservation::InstrumentReady => 2,
+                PaperObservation::StrategyStarted => 3,
+                PaperObservation::FirstMarketData => 4,
+                PaperObservation::ExecutionConnected
+                | PaperObservation::Reconciled
+                | PaperObservation::Ready => return Err(ReadinessError),
+            }
         };
         if self.observed[index] {
             return Ok(());
         }
         self.observed[index] = true;
-        let sequence = [
-            PaperObservation::NodeConstructed,
-            PaperObservation::DataConnected,
-            PaperObservation::InstrumentReady,
-            PaperObservation::StrategyStarted,
-            PaperObservation::FirstMarketData,
-        ];
+        let sequence: &[PaperObservation] = if self.require_execution_gates {
+            &[
+                PaperObservation::NodeConstructed,
+                PaperObservation::DataConnected,
+                PaperObservation::ExecutionConnected,
+                PaperObservation::Reconciled,
+                PaperObservation::InstrumentReady,
+                PaperObservation::StrategyStarted,
+                PaperObservation::FirstMarketData,
+            ]
+        } else {
+            &[
+                PaperObservation::NodeConstructed,
+                PaperObservation::DataConnected,
+                PaperObservation::InstrumentReady,
+                PaperObservation::StrategyStarted,
+                PaperObservation::FirstMarketData,
+            ]
+        };
         while self.next_index < sequence.len() && self.observed[self.next_index] {
             self.readiness.observe(sequence[self.next_index])?;
             self.next_index += 1;
@@ -142,6 +192,15 @@ impl PaperReadiness {
     pub const fn new() -> Self {
         Self {
             phase: PaperPhase::Prepared,
+            require_execution_gates: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_venue_execution_gates() -> Self {
+        Self {
+            phase: PaperPhase::Prepared,
+            require_execution_gates: true,
         }
     }
 
@@ -151,23 +210,32 @@ impl PaperReadiness {
     }
 
     pub fn observe(&mut self, observation: PaperObservation) -> Result<(), ReadinessError> {
-        let next = match (self.phase, observation) {
-            (PaperPhase::Prepared, PaperObservation::NodeConstructed) => {
+        let next = match (self.require_execution_gates, self.phase, observation) {
+            (_, PaperPhase::Prepared, PaperObservation::NodeConstructed) => {
                 PaperPhase::NodeConstructed
             }
-            (PaperPhase::NodeConstructed, PaperObservation::DataConnected) => {
+            (_, PaperPhase::NodeConstructed, PaperObservation::DataConnected) => {
                 PaperPhase::DataConnected
             }
-            (PaperPhase::DataConnected, PaperObservation::InstrumentReady) => {
+            (false, PaperPhase::DataConnected, PaperObservation::InstrumentReady) => {
                 PaperPhase::InstrumentReady
             }
-            (PaperPhase::InstrumentReady, PaperObservation::StrategyStarted) => {
+            (true, PaperPhase::DataConnected, PaperObservation::ExecutionConnected) => {
+                PaperPhase::ExecutionConnected
+            }
+            (true, PaperPhase::ExecutionConnected, PaperObservation::Reconciled) => {
+                PaperPhase::Reconciled
+            }
+            (true, PaperPhase::Reconciled, PaperObservation::InstrumentReady) => {
+                PaperPhase::InstrumentReady
+            }
+            (_, PaperPhase::InstrumentReady, PaperObservation::StrategyStarted) => {
                 PaperPhase::StrategyStarted
             }
-            (PaperPhase::StrategyStarted, PaperObservation::FirstMarketData) => {
+            (_, PaperPhase::StrategyStarted, PaperObservation::FirstMarketData) => {
                 PaperPhase::FirstMarketData
             }
-            (PaperPhase::FirstMarketData, PaperObservation::Ready) => PaperPhase::Ready,
+            (_, PaperPhase::FirstMarketData, PaperObservation::Ready) => PaperPhase::Ready,
             _ => return Err(ReadinessError),
         };
         self.phase = next;
@@ -175,7 +243,10 @@ impl PaperReadiness {
     }
 
     pub fn fail(&mut self, failure: ReadinessFailure) -> Result<(), ReadinessError> {
-        if matches!(self.phase, PaperPhase::Stopped | PaperPhase::StopIncomplete) {
+        if matches!(
+            self.phase,
+            PaperPhase::Failed(_) | PaperPhase::Stopped | PaperPhase::StopIncomplete
+        ) {
             return Err(ReadinessError);
         }
         self.phase = PaperPhase::Failed(failure);
@@ -219,6 +290,9 @@ pub struct ReadinessReport {
     pub phase: PaperPhase,
     pub expected_data_clients: Vec<String>,
     pub connected_data_clients: Vec<String>,
+    pub expected_execution_clients: Vec<String>,
+    pub connected_execution_clients: Vec<String>,
+    pub reconciled_execution_clients: Vec<String>,
     pub expected_instruments: Vec<String>,
     pub ready_instruments: Vec<String>,
     pub strategy_started: bool,
@@ -245,6 +319,9 @@ struct ReadinessSharedState {
     tracker: ReadinessTracker,
     expected_data_clients: Vec<String>,
     connected_data_clients: Vec<String>,
+    expected_execution_clients: Vec<String>,
+    connected_execution_clients: Vec<String>,
+    reconciled_execution_clients: Vec<String>,
     expected_instruments: Vec<String>,
     ready_instruments: Vec<String>,
     strategy_started: bool,
@@ -257,6 +334,9 @@ impl ReadinessSharedState {
             phase: self.tracker.phase(),
             expected_data_clients: self.expected_data_clients.clone(),
             connected_data_clients: self.connected_data_clients.clone(),
+            expected_execution_clients: self.expected_execution_clients.clone(),
+            connected_execution_clients: self.connected_execution_clients.clone(),
+            reconciled_execution_clients: self.reconciled_execution_clients.clone(),
             expected_instruments: self.expected_instruments.clone(),
             ready_instruments: self.ready_instruments.clone(),
             strategy_started: self.strategy_started,
@@ -413,18 +493,37 @@ pub(crate) struct PaperReadinessSink {
 }
 
 impl PaperReadinessSink {
+    #[cfg(test)]
     pub(crate) fn new(
+        expected_data_clients: Vec<String>,
+        expected_instruments: Vec<String>,
+    ) -> (Self, PaperReadinessHandle) {
+        Self::new_with_execution(expected_data_clients, Vec::new(), expected_instruments)
+    }
+
+    pub(crate) fn new_with_execution(
         mut expected_data_clients: Vec<String>,
+        mut expected_execution_clients: Vec<String>,
         mut expected_instruments: Vec<String>,
     ) -> (Self, PaperReadinessHandle) {
         expected_data_clients.sort();
         expected_data_clients.dedup();
+        expected_execution_clients.sort();
+        expected_execution_clients.dedup();
         expected_instruments.sort();
         expected_instruments.dedup();
+        let tracker = if expected_execution_clients.is_empty() {
+            ReadinessTracker::new()
+        } else {
+            ReadinessTracker::with_venue_execution_gates()
+        };
         let shared = ReadinessSharedState {
-            tracker: ReadinessTracker::new(),
+            tracker,
             expected_data_clients,
             connected_data_clients: Vec::new(),
+            expected_execution_clients,
+            connected_execution_clients: Vec::new(),
+            reconciled_execution_clients: Vec::new(),
             expected_instruments,
             ready_instruments: Vec::new(),
             strategy_started: false,
@@ -483,6 +582,54 @@ impl PaperReadinessSink {
                     let _ = state.tracker.observe(PaperObservation::DataConnected);
                 } else {
                     let _ = state.tracker.fail(ReadinessFailure::DataConnection);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn record_execution_connection_outcome(&self, outcome: &ExecutionConnectionOutcome) {
+        self.inner.update(|state| match outcome {
+            ExecutionConnectionOutcome::Pending => {}
+            ExecutionConnectionOutcome::Failed { .. } => {
+                let _ = state.tracker.fail(ReadinessFailure::ExecutionConnection);
+            }
+            ExecutionConnectionOutcome::Connected {
+                connected_client_ids,
+            } => {
+                let all_expected_connected = !state.expected_execution_clients.is_empty()
+                    && state
+                        .expected_execution_clients
+                        .iter()
+                        .all(|expected| connected_client_ids.contains(expected));
+                if all_expected_connected {
+                    state.connected_execution_clients = state.expected_execution_clients.clone();
+                    let _ = state.tracker.observe(PaperObservation::ExecutionConnected);
+                } else {
+                    let _ = state.tracker.fail(ReadinessFailure::ExecutionConnection);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn record_reconciliation_outcome(&self, outcome: &ReconciliationOutcome) {
+        self.inner.update(|state| match outcome {
+            ReconciliationOutcome::Pending => {}
+            ReconciliationOutcome::Failed { .. } => {
+                let _ = state.tracker.fail(ReadinessFailure::Reconciliation);
+            }
+            ReconciliationOutcome::Completed {
+                reconciled_client_ids,
+            } => {
+                let all_expected_reconciled = !state.expected_execution_clients.is_empty()
+                    && state
+                        .expected_execution_clients
+                        .iter()
+                        .all(|expected| reconciled_client_ids.contains(expected));
+                if all_expected_reconciled {
+                    state.reconciled_execution_clients = state.expected_execution_clients.clone();
+                    let _ = state.tracker.observe(PaperObservation::Reconciled);
+                } else {
+                    let _ = state.tracker.fail(ReadinessFailure::Reconciliation);
                 }
             }
         });
@@ -685,6 +832,44 @@ mod tests {
         assert_eq!(
             handle.phase(),
             PaperPhase::Failed(ReadinessFailure::DataConnection)
+        );
+    }
+
+    #[test]
+    fn venue_readiness_requires_execution_connected_and_reconciled_before_ready() {
+        let (sink, handle) = PaperReadinessSink::new_with_execution(
+            vec!["binance-testnet-md".into()],
+            vec!["binance-testnet-exec".into()],
+            vec!["BTCUSDT-PERP.BINANCE".into()],
+        );
+        let strategy = sink.strategy_reporter();
+        sink.record_node_constructed();
+        sink.record_data_connection_outcome(&DataConnectionOutcome::Connected {
+            connected_client_ids: vec!["binance-testnet-md".into()],
+        });
+        assert_eq!(handle.phase(), PaperPhase::DataConnected);
+
+        // Even if strategy & market data arrive, readiness cannot reach Ready before execution
+        // connects and completes reconciliation.
+        strategy.on_instrument(&InstrumentId::from("BTCUSDT-PERP.BINANCE"));
+        strategy.on_strategy_started();
+        strategy.on_quote(&quote("BTCUSDT-PERP.BINANCE"));
+        assert_eq!(handle.phase(), PaperPhase::DataConnected);
+
+        sink.record_execution_connection_outcome(&ExecutionConnectionOutcome::Connected {
+            connected_client_ids: vec!["binance-testnet-exec".into()],
+        });
+        assert_eq!(handle.phase(), PaperPhase::ExecutionConnected);
+
+        sink.record_reconciliation_outcome(&ReconciliationOutcome::Completed {
+            reconciled_client_ids: vec!["binance-testnet-exec".into()],
+        });
+        assert_eq!(handle.phase(), PaperPhase::Ready);
+        let report = handle.snapshot();
+        assert_eq!(report.connected_execution_clients, ["binance-testnet-exec"]);
+        assert_eq!(
+            report.reconciled_execution_clients,
+            ["binance-testnet-exec"]
         );
     }
 }

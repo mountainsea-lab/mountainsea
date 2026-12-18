@@ -1,8 +1,8 @@
 //! Paper/live trading runtime orchestration boundary.
 
 use mountainsea_core::{
-    DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunId, RunKind, RunSpec,
-    TradingProfile, Venue, config::validate_static,
+    DataEnvironment, ExecutionEnvironment, ExecutionMode, MarketDataProfile, Product, RunId,
+    RunKind, RunSpec, TradingProfile, Venue, config::validate_static,
 };
 use mountainsea_strategy::static_strategy;
 
@@ -16,7 +16,7 @@ pub struct TradingRequest {
 /// Variants intentionally never echo secret references or untrusted config values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PaperOrchestrationError {
-    #[error("Paper trading requires a Paper Sandbox trading profile")]
+    #[error("Paper trading requires a Paper Sandbox or simulated-venue (testnet/demo) profile")]
     UnsupportedProfile,
     #[error(
         "local public Paper run does not accept credential references or authenticated streams"
@@ -24,6 +24,8 @@ pub enum PaperOrchestrationError {
     CredentialsNotAllowed,
     #[error("strategy is not statically registered or incompatible with Paper profile")]
     UnsupportedStrategy,
+    #[error("required execution capability is not compiled into this binary")]
+    FeatureUnavailable,
     #[error("Paper run configuration failed static validation or node assembly")]
     StaticValidationFailed,
 }
@@ -85,18 +87,56 @@ pub fn validate_local_public_paper_profile(spec: &RunSpec) -> Result<(), PaperOr
     Ok(())
 }
 
+/// Validates a simulated-venue (`Testnet` or `Demo`) Paper profile statically without touching
+/// secrets or opening network connections. Rejects Sandbox and Mainnet `Live` profiles.
+pub fn validate_venue_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestrationError> {
+    if spec.kind != RunKind::Trading
+        || spec.trading_profile != TradingProfile::Paper
+        || spec.execution.mode != ExecutionMode::Venue
+        || !spec
+            .execution
+            .environment
+            .is_some_and(ExecutionEnvironment::is_simulated_venue)
+    {
+        return Err(PaperOrchestrationError::UnsupportedProfile);
+    }
+    let expected_data_env = spec
+        .execution
+        .environment
+        .expect("checked above")
+        .expected_data_environment();
+    if spec.data_clients.iter().any(|client| {
+        client.venue != Venue::Binance
+            || client.product != Product::UsdM
+            || client.environment != expected_data_env
+            || client.market_data_profile != MarketDataProfile::PublicStream
+            || client.credential_ref.is_some()
+    }) {
+        return Err(PaperOrchestrationError::UnsupportedProfile);
+    }
+    validate_static(spec).map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
+    let mut strategy = static_strategy(&spec.strategy.key, &spec.strategy.version)
+        .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
+    strategy
+        .configure(spec, spec.strategy_parameters.clone())
+        .map_err(|_| PaperOrchestrationError::UnsupportedStrategy)?;
+    Ok(())
+}
+
 #[cfg(feature = "paper-live-node")]
 mod paper_runtime {
     use mountainsea_core::RunSpec;
     use mountainsea_nautilus::{
-        DataTransportOptions, PaperControlHooks, PaperNodeCoordinator, PaperNodeRegistrations,
-        PaperRunOutcome, ShutdownConfig, assemble_paper_node, build_paper_clients_with_transport,
-        get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
+        BuilderError, DataTransportOptions, PaperControlHooks, PaperNodeCoordinator,
+        PaperNodeRegistrations, PaperRunOutcome, ShutdownConfig, VenueExecutionCredentials,
+        assemble_paper_node, build_paper_clients_with_transport,
+        build_venue_paper_clients_with_transport, get_nautilus_runtime, run_paper_node,
+        run_paper_node_with_hooks,
     };
 
     use crate::{
         PaperOrchestrationError, PaperRuntimeError, validate_local_public_paper_profile,
-        validate_paper_profile,
+        validate_paper_profile, validate_venue_paper_profile,
     };
 
     /// Prepared Paper trading run holding validated domain intent and static Nautilus
@@ -179,6 +219,31 @@ mod paper_runtime {
         assemble_prepared_paper_run(spec, transport)
     }
 
+    /// Validates a simulated-venue (`Testnet` or `Demo`) Paper spec and prepares static Nautilus
+    /// registrations using worker-resolved [`VenueExecutionCredentials`].
+    ///
+    /// Never permits Mainnet `Live` execution.
+    pub fn prepare_venue_paper_run(
+        spec: RunSpec,
+        credentials: &VenueExecutionCredentials,
+        transport: &DataTransportOptions,
+    ) -> Result<PreparedPaperRun, PaperOrchestrationError> {
+        validate_venue_paper_profile(&spec)?;
+        let clients = build_venue_paper_clients_with_transport(&spec, credentials, transport)
+            .map_err(|error| match error {
+                BuilderError::FeatureUnavailable { .. } => {
+                    PaperOrchestrationError::FeatureUnavailable
+                }
+                _ => PaperOrchestrationError::StaticValidationFailed,
+            })?;
+        let registrations = assemble_paper_node(clients)
+            .map_err(|_| PaperOrchestrationError::StaticValidationFailed)?;
+        Ok(PreparedPaperRun {
+            spec,
+            registrations,
+        })
+    }
+
     fn assemble_prepared_paper_run(
         spec: RunSpec,
         transport: &DataTransportOptions,
@@ -197,20 +262,23 @@ mod paper_runtime {
 #[cfg(any(feature = "binance-usdm-data", feature = "paper-live-node"))]
 pub use mountainsea_nautilus::{
     Capability, CapabilityInfo, CapabilitySet, DataProxyUrl, DataTransportOptions,
-    compiled_capabilities,
+    VenueExecutionCredentials, compiled_capabilities,
 };
 #[cfg(feature = "paper-live-node")]
 pub use mountainsea_nautilus::{
-    CompletedRuntimeCommand, PaperAccountSnapshot, PaperControlHooks, PaperFillEvent,
-    PaperNodeCoordinator, PaperNodeRegistrations, PaperOrderEvent, PaperPhase,
+    CompletedRuntimeCommand, ExecutionConnectionOutcome, PaperAccountSnapshot, PaperControlHooks,
+    PaperFillEvent, PaperNodeCoordinator, PaperNodeRegistrations, PaperOrderEvent, PaperPhase,
     PaperPositionSnapshot, PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle,
     PaperTelemetryDelta, PaperTelemetryHandle, PaperTelemetrySink, PaperTelemetrySnapshot,
     PlatformRiskLimits, PlatformRiskSnapshot, ReadinessFailure, ReadinessReport,
-    RuntimeControlCallback, RuntimeControlCommandKind, RuntimeControlHandle, ShutdownConfig,
-    get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
+    ReconciliationOutcome, RuntimeControlCallback, RuntimeControlCommandKind, RuntimeControlHandle,
+    ShutdownConfig, TradingNodeRegistrations, get_nautilus_runtime, run_paper_node,
+    run_paper_node_with_hooks,
 };
 #[cfg(feature = "paper-live-node")]
-pub use paper_runtime::{PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run};
+pub use paper_runtime::{
+    PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run, prepare_venue_paper_run,
+};
 
 #[cfg(test)]
 mod tests {

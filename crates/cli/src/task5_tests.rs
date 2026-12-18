@@ -39,6 +39,19 @@ fn capabilities_match_the_cli_binary_feature_set() {
         let report = result.unwrap();
         assert!(report.capabilities.contains(&"binance-usdm-public-data"));
         assert!(report.capabilities.contains(&"sandbox-execution"));
+        #[cfg(feature = "binance-usdm-exec")]
+        assert!(
+            report
+                .capabilities
+                .contains(&"binance-usdm-testnet-demo-execution")
+        );
+        #[cfg(not(feature = "binance-usdm-exec"))]
+        assert!(
+            !report
+                .capabilities
+                .contains(&"binance-usdm-testnet-demo-execution")
+        );
+        assert!(!report.capabilities.contains(&"binance-usdm-live-execution"));
         assert!(!report.capabilities.contains(&"binance-venue-execution"));
     }
     #[cfg(not(feature = "binance-usdm-data"))]
@@ -168,24 +181,46 @@ credential_ref = "REF_SENTINEL_TESTNET"
 [risk]
 profile = "paper-conservative"
 "#;
-    let err = validate_text(testnet).unwrap_err();
-    #[cfg(feature = "binance-usdm-data")]
-    assert_eq!(
-        err,
-        CliError::FeatureUnavailable {
-            capability: "Binance USD-M Testnet/Demo execution",
-            required_feature: "binance-usdm-exec",
-        }
-    );
+    let result = validate_text(testnet);
+    #[cfg(feature = "binance-usdm-exec")]
+    {
+        let report = result.unwrap();
+        assert!(report.static_only);
+        assert!(
+            report
+                .capabilities
+                .contains(&"binance-usdm-testnet-demo-execution")
+        );
+        assert!(!report.capabilities.contains(&"binance-usdm-live-execution"));
+        let example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/binance-usdm-btc-testnet-demo.toml");
+        let example_report = validate_file(&example_path).unwrap();
+        assert!(example_report.static_only);
+    }
+    #[cfg(all(feature = "binance-usdm-data", not(feature = "binance-usdm-exec")))]
+    {
+        let err = result.unwrap_err();
+        assert_eq!(
+            err,
+            CliError::FeatureUnavailable {
+                capability: "Binance USD-M Testnet/Demo execution",
+                required_feature: "binance-usdm-exec",
+            }
+        );
+        assert!(!err.to_string().contains("REF_SENTINEL_TESTNET"));
+    }
     #[cfg(not(feature = "binance-usdm-data"))]
-    assert_eq!(
-        err,
-        CliError::FeatureUnavailable {
-            capability: "Binance USD-M public data",
-            required_feature: "binance-usdm-data",
-        }
-    );
-    assert!(!err.to_string().contains("REF_SENTINEL_TESTNET"));
+    {
+        let err = result.unwrap_err();
+        assert_eq!(
+            err,
+            CliError::FeatureUnavailable {
+                capability: "Binance USD-M public data",
+                required_feature: "binance-usdm-data",
+            }
+        );
+        assert!(!err.to_string().contains("REF_SENTINEL_TESTNET"));
+    }
 
     let live = r#"
 schema_version = 1

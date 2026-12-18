@@ -2587,6 +2587,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "ustr",
+ "zeroize",
 ]
 
 [[package]]

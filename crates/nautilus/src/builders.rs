@@ -1,16 +1,23 @@
 //! Pure, local mappings from validated domain client specs to Nautilus config/factory pairs.
+#[cfg(feature = "binance-usdm-exec")]
+use std::collections::HashMap;
 #[cfg(feature = "binance-usdm-data")]
 use std::str::FromStr;
 
 #[cfg(feature = "binance-usdm-data")]
 use mountainsea_core::is_canonical_binance_usdm_instrument;
 use mountainsea_core::{
-    BarInterval, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode, ExecutionSpec,
+    AccountBinding, BarInterval, DataClientSpec, DataEnvironment, DataSubscription,
+    ExecutionEnvironment, ExecutionMode, ExecutionSpec, InstrumentId as DomainInstrumentId,
     MarketDataProfile, Product, Venue,
 };
+#[cfg(feature = "binance-usdm-exec")]
+use mountainsea_core::{ExecutionMarginMode, ExecutionOmsMode};
 use nautilus_common::factories::{
-    ClientConfig, DataClientFactory, SimulatedExecutionClientFactory,
+    ClientConfig, DataClientFactory, ExecutionClientFactory, SimulatedExecutionClientFactory,
 };
+#[cfg(feature = "binance-usdm-exec")]
+use nautilus_core::string::secret::SecretString;
 use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
@@ -20,9 +27,15 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
+use zeroize::Zeroizing;
 
 use crate::{BuilderError, Capability, compiled_capabilities};
 
+#[cfg(feature = "binance-usdm-exec")]
+use nautilus_binance::{
+    common::enums::BinanceMarginType, config::BinanceExecutionClientConfig,
+    factories::BinanceExecutionClientFactory,
+};
 #[cfg(feature = "binance-usdm-data")]
 use nautilus_binance::{
     common::enums::{BinanceEnvironment, BinanceProductType},
@@ -42,6 +55,76 @@ pub struct BuiltSimulatedExecutionClient {
     pub client_id: String,
     pub factory: Box<dyn SimulatedExecutionClientFactory>,
     pub config: Box<dyn ClientConfig>,
+}
+
+pub struct BuiltVenueExecutionClient {
+    pub client_id: String,
+    pub environment: ExecutionEnvironment,
+    pub factory: Box<dyn ExecutionClientFactory>,
+    pub config: Box<dyn ClientConfig>,
+}
+
+/// Process-local, zeroizing carrier for venue API credentials passed directly into an execution
+/// builder. Never part of `RunSpec`, never cloneable/serializable, and redacted in diagnostics.
+pub struct VenueExecutionCredentials {
+    #[cfg_attr(not(feature = "binance-usdm-exec"), allow(dead_code))]
+    api_key: Zeroizing<String>,
+    #[cfg_attr(not(feature = "binance-usdm-exec"), allow(dead_code))]
+    api_secret: Zeroizing<String>,
+}
+
+impl VenueExecutionCredentials {
+    /// Constructs a validated credential carrier without echoing invalid values.
+    pub fn new(
+        api_key: impl Into<String>,
+        api_secret: impl Into<String>,
+    ) -> Result<Self, BuilderError> {
+        let api_key = Zeroizing::new(api_key.into());
+        let api_secret = Zeroizing::new(api_secret.into());
+        if api_key.trim().is_empty()
+            || api_key.len() != api_key.trim().len()
+            || api_key
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.api_key",
+                value: "API key must be non-empty and free of whitespace or control characters",
+            });
+        }
+        if api_secret.trim().is_empty() || api_secret.contains('\0') {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.api_secret",
+                value: "API secret must be non-empty",
+            });
+        }
+        Ok(Self {
+            api_key,
+            api_secret,
+        })
+    }
+
+    #[cfg(feature = "binance-usdm-exec")]
+    pub(crate) fn api_key(&self) -> &str {
+        self.api_key.as_str()
+    }
+
+    #[cfg(feature = "binance-usdm-exec")]
+    pub(crate) fn api_secret(&self) -> &str {
+        self.api_secret.as_str()
+    }
+}
+
+impl std::fmt::Debug for VenueExecutionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VenueExecutionCredentials([REDACTED])")
+    }
+}
+
+impl std::fmt::Display for VenueExecutionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VenueExecutionCredentials([REDACTED])")
+    }
 }
 
 /// Worker-deployment-only HTTP/HTTPS proxy URL for market-data clients.
@@ -255,7 +338,10 @@ pub fn build_data_client_with_transport(
             value: "unsupported product",
         });
     }
-    if spec.environment != DataEnvironment::Live {
+    if !matches!(
+        spec.environment,
+        DataEnvironment::Live | DataEnvironment::Testnet | DataEnvironment::Demo
+    ) {
         return Err(BuilderError::Unsupported {
             path: "environment",
             value: "unsupported data environment",
@@ -332,9 +418,14 @@ pub fn build_data_client_with_transport(
                 client_id: spec.id.0.clone(),
             })?;
         }
+        let binance_env = match spec.environment {
+            DataEnvironment::Live => BinanceEnvironment::Live,
+            DataEnvironment::Testnet => BinanceEnvironment::Testnet,
+            DataEnvironment::Demo => BinanceEnvironment::Demo,
+        };
         let config = BinanceDataClientConfig {
             product_type: BinanceProductType::UsdM,
-            environment: BinanceEnvironment::Live,
+            environment: binance_env,
             api_key: None,
             api_secret: None,
             proxy_url: transport
@@ -443,5 +534,212 @@ pub fn build_paper_execution_client(
         client_id: spec.id.0.clone(),
         factory: Box::new(SandboxExecutionClientFactory::new()),
         config: Box::new(config),
+    })
+}
+
+/// Deterministically maps a logical platform [`AccountBinding`] and [`ExecutionEnvironment`] into a
+/// valid Nautilus [`AccountId`] (`BINANCE-<ENV>-<SANITIZED_TAG>`).
+///
+/// The logical binding is never treated as a credential and never echoed raw on error.
+pub fn map_account_binding_to_nautilus_id(
+    binding: &AccountBinding,
+    environment: ExecutionEnvironment,
+) -> Result<AccountId, BuilderError> {
+    let raw = binding.0.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(BuilderError::Unsupported {
+            path: "account_binding",
+            value: "account binding must be non-empty",
+        });
+    }
+    let env_tag = match environment {
+        ExecutionEnvironment::Testnet => "TESTNET",
+        ExecutionEnvironment::Demo => "DEMO",
+        ExecutionEnvironment::Live => "LIVE",
+    };
+    let mut sanitized = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            sanitized.push(ch.to_ascii_uppercase());
+            prev_sep = false;
+        } else if !prev_sep && !sanitized.is_empty() {
+            sanitized.push('_');
+            prev_sep = true;
+        }
+        if sanitized.len() >= 24 {
+            break;
+        }
+    }
+    let sanitized = sanitized.trim_end_matches('_');
+    if sanitized.is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "account_binding",
+            value: "account binding must contain at least one ASCII alphanumeric character",
+        });
+    }
+    let formatted = format!("BINANCE-{env_tag}_{sanitized}");
+    AccountId::new_checked(formatted).map_err(|_| BuilderError::Unsupported {
+        path: "account_binding",
+        value: "account binding cannot map to a valid Nautilus AccountId",
+    })
+}
+
+/// Constructs a Binance USD-M simulated-venue (`Testnet` or `Demo`) execution client config and
+/// factory without touching the network.
+///
+/// Explicit [`VenueExecutionCredentials`] are always injected as `Some(SecretString)` so upstream
+/// `nautilus-binance` can never silently fall back to ambient process environment variables.
+/// Mainnet `Live` execution is rejected unless the separate `binance-usdm-live-exec` capability
+/// is compiled (reserved for M5.3).
+///
+/// # Errors
+///
+/// Returns an error if the execution spec, environment, instruments, feature gate, or Nautilus
+/// adapter config validation fails.
+#[allow(clippy::needless_return)]
+pub fn build_binance_venue_execution_client(
+    spec: &ExecutionSpec,
+    instruments: &[DomainInstrumentId],
+    #[allow(unused_variables)] credentials: &VenueExecutionCredentials,
+    #[allow(unused_variables)] transport: &DataTransportOptions,
+) -> Result<BuiltVenueExecutionClient, BuilderError> {
+    if spec.id.0.trim().is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "id",
+            value: "client ID must not be empty",
+        });
+    }
+    if spec.mode != ExecutionMode::Venue {
+        return Err(BuilderError::Unsupported {
+            path: "mode",
+            value: "venue execution builder requires ExecutionMode::Venue",
+        });
+    }
+    if spec.venue != Venue::Binance || spec.product != Product::UsdM {
+        return Err(BuilderError::Unsupported {
+            path: "venue/product",
+            value: "Binance USD-M venue execution only",
+        });
+    }
+    let environment = spec.environment.ok_or(BuilderError::Unsupported {
+        path: "environment",
+        value: "venue execution requires an explicit execution environment",
+    })?;
+    if environment.is_live() {
+        return Err(BuilderError::FeatureUnavailable {
+            capability: "Binance USD-M Live execution",
+            required_feature: "binance-usdm-live-exec",
+        });
+    }
+    if instruments.is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "instruments",
+            value: "venue execution requires at least one instrument",
+        });
+    }
+    if !compiled_capabilities().contains(Capability::BinanceUsdmTestnetDemoExecution) {
+        return Err(BuilderError::FeatureUnavailable {
+            capability: "Binance USD-M Testnet/Demo execution",
+            required_feature: "binance-usdm-exec",
+        });
+    }
+
+    #[cfg(feature = "binance-usdm-exec")]
+    {
+        let load_ids = instruments
+            .iter()
+            .map(|id| id.0.clone())
+            .collect::<Vec<_>>();
+        if load_ids
+            .iter()
+            .any(|instrument| !is_canonical_binance_usdm_instrument(instrument))
+        {
+            return Err(BuilderError::Unsupported {
+                path: "instruments",
+                value: "Binance USD-M requires canonical <BASE>USDT-PERP.BINANCE instrument IDs",
+            });
+        }
+        let mut raw_symbols = Vec::with_capacity(load_ids.len());
+        for value in &load_ids {
+            NautilusInstrumentId::from_str(value).map_err(|_| BuilderError::InvalidInstrument {
+                client_id: spec.id.0.clone(),
+            })?;
+            let symbol =
+                value
+                    .strip_suffix("-PERP.BINANCE")
+                    .ok_or(BuilderError::InvalidInstrument {
+                        client_id: spec.id.0.clone(),
+                    })?;
+            raw_symbols.push(symbol.to_owned());
+        }
+
+        let account_id = map_account_binding_to_nautilus_id(&spec.account_binding, environment)?;
+        let binance_env = match environment {
+            ExecutionEnvironment::Testnet => BinanceEnvironment::Testnet,
+            ExecutionEnvironment::Demo => BinanceEnvironment::Demo,
+            ExecutionEnvironment::Live => unreachable!("Live execution gated above"),
+        };
+        let oms_type = Some(match spec.oms_mode.unwrap_or_default() {
+            ExecutionOmsMode::Netting => OmsType::Netting,
+            ExecutionOmsMode::Hedging => OmsType::Hedging,
+        });
+        let futures_leverages = spec.default_leverage.map(|leverage| {
+            raw_symbols
+                .iter()
+                .map(|symbol| (symbol.clone(), leverage))
+                .collect::<HashMap<_, _>>()
+        });
+        let futures_margin_types = spec.margin_mode.map(|margin_mode| {
+            let binance_margin = match margin_mode {
+                ExecutionMarginMode::Cross => BinanceMarginType::Cross,
+                ExecutionMarginMode::Isolated => BinanceMarginType::Isolated,
+            };
+            raw_symbols
+                .iter()
+                .map(|symbol| (symbol.clone(), binance_margin))
+                .collect::<HashMap<_, _>>()
+        });
+
+        let config = BinanceExecutionClientConfig {
+            account_id,
+            product_type: BinanceProductType::UsdM,
+            environment: binance_env,
+            api_key: Some(SecretString::from(credentials.api_key().to_owned())),
+            api_secret: Some(SecretString::from(credentials.api_secret().to_owned())),
+            proxy_url: transport
+                .proxy_url()
+                .map(|proxy| proxy.expose().to_owned().into()),
+            use_ws_trading: spec.effective_use_ws_trading(),
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                load_ids: Some(load_ids),
+                ..Default::default()
+            },
+            oms_type,
+            futures_leverages,
+            futures_margin_types,
+            treat_expired_as_canceled: true,
+            recv_window_ms: 5_000,
+            ..Default::default()
+        };
+        config
+            .validate()
+            .map_err(|_| BuilderError::InvalidAdapterConfig {
+                client_id: spec.id.0.clone(),
+                adapter: "binance execution",
+            })?;
+        Ok(BuiltVenueExecutionClient {
+            client_id: spec.id.0.clone(),
+            environment,
+            factory: Box::new(BinanceExecutionClientFactory::new()),
+            config: Box::new(config),
+        })
+    }
+
+    #[cfg(not(feature = "binance-usdm-exec"))]
+    Err(BuilderError::FeatureUnavailable {
+        capability: "Binance USD-M Testnet/Demo execution",
+        required_feature: "binance-usdm-exec",
     })
 }

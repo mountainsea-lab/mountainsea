@@ -33,6 +33,7 @@ nautilus-execution.workspace = true
 nautilus-binance = { workspace = true, optional = true }
 rust_decimal.workspace = true
 thiserror.workspace = true
+zeroize = "1"
 
 [features]
 default = []
@@ -40,6 +41,8 @@ default = []
 # currently includes both data and execution implementations and has no data-only feature.
 binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
 paper-live-node = ["dep:async-trait", "dep:nautilus-core", "dep:nautilus-live", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]
+# Opt-in Binance USD-M Testnet/Demo venue execution client (never enables Mainnet Live execution).
+binance-usdm-exec = ["binance-usdm-data", "paper-live-node"]
 backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:log"]
 parquet-catalog = ["backtest-engine", "nautilus-backtest/streaming", "dep:nautilus-persistence", "dep:blake3", "dep:parquet", "dep:ustr"]
 

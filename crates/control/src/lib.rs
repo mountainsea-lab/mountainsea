@@ -20,10 +20,10 @@ pub use http::{
 };
 pub use service::{
     BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedRuntimeCommand,
-    ClaimedStopCommand, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl,
-    PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck, RuntimeControlAccepted,
-    RuntimeControlCommand, StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult,
-    SystemClock, WorkerStateProjection,
+    ClaimedStopCommand, ClaimedVenueCommand, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock,
+    LocalRunControl, PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck,
+    RuntimeControlAccepted, RuntimeControlCommand, StopRunAccepted, StopRunCommand,
+    SubmitBacktestCommand, SubmitRunResult, SystemClock, WorkerStateProjection,
 };
 pub use store::{
     BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,

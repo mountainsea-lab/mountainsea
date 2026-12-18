@@ -39,6 +39,9 @@ fn capabilities_match_compiled_builders_without_claiming_live_execution_support(
     #[cfg(not(feature = "binance-usdm-data"))]
     assert!(!capabilities.contains(Capability::BinanceUsdmPublicData));
     assert!(capabilities.contains(Capability::SandboxExecution));
+    #[cfg(feature = "binance-usdm-exec")]
+    assert!(capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution));
+    #[cfg(not(feature = "binance-usdm-exec"))]
     assert!(!capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution));
     assert!(!capabilities.contains(Capability::BinanceUsdmLiveExecution));
     assert!(!capabilities.contains(Capability::BinanceVenueExecution));
@@ -268,4 +271,163 @@ fn data_builder_accepts_multiple_canonical_binance_usdm_instruments_and_bar_subs
         )
     );
     assert_eq!(built.subscriptions.len(), 2);
+}
+
+#[cfg(feature = "binance-usdm-data")]
+#[test]
+fn data_builder_maps_testnet_and_demo_environments() {
+    let mut testnet_spec = data_spec();
+    testnet_spec.environment = DataEnvironment::Testnet;
+    let built_testnet = build_data_client(&testnet_spec).unwrap();
+    let cfg_testnet = built_testnet
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert_eq!(
+        cfg_testnet.environment,
+        nautilus_binance::common::enums::BinanceEnvironment::Testnet
+    );
+
+    let mut demo_spec = data_spec();
+    demo_spec.environment = DataEnvironment::Demo;
+    let built_demo = build_data_client(&demo_spec).unwrap();
+    let cfg_demo = built_demo
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert_eq!(
+        cfg_demo.environment,
+        nautilus_binance::common::enums::BinanceEnvironment::Demo
+    );
+}
+
+#[test]
+fn venue_execution_builder_enforces_feature_gate_demo_ws_default_redaction_and_live_block() {
+    use crate::{
+        VenueExecutionCredentials, build_binance_venue_execution_client,
+        map_account_binding_to_nautilus_id,
+    };
+    use mountainsea_core::{
+        ExecutionEnvironment, ExecutionMarginMode, ExecutionMode, ExecutionOmsMode, SecretRef,
+    };
+
+    let credentials =
+        VenueExecutionCredentials::new("EXEC_KEY_SENTINEL", "EXEC_SECRET_SENTINEL").unwrap();
+    assert!(!format!("{credentials:?}").contains("EXEC_KEY_SENTINEL"));
+    assert!(!format!("{credentials}").contains("EXEC_SECRET_SENTINEL"));
+
+    let mapped_id = map_account_binding_to_nautilus_id(
+        &AccountBinding("testnet:btc-sim".into()),
+        ExecutionEnvironment::Testnet,
+    )
+    .unwrap();
+    assert_eq!(mapped_id.to_string(), "BINANCE-TESTNET_TESTNET_BTC_SIM");
+
+    let instruments = vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())];
+    let mut testnet_exec = ExecutionSpec {
+        id: ClientId("binance-testnet-exec".into()),
+        mode: ExecutionMode::Venue,
+        venue: Venue::Binance,
+        product: Product::UsdM,
+        account_binding: AccountBinding("testnet:btc-sim".into()),
+        environment: Some(ExecutionEnvironment::Testnet),
+        credential_ref: Some(SecretRef("secret:testnet".into())),
+        oms_mode: Some(ExecutionOmsMode::Hedging),
+        margin_mode: Some(ExecutionMarginMode::Isolated),
+        default_leverage: Some(5),
+        use_ws_trading: None,
+        reconciliation: None,
+        on_stop_policy: None,
+        live_approval_ref: None,
+    };
+    let proxy = DataProxyUrl::parse("http://user:PROXY_PASS_SENTINEL@127.0.0.1:7897").unwrap();
+    let transport = DataTransportOptions::with_proxy(proxy);
+
+    let result =
+        build_binance_venue_execution_client(&testnet_exec, &instruments, &credentials, &transport);
+
+    #[cfg(not(feature = "binance-usdm-exec"))]
+    assert!(matches!(
+        result,
+        Err(BuilderError::FeatureUnavailable {
+            required_feature: "binance-usdm-exec",
+            ..
+        })
+    ));
+
+    #[cfg(feature = "binance-usdm-exec")]
+    {
+        let built = result.unwrap();
+        assert_eq!(built.environment, ExecutionEnvironment::Testnet);
+        let cfg = built
+            .config
+            .as_any()
+            .downcast_ref::<nautilus_binance::config::BinanceExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(
+            cfg.environment,
+            nautilus_binance::common::enums::BinanceEnvironment::Testnet
+        );
+        assert!(cfg.use_ws_trading);
+        assert_eq!(cfg.oms_type, Some(nautilus_model::enums::OmsType::Hedging));
+        assert_eq!(
+            cfg.futures_leverages
+                .as_ref()
+                .and_then(|m| m.get("BTCUSDT"))
+                .copied(),
+            Some(5)
+        );
+        assert_eq!(
+            cfg.futures_margin_types
+                .as_ref()
+                .and_then(|m| m.get("BTCUSDT"))
+                .copied(),
+            Some(nautilus_binance::common::enums::BinanceMarginType::Isolated)
+        );
+        assert_eq!(
+            cfg.api_key.as_ref().map(|s| s.expose_secret()),
+            Some("EXEC_KEY_SENTINEL")
+        );
+        assert_eq!(
+            cfg.proxy_url.as_ref().map(|s| s.expose_secret()),
+            Some("http://user:PROXY_PASS_SENTINEL@127.0.0.1:7897")
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("EXEC_KEY_SENTINEL"));
+        assert!(!dbg.contains("EXEC_SECRET_SENTINEL"));
+        assert!(!dbg.contains("PROXY_PASS_SENTINEL"));
+
+        // Demo environment defaults use_ws_trading to false (avoiding Testnet WS API fallback).
+        let mut demo_exec = testnet_exec.clone();
+        demo_exec.environment = Some(ExecutionEnvironment::Demo);
+        let demo_built = build_binance_venue_execution_client(
+            &demo_exec,
+            &instruments,
+            &credentials,
+            &transport,
+        )
+        .unwrap();
+        let demo_cfg = demo_built
+            .config
+            .as_any()
+            .downcast_ref::<nautilus_binance::config::BinanceExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(
+            demo_cfg.environment,
+            nautilus_binance::common::enums::BinanceEnvironment::Demo
+        );
+        assert!(!demo_cfg.use_ws_trading);
+    }
+
+    // Mainnet Live execution MUST always be rejected until M5.3 `binance-usdm-live-exec` exists.
+    testnet_exec.environment = Some(ExecutionEnvironment::Live);
+    assert!(matches!(
+        build_binance_venue_execution_client(&testnet_exec, &instruments, &credentials, &transport),
+        Err(BuilderError::FeatureUnavailable {
+            required_feature: "binance-usdm-live-exec",
+            ..
+        })
+    ));
 }

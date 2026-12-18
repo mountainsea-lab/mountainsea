@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 
-use mountainsea_core::DataSubscription;
+use mountainsea_core::{DataSubscription, StopExecutionPolicy};
 use mountainsea_strategy::{
     NativeStrategyLaunchContext, NativeStrategyRegistrar, is_native_strategy,
     register_native_strategy,
@@ -20,14 +20,18 @@ use tokio::sync::watch;
 use crate::{
     PaperNodeRegistrations,
     builders::to_nautilus_bar_type,
-    observed_client::{DataConnectionObserver, DataConnectionOutcome},
+    observed_client::{
+        DataConnectionObserver, DataConnectionOutcome, ExecutionConnectionOutcome,
+        ExecutionLifecycleObserver, ReconciliationOutcome,
+    },
     observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID},
     readiness::{
         PaperPhase, PaperReadinessHandle, PaperReadinessSink, ReadinessFailure, ReadinessReport,
         StrategyReadinessReporter,
     },
     risk_guard::{
-        PlatformRiskLimits, RuntimeControlHandle, SharedRiskGuard, TargetStrategyActions,
+        PlatformRiskLimits, RuntimeControlCommandKind, RuntimeControlHandle, SharedRiskGuard,
+        TargetStrategyActions,
     },
     shared_strategy::{NautilusSharedStrategy, SharedStrategyMetrics},
     smoke::NautilusSmokeStrategy,
@@ -212,6 +216,23 @@ trait HostedLifecycle {
     fn stop_fn(&self) -> Box<dyn Fn() + Send + Sync>;
     fn data_connection_outcome(&self) -> DataConnectionOutcome;
     fn wait_data_connection(&self) -> Pin<Box<dyn Future<Output = DataConnectionOutcome>>>;
+    fn has_execution_observer(&self) -> bool {
+        false
+    }
+    fn execution_connection_outcome(&self) -> ExecutionConnectionOutcome {
+        ExecutionConnectionOutcome::Pending
+    }
+    fn wait_execution_connection(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = ExecutionConnectionOutcome>>> {
+        Box::pin(std::future::pending())
+    }
+    fn reconciliation_outcome(&self) -> ReconciliationOutcome {
+        ReconciliationOutcome::Pending
+    }
+    fn wait_reconciliation(&self) -> Pin<Box<dyn Future<Output = ReconciliationOutcome>>> {
+        Box::pin(std::future::pending())
+    }
     fn mark_connection_aborted_if_pending(&self);
     fn run_hosted(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>>;
     fn is_running(&self) -> bool;
@@ -221,6 +242,7 @@ trait HostedLifecycle {
 struct ObservedLiveNode {
     node: LiveNode,
     data_observer: DataConnectionObserver,
+    exec_observer: Option<ExecutionLifecycleObserver>,
 }
 
 impl HostedLifecycle for ObservedLiveNode {
@@ -238,8 +260,47 @@ impl HostedLifecycle for ObservedLiveNode {
         Box::pin(async move { observer.wait().await })
     }
 
+    fn has_execution_observer(&self) -> bool {
+        self.exec_observer.is_some()
+    }
+
+    fn execution_connection_outcome(&self) -> ExecutionConnectionOutcome {
+        self.exec_observer
+            .as_ref()
+            .map_or(ExecutionConnectionOutcome::Pending, |obs| {
+                obs.connection_outcome()
+            })
+    }
+
+    fn wait_execution_connection(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = ExecutionConnectionOutcome>>> {
+        match self.exec_observer.clone() {
+            Some(observer) => Box::pin(async move { observer.wait_connection().await }),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
+    fn reconciliation_outcome(&self) -> ReconciliationOutcome {
+        self.exec_observer
+            .as_ref()
+            .map_or(ReconciliationOutcome::Pending, |obs| {
+                obs.reconciliation_outcome()
+            })
+    }
+
+    fn wait_reconciliation(&self) -> Pin<Box<dyn Future<Output = ReconciliationOutcome>>> {
+        match self.exec_observer.clone() {
+            Some(observer) => Box::pin(async move { observer.wait_reconciliation().await }),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
     fn mark_connection_aborted_if_pending(&self) {
         self.data_observer.record_aborted_if_pending();
+        if let Some(ref exec_observer) = self.exec_observer {
+            exec_observer.record_aborted_if_pending();
+        }
     }
 
     fn run_hosted(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>> {
@@ -265,10 +326,11 @@ pub struct PaperNodeCoordinator {
     runtime_control: RuntimeControlHandle,
     shutdown: PaperShutdownHandle,
     shutdown_config: ShutdownConfig,
+    stop_policy: Option<StopExecutionPolicy>,
 }
 
 impl PaperNodeCoordinator {
-    /// Builds the registered Paper `LiveNode` and attaches the configured strategy with
+    /// Builds the registered Paper/Venue `LiveNode` and attaches the configured strategy with
     /// runtime-owned readiness and telemetry reporting.
     ///
     /// # Errors
@@ -278,7 +340,15 @@ impl PaperNodeCoordinator {
         registrations: PaperNodeRegistrations,
         shutdown_config: ShutdownConfig,
     ) -> anyhow::Result<Self> {
-        let (builder, run_spec, data_client_ids, data_observer) = registrations.into_parts();
+        let (
+            builder,
+            run_spec,
+            data_client_ids,
+            venue_execution_client_ids,
+            data_observer,
+            exec_observer,
+        ) = registrations.into_parts();
+        let stop_policy = run_spec.execution.on_stop_policy;
         let expected_instruments = run_spec
             .data_clients
             .iter()
@@ -291,10 +361,12 @@ impl PaperNodeCoordinator {
         let risk_guard = SharedRiskGuard::new(risk_limits);
         let runtime_control = RuntimeControlHandle::new(risk_guard);
         let runtime_control_for_strategy = runtime_control.clone();
-        let mut coordinator = Self::build_hosted(
+        let mut coordinator = Self::build_hosted_with_execution(
             builder,
             data_observer,
+            exec_observer,
             data_client_ids,
+            venue_execution_client_ids,
             expected_instruments,
             shutdown_config,
             move |node, reporter| {
@@ -418,6 +490,7 @@ impl PaperNodeCoordinator {
         )?;
         coordinator.telemetry = telemetry_handle;
         coordinator.runtime_control = runtime_control;
+        coordinator.stop_policy = stop_policy;
         Ok(coordinator)
     }
 
@@ -438,8 +511,36 @@ impl PaperNodeCoordinator {
         shutdown_config: ShutdownConfig,
         attach_strategy: impl FnOnce(&mut LiveNode, StrategyReadinessReporter) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        let (sink, readiness) =
-            PaperReadinessSink::new(expected_data_clients, expected_instruments);
+        Self::build_hosted_with_execution(
+            builder,
+            data_observer,
+            None,
+            expected_data_clients,
+            Vec::new(),
+            expected_instruments,
+            shutdown_config,
+            attach_strategy,
+        )
+    }
+
+    /// Builds a Hosted `LiveNode` with both data and venue execution/reconciliation readiness
+    /// observers wired into the coordinator.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_hosted_with_execution(
+        builder: LiveNodeBuilder,
+        data_observer: DataConnectionObserver,
+        exec_observer: Option<ExecutionLifecycleObserver>,
+        expected_data_clients: Vec<String>,
+        expected_execution_clients: Vec<String>,
+        expected_instruments: Vec<String>,
+        shutdown_config: ShutdownConfig,
+        attach_strategy: impl FnOnce(&mut LiveNode, StrategyReadinessReporter) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let (sink, readiness) = PaperReadinessSink::new_with_execution(
+            expected_data_clients,
+            expected_execution_clients,
+            expected_instruments,
+        );
         let reporter = sink.strategy_reporter();
         let node = match run_lifecycle(
             || builder.build(),
@@ -460,6 +561,7 @@ impl PaperNodeCoordinator {
             node: ObservedLiveNode {
                 node,
                 data_observer,
+                exec_observer,
             },
             sink,
             readiness,
@@ -467,7 +569,13 @@ impl PaperNodeCoordinator {
             runtime_control: RuntimeControlHandle::new(SharedRiskGuard::unrestricted()),
             shutdown: PaperShutdownHandle::new(),
             shutdown_config,
+            stop_policy: None,
         })
+    }
+
+    #[must_use]
+    pub const fn stop_policy(&self) -> Option<StopExecutionPolicy> {
+        self.stop_policy
     }
 
     #[must_use]
@@ -501,17 +609,26 @@ impl PaperNodeCoordinator {
             runtime_control: _,
             shutdown,
             shutdown_config,
+            stop_policy: _,
         } = self;
         drive_hosted_lifecycle(&mut node, &sink, &shutdown, shutdown_config).await
     }
 }
 
-fn classify_early_error(current_phase: PaperPhase) -> ReadinessFailure {
+fn classify_early_error(current_phase: PaperPhase, has_exec_observer: bool) -> ReadinessFailure {
     match current_phase {
         PaperPhase::Failed(failure) => failure,
         PaperPhase::Prepared => ReadinessFailure::NodeConstruction,
         PaperPhase::NodeConstructed => ReadinessFailure::DataConnection,
-        PaperPhase::DataConnected => ReadinessFailure::InstrumentAvailability,
+        PaperPhase::DataConnected => {
+            if has_exec_observer {
+                ReadinessFailure::ExecutionConnection
+            } else {
+                ReadinessFailure::InstrumentAvailability
+            }
+        }
+        PaperPhase::ExecutionConnected => ReadinessFailure::Reconciliation,
+        PaperPhase::Reconciled => ReadinessFailure::InstrumentAvailability,
         PaperPhase::InstrumentReady => ReadinessFailure::StrategyStartup,
         PaperPhase::StrategyStarted => ReadinessFailure::MarketData,
         PaperPhase::FirstMarketData
@@ -536,6 +653,11 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
     let mut shutdown_rx = shutdown.subscribe();
     let mut conn_fut = node.wait_data_connection();
     let mut conn_observed = false;
+    let has_exec = node.has_execution_observer();
+    let mut exec_conn_fut = node.wait_execution_connection();
+    let mut exec_conn_observed = !has_exec;
+    let mut recon_fut = node.wait_reconciliation();
+    let mut recon_observed = !has_exec;
 
     let mut run_fut = node.run_hosted();
     enum LoopExit {
@@ -558,6 +680,14 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
             conn_outcome = &mut conn_fut, if !conn_observed => {
                 conn_observed = true;
                 sink.record_data_connection_outcome(&conn_outcome);
+            }
+            exec_outcome = &mut exec_conn_fut, if !exec_conn_observed => {
+                exec_conn_observed = true;
+                sink.record_execution_connection_outcome(&exec_outcome);
+            }
+            recon_outcome = &mut recon_fut, if !recon_observed => {
+                recon_observed = true;
+                sink.record_reconciliation_outcome(&recon_outcome);
             }
             run_result = &mut run_fut => {
                 break LoopExit::ExitedEarly(run_result);
@@ -612,13 +742,25 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
         }
         LoopExit::ExitedEarly(run_result) => {
             drop(run_fut);
+            if run_result.is_err() {
+                node.mark_connection_aborted_if_pending();
+            }
             if !conn_observed {
-                if run_result.is_err() {
-                    node.mark_connection_aborted_if_pending();
-                }
                 let latest = node.data_connection_outcome();
                 if !matches!(latest, DataConnectionOutcome::Pending) {
                     sink.record_data_connection_outcome(&latest);
+                }
+            }
+            if !exec_conn_observed {
+                let latest = node.execution_connection_outcome();
+                if !matches!(latest, ExecutionConnectionOutcome::Pending) {
+                    sink.record_execution_connection_outcome(&latest);
+                }
+            }
+            if !recon_observed {
+                let latest = node.reconciliation_outcome();
+                if !matches!(latest, ReconciliationOutcome::Pending) {
+                    sink.record_reconciliation_outcome(&latest);
                 }
             }
             node.dispose();
@@ -646,7 +788,7 @@ async fn drive_hosted_lifecycle<N: HostedLifecycle>(
                     }
                 }
                 Err(_) => {
-                    let failure = classify_early_error(sink.phase());
+                    let failure = classify_early_error(sink.phase(), has_exec);
                     sink.record_failure(failure);
                     PaperRunOutcome::Failed {
                         failure,
@@ -716,12 +858,14 @@ pub async fn run_paper_node_with_hooks(
     let telemetry = coordinator.telemetry();
     let runtime_control = coordinator.runtime_control();
     let shutdown = coordinator.shutdown_handle();
+    let stop_policy = coordinator.stop_policy();
     let outcome = drive_run_with_hooks(
         coordinator.run(),
         readiness,
         telemetry,
         runtime_control,
         shutdown,
+        stop_policy,
         hooks,
     )
     .await;
@@ -737,12 +881,40 @@ async fn next_poll_tick(interval: &mut Option<tokio::time::Interval>) {
     }
 }
 
+fn enqueue_stop_policy_actions(
+    policy: Option<StopExecutionPolicy>,
+    runtime_control: &RuntimeControlHandle,
+) -> Option<Duration> {
+    match policy {
+        None | Some(StopExecutionPolicy::KeepPositions) => None,
+        Some(StopExecutionPolicy::CancelOpenOrders) => {
+            runtime_control.enqueue(
+                "stop-policy-cancel".into(),
+                RuntimeControlCommandKind::CancelOpenOrders,
+            );
+            Some(Duration::from_millis(1_500))
+        }
+        Some(StopExecutionPolicy::CancelAndFlatten) => {
+            runtime_control.enqueue(
+                "stop-policy-cancel".into(),
+                RuntimeControlCommandKind::CancelOpenOrders,
+            );
+            runtime_control.enqueue(
+                "stop-policy-flatten".into(),
+                RuntimeControlCommandKind::FlattenPositions,
+            );
+            Some(Duration::from_millis(2_500))
+        }
+    }
+}
+
 async fn drive_run_with_hooks<F>(
     run_fut: F,
     readiness: PaperReadinessHandle,
     telemetry: PaperTelemetryHandle,
     runtime_control: RuntimeControlHandle,
     hooks_shutdown: PaperShutdownHandle,
+    stop_policy: Option<StopExecutionPolicy>,
     hooks: PaperControlHooks,
 ) -> PaperRunOutcome
 where
@@ -754,6 +926,7 @@ where
     let mut ctrl_c_fut = Box::pin(tokio::signal::ctrl_c());
     let mut ctrl_c_armed = true;
     let mut stop_notified = false;
+    let mut pending_stop_policy_deadline: Option<tokio::time::Instant> = None;
     let mut stop_poll_armed = hooks.poll_stop.is_some();
     let mut poll_interval = (hooks.poll_stop.is_some()
         || hooks.on_telemetry_tick.is_some()
@@ -769,17 +942,30 @@ where
             biased;
 
             outcome = &mut run_fut => break outcome,
+            () = async {
+                match pending_stop_policy_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if pending_stop_policy_deadline.is_some() => {
+                pending_stop_policy_deadline = None;
+                hooks_shutdown.request_stop();
+            }
             signal = &mut ctrl_c_fut, if ctrl_c_armed => {
                 ctrl_c_armed = false;
                 if signal.is_ok() {
-                    log::info!("Received Ctrl-C; requesting bounded Paper node shutdown...");
+                    log::info!("Received Ctrl-C; requesting bounded trading node shutdown...");
                     if !stop_notified {
                         stop_notified = true;
                         if let Some(ref on_stop) = hooks.on_stop_requested {
                             on_stop();
                         }
                     }
-                    hooks_shutdown.request_stop();
+                    if let Some(grace) = enqueue_stop_policy_actions(stop_policy, &runtime_control) {
+                        pending_stop_policy_deadline = Some(tokio::time::Instant::now() + grace);
+                    } else {
+                        hooks_shutdown.request_stop();
+                    }
                 }
             }
             () = next_poll_tick(&mut poll_interval), if poll_interval.is_some() => {
@@ -797,22 +983,27 @@ where
                     if hooks.on_telemetry_tick.is_none() && hooks.on_runtime_control_tick.is_none() {
                         poll_interval = None;
                     }
-                    log::info!("Received control-plane stop request; requesting bounded Paper node shutdown...");
+                    log::info!("Received control-plane stop request; requesting bounded trading node shutdown...");
                     if !stop_notified {
                         stop_notified = true;
                         if let Some(ref on_stop) = hooks.on_stop_requested {
                             on_stop();
                         }
                     }
-                    hooks_shutdown.request_stop();
+                    if let Some(grace) = enqueue_stop_policy_actions(stop_policy, &runtime_control) {
+                        pending_stop_policy_deadline = Some(tokio::time::Instant::now() + grace);
+                    } else {
+                        hooks_shutdown.request_stop();
+                    }
                 }
             }
             report = &mut ready_fut, if !ready_logged => {
                 ready_logged = true;
                 if report.is_ready() {
                     log::info!(
-                        "Paper runtime reached Ready: data_clients={:?} instruments={:?}",
+                        "Trading runtime reached Ready: data_clients={:?} exec_clients={:?} instruments={:?}",
                         report.connected_data_clients,
+                        report.connected_execution_clients,
                         report.ready_instruments
                     );
                     if let Some(ref on_ready) = hooks.on_ready {
@@ -1286,6 +1477,7 @@ mod tests {
                 crate::risk_guard::SharedRiskGuard::unrestricted(),
             ),
             shutdown.clone(),
+            None,
             hooks,
         )
         .await;

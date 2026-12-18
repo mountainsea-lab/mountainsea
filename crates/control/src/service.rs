@@ -11,7 +11,8 @@ use std::{
 };
 
 use mountainsea_core::{
-    BacktestRunSpec, RunId, RunKind, RunSpec, RunState, SpecHash, TradingProfile,
+    ApprovalRef, BacktestRunSpec, ExecutionEnvironment, RunId, RunKind, RunSpec, RunState,
+    SpecHash, TradingProfile,
     config::{
         canonical_backtest_spec_hash, canonical_spec_hash, validate_backtest_static,
         validate_static,
@@ -186,6 +187,19 @@ pub struct ClaimedRuntimeCommand {
     pub generation: u64,
     pub spec_hash: SpecHash,
     pub action: RuntimeControlAction,
+}
+
+/// Fenced venue-execution start command claimed by a trading worker from the outbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedVenueCommand {
+    pub command_id: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub spec: Box<RunSpec>,
+    pub execution_environment: ExecutionEnvironment,
+    pub authorization_refs: Vec<String>,
+    pub live_approval_ref: Option<ApprovalRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1937,6 +1951,220 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         Ok(claimed)
     }
 
+    /// Claims the oldest valid, unexpired, fenced `StartVenueRun` outbox command whose target
+    /// [`ExecutionEnvironment`] is included in `allowed_environments`.
+    ///
+    /// Transitions the run `Queued -> Configuring`, marks the outbox entry `Acknowledged`, and
+    /// appends audit records. Commands targeting disallowed environments (such as `Live` on a
+    /// simulated-venue worker) remain untouched in the outbox.
+    pub fn claim_venue_start(
+        &self,
+        target_run_id: Option<&RunId>,
+        allowed_environments: &[ExecutionEnvironment],
+    ) -> Result<Option<ClaimedVenueCommand>, ControlError> {
+        if allowed_environments.is_empty() {
+            return Ok(None);
+        }
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let mut dirty = false;
+        let mut pending_audits = Vec::new();
+        let mut claimed: Option<ClaimedVenueCommand> = None;
+
+        for entry in &mut snapshot.outbox {
+            if entry.status != OutboxCommandStatus::Pending {
+                continue;
+            }
+            if let Some(target) = target_run_id
+                && entry.run_id != *target
+            {
+                continue;
+            }
+            let OutboxPayload::PaperWorker(ref envelope) = entry.payload else {
+                continue;
+            };
+            let WorkerCommandV1::StartVenueRun {
+                execution_environment,
+                ..
+            } = envelope.command
+            else {
+                continue;
+            };
+            if !allowed_environments.contains(&execution_environment) {
+                continue;
+            }
+
+            if now_ms > envelope.expires_at_unix_ms {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::WorkerCommandExpired,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(envelope.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "expired pending StartVenueRun command before worker claim".into(),
+                });
+                continue;
+            }
+
+            let Some(record) = snapshot.runs.get_mut(&entry.run_id.0) else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(envelope.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "rejected StartVenueRun command for missing run record".into(),
+                });
+                continue;
+            };
+
+            if record.generation != entry.generation
+                || record.desired_state != DesiredRunState::Running
+                || record.observed_state != RunState::Queued
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected StartVenueRun command superseded by generation or stop state"
+                        .into(),
+                });
+                continue;
+            }
+
+            let Ok(validated) = map_worker_command_envelope_v1((**envelope).clone()) else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected StartVenueRun command failing v1 wire validation".into(),
+                });
+                continue;
+            };
+
+            let ValidatedWorkerAction::StartVenueRun {
+                spec,
+                execution_environment,
+                authorization_refs,
+                live_approval_ref,
+            } = validated.action
+            else {
+                continue;
+            };
+
+            if validated.spec_hash != record.spec_hash || validated.generation != record.generation
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected StartVenueRun command failing spec_hash/generation fence"
+                        .into(),
+                });
+                continue;
+            }
+
+            let previous_state = record.observed_state;
+            record.observed_state =
+                previous_state
+                    .transition(RunState::Configuring)
+                    .map_err(|_| ControlError::InvalidStateTransition {
+                        run_id: record.run_id.0.clone(),
+                        from: previous_state,
+                        to: RunState::Configuring,
+                    })?;
+            record.updated_at_unix_ms = now_ms;
+            record.last_command_id = Some(entry.command_id.clone());
+            entry.status = OutboxCommandStatus::Acknowledged;
+            entry.updated_at_unix_ms = now_ms;
+            dirty = true;
+
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerCommandAcknowledged,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: format!(
+                    "worker claimed fenced StartVenueRun ({}) command",
+                    execution_environment.as_str()
+                ),
+            });
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunStateTransitioned,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: "worker transitioned queued -> configuring".into(),
+            });
+
+            claimed = Some(ClaimedVenueCommand {
+                command_id: validated.command_id,
+                run_id: validated.run_id,
+                generation: validated.generation,
+                spec_hash: validated.spec_hash,
+                spec,
+                execution_environment,
+                authorization_refs,
+                live_approval_ref,
+            });
+            break;
+        }
+
+        if dirty {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+        Ok(claimed)
+    }
+
     /// Claims the oldest valid pending `BacktestJobCommandV1` outbox command (optionally scoped to
     /// a specific `run_id`), enforcing expiration, generation fencing, desired state, and
     /// `spec_hash` integrity before transitioning `Queued -> Configuring`.
@@ -3559,5 +3787,83 @@ mod tests {
             }),
             Err(ControlError::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn claim_venue_start_isolates_simulated_venue_environments_from_sandbox_claims() {
+        let control = LocalRunControl::new(
+            InMemoryRunStore::new(),
+            InMemoryAuditLog::new(),
+            FixedClock::new(10_000),
+        );
+        let mut testnet_spec = sample_paper_spec("paper-testnet");
+        testnet_spec.data_clients[0].environment = DataEnvironment::Testnet;
+        testnet_spec.execution = ExecutionSpec {
+            id: ClientId("binance-testnet-exec".into()),
+            mode: mountainsea_core::ExecutionMode::Venue,
+            venue: Venue::Binance,
+            product: Product::UsdM,
+            account_binding: AccountBinding("testnet:btc-sim".into()),
+            environment: Some(ExecutionEnvironment::Testnet),
+            credential_ref: Some(SecretRef("secret:binance:testnet:btc-sim".into())),
+            oms_mode: None,
+            margin_mode: None,
+            default_leverage: Some(5),
+            use_ws_trading: None,
+            reconciliation: None,
+            on_stop_policy: None,
+            live_approval_ref: None,
+        };
+
+        let submitted = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "idem-testnet-1".into(),
+                    generation: 1,
+                    spec: testnet_spec,
+                },
+                vec!["auth-testnet".into()],
+            )
+            .unwrap();
+        assert!(matches!(
+            submitted.outbox_entry.payload,
+            OutboxPayload::PaperWorker(ref env)
+                if matches!(
+                    env.command,
+                    WorkerCommandV1::StartVenueRun {
+                        execution_environment: ExecutionEnvironment::Testnet,
+                        ..
+                    }
+                )
+        ));
+
+        // Sandbox-only claim must NOT claim a StartVenueRun command.
+        assert!(control.claim_paper_start(None).unwrap().is_none());
+
+        // Demo-only venue claim must NOT claim a Testnet command.
+        assert!(
+            control
+                .claim_venue_start(None, &[ExecutionEnvironment::Demo])
+                .unwrap()
+                .is_none()
+        );
+
+        // Simulated-venue claim matching Testnet claims and transitions Queued -> Configuring.
+        let claimed = control
+            .claim_venue_start(
+                None,
+                &[ExecutionEnvironment::Testnet, ExecutionEnvironment::Demo],
+            )
+            .unwrap()
+            .expect("expected Testnet StartVenueRun claim");
+        assert_eq!(claimed.run_id, RunId("paper-testnet".into()));
+        assert_eq!(claimed.execution_environment, ExecutionEnvironment::Testnet);
+        assert_eq!(
+            control
+                .get_run(&RunId("paper-testnet".into()))
+                .unwrap()
+                .observed_state,
+            RunState::Configuring
+        );
     }
 }

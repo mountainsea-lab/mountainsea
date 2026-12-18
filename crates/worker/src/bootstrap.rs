@@ -2,8 +2,8 @@
 use crate::{
     WorkerRole,
     secrets::{
-        PreflightCommandMetadata, RunFence, SecretError, SecretProvider,
-        WorkerAuthorizationContext, paper_secret_preflight,
+        PreflightCommandMetadata, RunFence, SecretError, SecretProvider, TradingPreflight,
+        WorkerAuthorizationContext, paper_secret_preflight, trading_secret_preflight,
     },
 };
 use mountainsea_core::RunSpec;
@@ -12,7 +12,8 @@ use mountainsea_core::SpecHash;
 #[cfg(feature = "paper-live-node")]
 use mountainsea_trading::{
     DataTransportOptions, PaperNodeCoordinator, PaperNodeRegistrations, PaperOrchestrationError,
-    PreparedPaperRun, ShutdownConfig, prepare_local_public_paper_run, prepare_paper_run,
+    PreparedPaperRun, ShutdownConfig, VenueExecutionCredentials, prepare_local_public_paper_run,
+    prepare_paper_run, prepare_venue_paper_run,
 };
 use std::time::Instant;
 
@@ -35,6 +36,7 @@ impl From<PaperOrchestrationError> for LocalPaperPrepareError {
             PaperOrchestrationError::UnsupportedProfile => Self::UnsupportedProfile,
             PaperOrchestrationError::CredentialsNotAllowed => Self::CredentialsNotAllowed,
             PaperOrchestrationError::UnsupportedStrategy
+            | PaperOrchestrationError::FeatureUnavailable
             | PaperOrchestrationError::StaticValidationFailed => Self::StaticValidationFailed,
         }
     }
@@ -153,6 +155,109 @@ pub fn prepare_paper_worker(
     let prepared = prepare_paper_run(spec, &DataTransportOptions::new())
         .map_err(|_| SecretError::StaticValidationFailed)?;
     Ok(PaperWorkerBootstrap {
+        prepared,
+        generation,
+        spec_hash,
+        _preflight: preflight,
+    })
+}
+
+/// Prepared simulated-venue (`Testnet` or `Demo`) trading worker bootstrap holding resolved
+/// worker-local secret leases and unbuilt Nautilus node registrations.
+#[cfg(feature = "paper-live-node")]
+pub struct VenuePaperWorkerBootstrap {
+    prepared: PreparedPaperRun,
+    generation: u64,
+    spec_hash: SpecHash,
+    _preflight: TradingPreflight,
+}
+
+#[cfg(feature = "paper-live-node")]
+impl VenuePaperWorkerBootstrap {
+    pub fn spec(&self) -> &RunSpec {
+        self.prepared.spec()
+    }
+
+    pub fn registrations(&self) -> &PaperNodeRegistrations {
+        self.prepared.registrations()
+    }
+
+    pub fn into_registrations(self) -> PaperNodeRegistrations {
+        self.prepared.into_registrations()
+    }
+
+    pub fn into_prepared(self) -> PreparedPaperRun {
+        self.prepared
+    }
+
+    pub fn role(&self) -> WorkerRole {
+        WorkerRole::Trading
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn spec_hash(&self) -> SpecHash {
+        self.spec_hash
+    }
+}
+
+/// Runs secret preflight against `provider`, decodes the scoped venue API credential lease in
+/// worker memory, and prepares unbuilt Binance USD-M simulated-venue (`Testnet` or `Demo`)
+/// Nautilus node registrations. Never starts the node or allows Mainnet `Live` execution.
+#[cfg(feature = "paper-live-node")]
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_venue_paper_worker(
+    spec: RunSpec,
+    generation: u64,
+    command_deadline: Instant,
+    fence: RunFence,
+    authorization: WorkerAuthorizationContext,
+    provider: &dyn SecretProvider,
+    transport: &DataTransportOptions,
+) -> Result<VenuePaperWorkerBootstrap, SecretError> {
+    if spec.trading_profile != mountainsea_core::TradingProfile::Paper
+        || spec.execution.mode != mountainsea_core::ExecutionMode::Venue
+        || !spec
+            .execution
+            .environment
+            .is_some_and(mountainsea_core::ExecutionEnvironment::is_simulated_venue)
+    {
+        return Err(SecretError::PolicyViolation {
+            path: "trading_profile",
+            reason: "venue paper worker requires Paper + Venue (testnet or demo)",
+        });
+    }
+    let spec_hash: SpecHash = mountainsea_core::config::canonical_spec_hash(&spec);
+    let preflight = trading_secret_preflight(
+        spec,
+        PreflightCommandMetadata {
+            protocol_version: 1,
+            deadline: command_deadline,
+            generation,
+            spec_hash,
+        },
+        fence,
+        authorization,
+        provider,
+    )?;
+    let lease = preflight
+        .execution_credentials()?
+        .ok_or(SecretError::ReferenceNotFound)?;
+    let credentials = lease
+        .with_credentials(|api_key, api_secret| VenueExecutionCredentials::new(api_key, api_secret))
+        .map_err(|_| SecretError::InvalidProviderResponse)?;
+    let spec = preflight.spec().clone();
+    let prepared =
+        prepare_venue_paper_run(spec, &credentials, transport).map_err(|err| match err {
+            PaperOrchestrationError::FeatureUnavailable => SecretError::PolicyViolation {
+                path: "clients.execution",
+                reason: "binance-usdm-exec feature is not compiled into this worker binary",
+            },
+            _ => SecretError::StaticValidationFailed,
+        })?;
+    Ok(VenuePaperWorkerBootstrap {
         prepared,
         generation,
         spec_hash,

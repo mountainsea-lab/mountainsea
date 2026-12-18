@@ -211,3 +211,45 @@ fn paper_assembler_accepts_native_bar_ema_strategy_and_requires_bar_subscription
         })
     ));
 }
+
+#[cfg(feature = "binance-usdm-exec")]
+#[test]
+fn venue_paper_assembler_registers_binance_testnet_and_demo_exec_without_building_node() {
+    use crate::{
+        DataTransportOptions, VenueExecutionCredentials, build_venue_paper_clients_with_transport,
+    };
+    use mountainsea_core::{
+        ExecutionEnvironment, ExecutionMode, ReconciliationSpec, SecretRef, StopExecutionPolicy,
+    };
+
+    let mut spec = paper_spec();
+    spec.data_clients[0].environment = DataEnvironment::Demo;
+    spec.execution = ExecutionSpec {
+        id: ClientId("binance-demo-exec".into()),
+        mode: ExecutionMode::Venue,
+        venue: Venue::Binance,
+        product: Product::UsdM,
+        account_binding: AccountBinding("demo:btc-sim".into()),
+        environment: Some(ExecutionEnvironment::Demo),
+        credential_ref: Some(SecretRef("secret:demo:btc".into())),
+        oms_mode: None,
+        margin_mode: None,
+        default_leverage: Some(5),
+        use_ws_trading: None,
+        reconciliation: Some(ReconciliationSpec::default()),
+        on_stop_policy: Some(StopExecutionPolicy::CancelOpenOrders),
+        live_approval_ref: None,
+    };
+    let credentials = VenueExecutionCredentials::new("DEMO_KEY", "DEMO_SECRET").unwrap();
+    let plan =
+        build_venue_paper_clients_with_transport(&spec, &credentials, &DataTransportOptions::new())
+            .unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.data_client_ids(), ["binance-md"]);
+    assert!(registrations.simulated_execution_client_ids().is_empty());
+    assert_eq!(
+        registrations.venue_execution_client_ids(),
+        ["binance-demo-exec"]
+    );
+    assert!(!registrations.is_built());
+}

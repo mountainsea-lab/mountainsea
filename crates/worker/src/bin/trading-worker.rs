@@ -1,22 +1,37 @@
-use std::{env, ffi::OsString, path::PathBuf, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use mountainsea_control::{
     ControlAccountSnapshot, ControlError, ControlPositionSnapshot, FillEventInput, LocalRunControl,
     OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck,
     RuntimeControlAction, WorkerStateProjection,
 };
-use mountainsea_core::{RunId, RunState};
+use mountainsea_core::{ExecutionEnvironment, RunId, RunState};
+use mountainsea_worker::secrets::{
+    ClientAuthorization, OpaqueAuthorizationRef, RunFence, ScopedFileSecretProvider,
+    WorkerAuthorizationContext,
+};
 
 const DEFAULT_POLL_MS: u64 = 250;
+const DEFAULT_SECRET_LEASE_TTL_SECS: u64 = 300;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     ValidatePaper(PathBuf),
     PaperRun(PathBuf),
+    VenuePaperRun {
+        spec_path: PathBuf,
+        secrets_file: Option<PathBuf>,
+    },
     ControlRun {
         state_dir: PathBuf,
         run_id: Option<String>,
         poll_ms: u64,
+        secrets_file: Option<PathBuf>,
     },
 }
 
@@ -44,10 +59,35 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
             }
             Ok(Command::PaperRun(PathBuf::from(path)))
         }
+        Some("venue-paper-run") => {
+            let Some(path) = args.next() else {
+                return Err("missing run-spec path");
+            };
+            let mut secrets_file: Option<PathBuf> = None;
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--secrets-file") => {
+                        if secrets_file.is_some() {
+                            return Err("duplicate --secrets-file argument");
+                        }
+                        let Some(file) = args.next() else {
+                            return Err("missing path after --secrets-file");
+                        };
+                        secrets_file = Some(PathBuf::from(file));
+                    }
+                    _ => return Err("unexpected argument"),
+                }
+            }
+            Ok(Command::VenuePaperRun {
+                spec_path: PathBuf::from(path),
+                secrets_file,
+            })
+        }
         Some("control-run") => {
             let mut state_dir: Option<PathBuf> = None;
             let mut run_id: Option<String> = None;
             let mut poll_ms = DEFAULT_POLL_MS;
+            let mut secrets_file: Option<PathBuf> = None;
             while let Some(flag) = args.next() {
                 match flag.to_str() {
                     Some("--state-dir") => {
@@ -83,6 +123,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                             .ok_or("invalid --poll-ms (expected 50..=10000)")?;
                         poll_ms = parsed;
                     }
+                    Some("--secrets-file") => {
+                        if secrets_file.is_some() {
+                            return Err("duplicate --secrets-file argument");
+                        }
+                        let Some(file) = args.next() else {
+                            return Err("missing path after --secrets-file");
+                        };
+                        secrets_file = Some(PathBuf::from(file));
+                    }
                     _ => return Err("unexpected argument"),
                 }
             }
@@ -93,6 +142,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                 state_dir,
                 run_id,
                 poll_ms,
+                secrets_file,
             })
         }
         _ => Err("unknown command"),
@@ -110,7 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let command = parse_args(args).map_err(|_| {
-        "usage:\n  mountainsea-trading-worker validate-paper <run-spec.toml>\n  mountainsea-trading-worker paper-run <run-spec.toml>\n  mountainsea-trading-worker control-run --state-dir <dir> [--run-id <id>] [--poll-ms <50..=10000>]"
+        "usage:\n  mountainsea-trading-worker validate-paper <run-spec.toml>\n  mountainsea-trading-worker paper-run <run-spec.toml>\n  mountainsea-trading-worker venue-paper-run <run-spec.toml> [--secrets-file <secrets.toml>]\n  mountainsea-trading-worker control-run --state-dir <dir> [--run-id <id>] [--poll-ms <50..=10000>] [--secrets-file <secrets.toml>]"
     })?;
     match command {
         Command::ValidatePaper(path) => {
@@ -123,11 +173,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::PaperRun(path) => run_paper(path)?,
+        Command::VenuePaperRun {
+            spec_path,
+            secrets_file,
+        } => run_venue_paper(spec_path, secrets_file)?,
         Command::ControlRun {
             state_dir,
             run_id,
             poll_ms,
-        } => run_control_paper(state_dir, run_id, poll_ms)?,
+            secrets_file,
+        } => run_control_paper(state_dir, run_id, poll_ms, secrets_file)?,
     }
     Ok(())
 }
@@ -166,25 +221,137 @@ fn run_paper(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     report_paper_outcome(outcome)
 }
 
+fn resolve_secrets_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.or_else(|| {
+        env::var_os("MOUNTAINSEA_SECRETS_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn run_venue_paper(
+    path: PathBuf,
+    secrets_file: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(path)?;
+    let spec = mountainsea_core::config::parse_local_run_file_safe(&text)?;
+    mountainsea_core::config::validate_static(&spec)?;
+    let secrets_path = resolve_secrets_path(secrets_file).ok_or(
+        "venue-paper-run requires --secrets-file <path> or MOUNTAINSEA_SECRETS_FILE (never reads ambient BINANCE_* env vars)",
+    )?;
+    let provider = ScopedFileSecretProvider::from_file(
+        &secrets_path,
+        Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS),
+    )?;
+    let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
+    let spec_hash = mountainsea_core::config::canonical_spec_hash(&spec);
+    let deadline = Instant::now() + Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS);
+    let authorization = WorkerAuthorizationContext {
+        run_id: spec.run_id.clone(),
+        profile: spec.trading_profile,
+        deadline,
+        client_authorizations: vec![ClientAuthorization {
+            client_id: spec.execution.id.clone(),
+            authorization_ref: OpaqueAuthorizationRef::new("local-venue-paper-exec"),
+        }],
+    };
+    let bootstrap = mountainsea_worker::bootstrap::prepare_venue_paper_worker(
+        spec,
+        1,
+        deadline,
+        RunFence {
+            generation: 1,
+            spec_hash,
+        },
+        authorization,
+        &provider,
+        &transport,
+    )?;
+    if transport.has_proxy() {
+        eprintln!(
+            "Using explicit worker deployment proxy from MOUNTAINSEA_DATA_PROXY_URL (value redacted)."
+        );
+    }
+    eprintln!(
+        "Starting Binance USD-M simulated-venue run: run_id={} env={:?} exec_clients={:?} (Testnet/Demo only; no Mainnet live execution).",
+        bootstrap.spec().run_id.0,
+        bootstrap.spec().execution.environment,
+        bootstrap.registrations().venue_execution_client_ids(),
+    );
+    let outcome = bootstrap.into_prepared().run_blocking()?;
+    report_paper_outcome(outcome)
+}
+
+enum ClaimedTradingStart {
+    Sandbox(Box<mountainsea_control::ClaimedPaperCommand>),
+    Venue(mountainsea_control::ClaimedVenueCommand),
+}
+
+impl ClaimedTradingStart {
+    fn run_id(&self) -> &RunId {
+        match self {
+            Self::Sandbox(cmd) => &cmd.run_id,
+            Self::Venue(cmd) => &cmd.run_id,
+        }
+    }
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Sandbox(cmd) => cmd.generation,
+            Self::Venue(cmd) => cmd.generation,
+        }
+    }
+    fn spec_hash(&self) -> mountainsea_core::SpecHash {
+        match self {
+            Self::Sandbox(cmd) => cmd.spec_hash,
+            Self::Venue(cmd) => cmd.spec_hash,
+        }
+    }
+    fn command_id(&self) -> &str {
+        match self {
+            Self::Sandbox(cmd) => &cmd.command_id,
+            Self::Venue(cmd) => &cmd.command_id,
+        }
+    }
+}
+
 fn run_control_paper(
     state_dir: PathBuf,
     run_id: Option<String>,
     poll_ms: u64,
+    secrets_file: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let control = LocalRunControl::in_state_dir(&state_dir);
     let target = run_id.map(RunId);
-    let Some(claimed) = control.claim_paper_start(target.as_ref())? else {
+    let resolved_secrets_path = resolve_secrets_path(secrets_file);
+    let claimed = if let Some(cmd) = control.claim_paper_start(target.as_ref())? {
+        ClaimedTradingStart::Sandbox(Box::new(cmd))
+    } else if resolved_secrets_path.is_some() {
+        let Some(cmd) = control.claim_venue_start(
+            target.as_ref(),
+            &[ExecutionEnvironment::Testnet, ExecutionEnvironment::Demo],
+        )?
+        else {
+            println!("no pending Paper or simulated-venue start command to claim in control state");
+            return Ok(());
+        };
+        ClaimedTradingStart::Venue(cmd)
+    } else {
         println!("no pending Paper start command to claim in control state");
         return Ok(());
     };
+
+    let run_id = claimed.run_id().clone();
+    let generation = claimed.generation();
+    let spec_hash = claimed.spec_hash();
+    let command_id = claimed.command_id().to_owned();
 
     let transport = match parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok()) {
         Ok(transport) => transport,
         Err(reason) => {
             let _ = control.record_worker_state(WorkerStateProjection {
-                run_id: claimed.run_id.clone(),
-                generation: claimed.generation,
-                spec_hash: claimed.spec_hash,
+                run_id,
+                generation,
+                spec_hash,
                 next_state: RunState::Failed,
                 detail: Some("worker deployment transport configuration invalid".into()),
                 failure_reason: Some(reason.into()),
@@ -193,67 +360,144 @@ fn run_control_paper(
         }
     };
 
-    let prepared = match mountainsea_worker::bootstrap::prepare_local_public_paper_with_transport(
-        (*claimed.spec).clone(),
-        &transport,
-    ) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let reason = error.to_string();
-            let _ = control.record_worker_state(WorkerStateProjection {
-                run_id: claimed.run_id.clone(),
-                generation: claimed.generation,
-                spec_hash: claimed.spec_hash,
-                next_state: RunState::Failed,
-                detail: Some("Paper run preparation rejected before node startup".into()),
-                failure_reason: Some(reason.clone()),
-            });
-            return Err(reason.into());
+    let prepared = match claimed {
+        ClaimedTradingStart::Sandbox(cmd) => {
+            match mountainsea_worker::bootstrap::prepare_local_public_paper_with_transport(
+                (*cmd.spec).clone(),
+                &transport,
+            ) {
+                Ok(bootstrap) => bootstrap.into_prepared(),
+                Err(error) => {
+                    let reason = error.to_string();
+                    let _ = control.record_worker_state(WorkerStateProjection {
+                        run_id,
+                        generation,
+                        spec_hash,
+                        next_state: RunState::Failed,
+                        detail: Some("Paper run preparation rejected before node startup".into()),
+                        failure_reason: Some(reason.clone()),
+                    });
+                    return Err(reason.into());
+                }
+            }
+        }
+        ClaimedTradingStart::Venue(cmd) => {
+            let secrets_path = resolved_secrets_path.expect("checked before claiming venue start");
+            let provider = match ScopedFileSecretProvider::from_file(
+                &secrets_path,
+                Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS),
+            ) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    let reason = error.to_string();
+                    let _ = control.record_worker_state(WorkerStateProjection {
+                        run_id,
+                        generation,
+                        spec_hash,
+                        next_state: RunState::Failed,
+                        detail: Some("secret provider initialization failed".into()),
+                        failure_reason: Some(reason.clone()),
+                    });
+                    return Err(reason.into());
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS);
+            let auth_ref = cmd
+                .authorization_refs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("control-venue-exec:{command_id}"));
+            let authorization = WorkerAuthorizationContext {
+                run_id: cmd.run_id.clone(),
+                profile: cmd.spec.trading_profile,
+                deadline,
+                client_authorizations: vec![ClientAuthorization {
+                    client_id: cmd.spec.execution.id.clone(),
+                    authorization_ref: OpaqueAuthorizationRef::new(auth_ref),
+                }],
+            };
+            match mountainsea_worker::bootstrap::prepare_venue_paper_worker(
+                (*cmd.spec).clone(),
+                cmd.generation,
+                deadline,
+                RunFence {
+                    generation: cmd.generation,
+                    spec_hash: cmd.spec_hash,
+                },
+                authorization,
+                &provider,
+                &transport,
+            ) {
+                Ok(bootstrap) => bootstrap.into_prepared(),
+                Err(error) => {
+                    let reason = error.to_string();
+                    let _ = control.record_worker_state(WorkerStateProjection {
+                        run_id,
+                        generation,
+                        spec_hash,
+                        next_state: RunState::Failed,
+                        detail: Some(
+                            "simulated-venue run preparation rejected before node startup".into(),
+                        ),
+                        failure_reason: Some(reason.clone()),
+                    });
+                    return Err(reason.into());
+                }
+            }
         }
     };
 
+    let mode_label = if prepared
+        .registrations()
+        .venue_execution_client_ids()
+        .is_empty()
+    {
+        "Paper/Sandbox"
+    } else {
+        "Paper/SimulatedVenue"
+    };
     control.record_worker_state(WorkerStateProjection {
-        run_id: claimed.run_id.clone(),
-        generation: claimed.generation,
-        spec_hash: claimed.spec_hash,
+        run_id: run_id.clone(),
+        generation,
+        spec_hash,
         next_state: RunState::Starting,
-        detail: Some("starting Paper/Sandbox LiveNode".into()),
+        detail: Some(format!("starting {mode_label} LiveNode")),
         failure_reason: None,
     })?;
 
     if transport.has_proxy() {
         eprintln!(
-            "Using explicit worker deployment data proxy from MOUNTAINSEA_DATA_PROXY_URL (value redacted)."
+            "Using explicit worker deployment proxy from MOUNTAINSEA_DATA_PROXY_URL (value redacted)."
         );
     }
     eprintln!(
-        "Starting control-plane Paper/Sandbox run: run_id={} generation={} command_id={} (Binance public market data only; no credentials; no live execution).",
-        claimed.run_id.0, claimed.generation, claimed.command_id
+        "Starting control-plane {mode_label} run: run_id={} generation={} command_id={}.",
+        run_id.0, generation, command_id
     );
 
     let ready_state_dir = state_dir.clone();
-    let ready_run_id = claimed.run_id.clone();
-    let ready_generation = claimed.generation;
-    let ready_spec_hash = claimed.spec_hash;
+    let ready_run_id = run_id.clone();
+    let ready_generation = generation;
+    let ready_spec_hash = spec_hash;
 
     let stop_state_dir = state_dir.clone();
-    let stop_run_id = claimed.run_id.clone();
-    let stop_generation = claimed.generation;
-    let stop_spec_hash = claimed.spec_hash;
+    let stop_run_id = run_id.clone();
+    let stop_generation = generation;
+    let stop_spec_hash = spec_hash;
 
     let poll_state_dir = state_dir.clone();
-    let poll_run_id = claimed.run_id.clone();
-    let poll_generation = claimed.generation;
+    let poll_run_id = run_id.clone();
+    let poll_generation = generation;
 
     let telemetry_state_dir = state_dir.clone();
-    let telemetry_run_id = claimed.run_id.clone();
-    let telemetry_generation = claimed.generation;
-    let telemetry_spec_hash = claimed.spec_hash;
+    let telemetry_run_id = run_id.clone();
+    let telemetry_generation = generation;
+    let telemetry_spec_hash = spec_hash;
 
     let rc_state_dir = state_dir.clone();
-    let rc_run_id = claimed.run_id.clone();
-    let rc_generation = claimed.generation;
-    let rc_spec_hash = claimed.spec_hash;
+    let rc_run_id = run_id.clone();
+    let rc_generation = generation;
+    let rc_spec_hash = spec_hash;
 
     let hooks = mountainsea_trading::PaperControlHooks {
         on_ready: Some(Box::new(move |report| {
@@ -458,16 +702,15 @@ fn run_control_paper(
     };
 
     let outcome = match prepared
-        .into_prepared()
         .run_blocking_with_hooks(mountainsea_trading::ShutdownConfig::default(), hooks)
     {
         Ok(outcome) => outcome,
         Err(error) => {
             let reason = error.to_string();
             let _ = control.record_worker_state(WorkerStateProjection {
-                run_id: claimed.run_id.clone(),
-                generation: claimed.generation,
-                spec_hash: claimed.spec_hash,
+                run_id: run_id.clone(),
+                generation,
+                spec_hash,
                 next_state: RunState::Failed,
                 detail: Some("Paper runtime execution returned error".into()),
                 failure_reason: Some(reason.clone()),
@@ -478,9 +721,9 @@ fn run_control_paper(
 
     let projection = match &outcome {
         mountainsea_trading::PaperRunOutcome::Stopped { report } => PaperOutcomeProjection {
-            run_id: claimed.run_id.clone(),
-            generation: claimed.generation,
-            spec_hash: claimed.spec_hash,
+            run_id: run_id.clone(),
+            generation,
+            spec_hash,
             final_state: RunState::Stopped,
             connected_data_clients: report.connected_data_clients.clone(),
             ready_instruments: report.ready_instruments.clone(),
@@ -492,9 +735,9 @@ fn run_control_paper(
             report,
             finalization_completed,
         } => PaperOutcomeProjection {
-            run_id: claimed.run_id.clone(),
-            generation: claimed.generation,
-            spec_hash: claimed.spec_hash,
+            run_id: run_id.clone(),
+            generation,
+            spec_hash,
             final_state: RunState::Failed,
             connected_data_clients: report.connected_data_clients.clone(),
             ready_instruments: report.ready_instruments.clone(),
@@ -506,9 +749,9 @@ fn run_control_paper(
         },
         mountainsea_trading::PaperRunOutcome::Failed { failure, report } => {
             PaperOutcomeProjection {
-                run_id: claimed.run_id.clone(),
-                generation: claimed.generation,
-                spec_hash: claimed.spec_hash,
+                run_id,
+                generation,
+                spec_hash,
                 final_state: RunState::Failed,
                 connected_data_clients: report.connected_data_clients.clone(),
                 ready_instruments: report.ready_instruments.clone(),
@@ -528,9 +771,11 @@ fn report_paper_outcome(
     match outcome {
         mountainsea_trading::PaperRunOutcome::Stopped { report } => {
             eprintln!(
-                "Paper runtime stopped cleanly: phase={:?} data_clients={:?} ready_instruments={:?} first_market_data={}",
+                "Trading runtime stopped cleanly: phase={:?} data_clients={:?} exec_clients={:?} reconciled={:?} ready_instruments={:?} first_market_data={}",
                 report.phase,
                 report.connected_data_clients,
+                report.connected_execution_clients,
+                report.reconciled_execution_clients,
                 report.ready_instruments,
                 report.first_market_data_observed
             );
@@ -576,11 +821,24 @@ mod tests {
             Ok(Command::PaperRun(PathBuf::from("run.toml")))
         );
         assert_eq!(
+            parse_args(args(&[
+                "venue-paper-run",
+                "testnet.toml",
+                "--secrets-file",
+                "secrets.toml"
+            ])),
+            Ok(Command::VenuePaperRun {
+                spec_path: PathBuf::from("testnet.toml"),
+                secrets_file: Some(PathBuf::from("secrets.toml")),
+            })
+        );
+        assert_eq!(
             parse_args(args(&["control-run", "--state-dir", "state"])),
             Ok(Command::ControlRun {
                 state_dir: PathBuf::from("state"),
                 run_id: None,
                 poll_ms: DEFAULT_POLL_MS,
+                secrets_file: None,
             })
         );
         assert_eq!(
@@ -591,12 +849,15 @@ mod tests {
                 "--run-id",
                 "paper-1",
                 "--poll-ms",
-                "100"
+                "100",
+                "--secrets-file",
+                "secrets.toml"
             ])),
             Ok(Command::ControlRun {
                 state_dir: PathBuf::from("state"),
                 run_id: Some("paper-1".into()),
                 poll_ms: 100,
+                secrets_file: Some(PathBuf::from("secrets.toml")),
             })
         );
     }
@@ -606,8 +867,11 @@ mod tests {
         assert!(parse_args(args(&["live", "run.toml"])).is_err());
         assert!(parse_args(args(&["paper-run"])).is_err());
         assert!(parse_args(args(&["paper-run", "run.toml", "extra"])).is_err());
+        assert!(parse_args(args(&["venue-paper-run"])).is_err());
+        assert!(parse_args(args(&["venue-paper-run", "run.toml", "--secrets-file"])).is_err());
         assert!(parse_args(args(&["control-run"])).is_err());
         assert!(parse_args(args(&["control-run", "--state-dir"])).is_err());
+        assert!(parse_args(args(&["control-run", "--state-dir", "s", "--secrets-file"])).is_err());
         assert!(
             parse_args(args(&[
                 "control-run",

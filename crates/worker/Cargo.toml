@@ -18,6 +18,10 @@ paper-live-node = [
   "binance-usdm-data",
   "mountainsea-trading/paper-live-node",
 ]
+binance-usdm-exec = [
+  "paper-live-node",
+  "mountainsea-trading/binance-usdm-exec",
+]
 backtest-engine = ["dep:mountainsea-control", "mountainsea-backtest/backtest-engine"]
 parquet-catalog = ["backtest-engine", "mountainsea-backtest/parquet-catalog"]
 

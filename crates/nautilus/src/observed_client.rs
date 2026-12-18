@@ -11,24 +11,44 @@ use std::{
 use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
-    clients::DataClient,
+    clients::{DataClient, ExecutionClient, ExecutionReportTask},
     clock::Clock,
-    factories::{ClientConfig, DataClientFactory},
-    messages::data::{
-        RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot, RequestCustomData,
-        RequestFundingRates, RequestInstrument, RequestInstruments,
-        RequestOptionChainReferencePrice, RequestQuotes, RequestTrades, SubscribeBars,
-        SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates,
-        SubscribeIndexPrices, SubscribeInstrument, SubscribeInstrumentClose,
-        SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
-        SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, UnsubscribeBars,
-        UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
-        UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
-        UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus, UnsubscribeInstruments,
-        UnsubscribeMarkPrices, UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
+    factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
+    messages::{
+        data::{
+            RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot,
+            RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
+            RequestOptionChainReferencePrice, RequestQuotes, RequestTrades, SubscribeBars,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates,
+            SubscribeIndexPrices, SubscribeInstrument, SubscribeInstrumentClose,
+            SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices,
+            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, UnsubscribeBars,
+            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
+            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
+            UnsubscribeInstrumentClose, UnsubscribeInstrumentStatus, UnsubscribeInstruments,
+            UnsubscribeMarkPrices, UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
+        },
+        execution::{
+            BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
+            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GeneratePositionStatusReports, ModifyOrder, QueryAccount, QueryOrder, SubmitOrder,
+            SubmitOrderList,
+        },
     },
 };
-use nautilus_model::identifiers::{ClientId, Venue};
+use nautilus_core::{Params, UnixNanos};
+use nautilus_model::{
+    accounts::AccountAny,
+    enums::{LiquiditySide, OmsType},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
+    },
+    instruments::InstrumentAny,
+    orders::OrderAny,
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    types::{AccountBalance, MarginBalance, Money, Price, Quantity},
+};
+use rust_decimal::Decimal;
 use tokio::sync::watch;
 
 /// Aggregate startup data-client connection outcome observed through MountainSea's `DataClient`
@@ -469,6 +489,606 @@ impl DataClient for ObservedDataClient {
     }
 }
 
+/// Aggregate startup execution-client connection outcome observed through MountainSea's
+/// `ExecutionClient` decorator without patching upstream Nautilus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExecutionConnectionOutcome {
+    #[default]
+    Pending,
+    Connected {
+        connected_client_ids: Vec<String>,
+    },
+    Failed {
+        failed_client_ids: Vec<String>,
+    },
+}
+
+/// Aggregate startup reconciliation outcome observed through MountainSea's `ExecutionClient`
+/// decorator (`generate_mass_status`) without patching upstream Nautilus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReconciliationOutcome {
+    #[default]
+    Pending,
+    Completed {
+        reconciled_client_ids: Vec<String>,
+    },
+    Failed {
+        failed_client_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug)]
+struct ExecObserverState {
+    expected_clients: BTreeSet<String>,
+    connected_clients: BTreeSet<String>,
+    failed_connection_clients: BTreeSet<String>,
+    reconciled_clients: BTreeSet<String>,
+    failed_reconciliation_clients: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+struct ExecObserverInner {
+    state: Mutex<ExecObserverState>,
+    conn_tx: watch::Sender<ExecutionConnectionOutcome>,
+    recon_tx: watch::Sender<ReconciliationOutcome>,
+}
+
+/// Shared observer linking decorated `ExecutionClient` instances to `PaperNodeCoordinator`.
+#[derive(Clone, Debug)]
+pub struct ExecutionLifecycleObserver {
+    inner: Arc<ExecObserverInner>,
+}
+
+impl ExecutionLifecycleObserver {
+    #[must_use]
+    pub fn new(expected_client_ids: impl IntoIterator<Item = String>) -> Self {
+        let expected_clients: BTreeSet<String> = expected_client_ids.into_iter().collect();
+        let (conn_tx, _conn_rx) = watch::channel(ExecutionConnectionOutcome::Pending);
+        let (recon_tx, _recon_rx) = watch::channel(ReconciliationOutcome::Pending);
+        Self {
+            inner: Arc::new(ExecObserverInner {
+                state: Mutex::new(ExecObserverState {
+                    expected_clients,
+                    connected_clients: BTreeSet::new(),
+                    failed_connection_clients: BTreeSet::new(),
+                    reconciled_clients: BTreeSet::new(),
+                    failed_reconciliation_clients: BTreeSet::new(),
+                }),
+                conn_tx,
+                recon_tx,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn connection_outcome(&self) -> ExecutionConnectionOutcome {
+        self.inner.conn_tx.borrow().clone()
+    }
+
+    #[must_use]
+    pub fn reconciliation_outcome(&self) -> ReconciliationOutcome {
+        self.inner.recon_tx.borrow().clone()
+    }
+
+    pub async fn wait_connection(&self) -> ExecutionConnectionOutcome {
+        let mut rx = self.inner.conn_tx.subscribe();
+        if let Ok(outcome) = rx
+            .wait_for(|outcome| !matches!(outcome, ExecutionConnectionOutcome::Pending))
+            .await
+        {
+            return outcome.clone();
+        }
+        self.connection_outcome()
+    }
+
+    pub async fn wait_reconciliation(&self) -> ReconciliationOutcome {
+        let mut rx = self.inner.recon_tx.subscribe();
+        if let Ok(outcome) = rx
+            .wait_for(|outcome| !matches!(outcome, ReconciliationOutcome::Pending))
+            .await
+        {
+            return outcome.clone();
+        }
+        self.reconciliation_outcome()
+    }
+
+    pub(crate) fn record_connected(&self, client_id: String) {
+        let next = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.failed_connection_clients.is_empty()
+                || !state.expected_clients.contains(&client_id)
+            {
+                return;
+            }
+            state.connected_clients.insert(client_id);
+            if !state.expected_clients.is_empty()
+                && state.connected_clients.len() == state.expected_clients.len()
+            {
+                Some(ExecutionConnectionOutcome::Connected {
+                    connected_client_ids: state.connected_clients.iter().cloned().collect(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(outcome) = next {
+            let _ = self.inner.conn_tx.send_replace(outcome);
+        }
+    }
+
+    pub(crate) fn record_connection_failed(&self, client_id: String) {
+        let outcome = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.connected_clients.remove(&client_id);
+            state.failed_connection_clients.insert(client_id);
+            ExecutionConnectionOutcome::Failed {
+                failed_client_ids: state.failed_connection_clients.iter().cloned().collect(),
+            }
+        };
+        let _ = self.inner.conn_tx.send_replace(outcome);
+    }
+
+    pub(crate) fn record_reconciled(&self, client_id: String) {
+        let next = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.failed_reconciliation_clients.is_empty()
+                || !state.expected_clients.contains(&client_id)
+            {
+                return;
+            }
+            state.reconciled_clients.insert(client_id);
+            if !state.expected_clients.is_empty()
+                && state.reconciled_clients.len() == state.expected_clients.len()
+            {
+                Some(ReconciliationOutcome::Completed {
+                    reconciled_client_ids: state.reconciled_clients.iter().cloned().collect(),
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(outcome) = next {
+            let _ = self.inner.recon_tx.send_replace(outcome);
+        }
+    }
+
+    pub(crate) fn record_reconciliation_failed(&self, client_id: String) {
+        let outcome = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reconciled_clients.remove(&client_id);
+            state.failed_reconciliation_clients.insert(client_id);
+            ReconciliationOutcome::Failed {
+                failed_client_ids: state
+                    .failed_reconciliation_clients
+                    .iter()
+                    .cloned()
+                    .collect(),
+            }
+        };
+        let _ = self.inner.recon_tx.send_replace(outcome);
+    }
+
+    pub(crate) fn record_aborted_if_pending(&self) {
+        let (conn_next, recon_next) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let conn_next = if matches!(
+                *self.inner.conn_tx.borrow(),
+                ExecutionConnectionOutcome::Pending
+            ) {
+                let remaining: Vec<String> = state
+                    .expected_clients
+                    .difference(&state.connected_clients)
+                    .cloned()
+                    .collect();
+                for id in &remaining {
+                    state.failed_connection_clients.insert(id.clone());
+                }
+                Some(ExecutionConnectionOutcome::Failed {
+                    failed_client_ids: state.failed_connection_clients.iter().cloned().collect(),
+                })
+            } else {
+                None
+            };
+            let recon_next = if matches!(
+                *self.inner.conn_tx.borrow(),
+                ExecutionConnectionOutcome::Connected { .. }
+            ) && matches!(
+                *self.inner.recon_tx.borrow(),
+                ReconciliationOutcome::Pending
+            ) {
+                let remaining: Vec<String> = state
+                    .expected_clients
+                    .difference(&state.reconciled_clients)
+                    .cloned()
+                    .collect();
+                for id in &remaining {
+                    state.failed_reconciliation_clients.insert(id.clone());
+                }
+                Some(ReconciliationOutcome::Failed {
+                    failed_client_ids: state
+                        .failed_reconciliation_clients
+                        .iter()
+                        .cloned()
+                        .collect(),
+                })
+            } else {
+                None
+            };
+            (conn_next, recon_next)
+        };
+        if let Some(outcome) = conn_next {
+            let _ = self.inner.conn_tx.send_replace(outcome);
+        }
+        if let Some(outcome) = recon_next {
+            let _ = self.inner.recon_tx.send_replace(outcome);
+        }
+    }
+}
+
+/// Wraps any Nautilus `ExecutionClientFactory` so the created `ExecutionClient` reports real
+/// `connect()` and startup `generate_mass_status()` reconciliation outcomes into an
+/// [`ExecutionLifecycleObserver`] without modifying upstream `nautilus_trader`.
+#[derive(Debug)]
+pub struct ObservedExecutionClientFactory {
+    inner: Box<dyn ExecutionClientFactory>,
+    observer: ExecutionLifecycleObserver,
+}
+
+impl ObservedExecutionClientFactory {
+    #[must_use]
+    pub fn wrap(
+        inner: Box<dyn ExecutionClientFactory>,
+        observer: ExecutionLifecycleObserver,
+    ) -> Self {
+        Self { inner, observer }
+    }
+}
+
+impl ExecutionClientFactory for ObservedExecutionClientFactory {
+    fn create(
+        &self,
+        trader_id: TraderId,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+        clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let inner = self.inner.create(trader_id, name, config, cache, clock)?;
+        Ok(Box::new(ObservedExecutionClient {
+            inner,
+            observer: self.observer.clone(),
+            connect_attempted: false,
+        }))
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn config_type(&self) -> &str {
+        self.inner.config_type()
+    }
+}
+
+struct ExecConnectCancelGuard<'a> {
+    observer: &'a ExecutionLifecycleObserver,
+    client_id: String,
+    completed: bool,
+}
+
+impl Drop for ExecConnectCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.observer
+                .record_connection_failed(self.client_id.clone());
+        }
+    }
+}
+
+struct ExecReconcileCancelGuard<'a> {
+    observer: &'a ExecutionLifecycleObserver,
+    client_id: String,
+    completed: bool,
+}
+
+impl Drop for ExecReconcileCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.observer
+                .record_reconciliation_failed(self.client_id.clone());
+        }
+    }
+}
+
+struct ObservedExecutionClient {
+    inner: Box<dyn ExecutionClient>,
+    observer: ExecutionLifecycleObserver,
+    connect_attempted: bool,
+}
+
+#[async_trait(?Send)]
+impl ExecutionClient for ObservedExecutionClient {
+    fn is_connected(&self) -> bool {
+        let connected = self.inner.is_connected();
+        if connected && self.connect_attempted {
+            self.observer
+                .record_connected(self.inner.client_id().to_string());
+        }
+        connected
+    }
+
+    fn client_id(&self) -> ClientId {
+        self.inner.client_id()
+    }
+
+    fn account_id(&self) -> AccountId {
+        self.inner.account_id()
+    }
+
+    fn venue(&self) -> Venue {
+        self.inner.venue()
+    }
+
+    fn oms_type(&self) -> OmsType {
+        self.inner.oms_type()
+    }
+
+    fn get_account(&self) -> Option<AccountAny> {
+        self.inner.get_account()
+    }
+
+    fn retain_unresolved_submissions(&self) -> bool {
+        self.inner.retain_unresolved_submissions()
+    }
+
+    fn position_reconciliation_tolerance(&self) -> Decimal {
+        self.inner.position_reconciliation_tolerance()
+    }
+
+    fn allows_reconciliation_overfill(&self, order: &OrderAny, report: &FillReport) -> bool {
+        self.inner.allows_reconciliation_overfill(order, report)
+    }
+
+    fn requires_authoritative_fills(&self) -> bool {
+        self.inner.requires_authoritative_fills()
+    }
+
+    fn handles_order_venue(&self, venue: Venue) -> bool {
+        self.inner.handles_order_venue(venue)
+    }
+
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        self.inner.provides_bulk_position_coverage(instrument_id)
+    }
+
+    fn settles_contract_expirations(&self) -> bool {
+        self.inner.settles_contract_expirations()
+    }
+
+    fn generate_account_state(
+        &self,
+        balances: Vec<AccountBalance>,
+        margins: Vec<MarginBalance>,
+        reported: bool,
+        ts_event: UnixNanos,
+        info: Option<Params>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .generate_account_state(balances, margins, reported, ts_event, info)
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        self.inner.start()
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        self.inner.stop()
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.connect_attempted = false;
+        self.inner.reset()
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.inner.dispose()
+    }
+
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        self.connect_attempted = true;
+        let client_id = self.inner.client_id().to_string();
+        let mut cancel_guard = ExecConnectCancelGuard {
+            observer: &self.observer,
+            client_id: client_id.clone(),
+            completed: false,
+        };
+        let result = self.inner.connect().await;
+        cancel_guard.completed = true;
+        match &result {
+            Ok(()) => {
+                if self.inner.is_connected() {
+                    self.observer.record_connected(client_id);
+                }
+            }
+            Err(_) => {
+                self.observer.record_connection_failed(client_id);
+            }
+        }
+        result
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.inner.disconnect().await
+    }
+
+    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.inner.submit_order(cmd)
+    }
+
+    fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        self.inner.submit_order_list(cmd)
+    }
+
+    fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.inner.modify_order(cmd)
+    }
+
+    fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
+        self.inner.batch_modify_orders(cmd)
+    }
+
+    fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        self.inner.cancel_order(cmd)
+    }
+
+    fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        self.inner.cancel_all_orders(cmd)
+    }
+
+    fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        self.inner.batch_cancel_orders(cmd)
+    }
+
+    fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
+        self.inner.query_account(cmd)
+    }
+
+    fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
+        self.inner.query_order(cmd)
+    }
+
+    fn generate_order_status_report_task(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
+        self.inner.generate_order_status_report_task(cmd)
+    }
+
+    async fn generate_order_status_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        self.inner.generate_order_status_report(cmd).await
+    }
+
+    fn generate_order_status_reports_task(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        self.inner.generate_order_status_reports_task(cmd)
+    }
+
+    async fn generate_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.inner.generate_order_status_reports(cmd).await
+    }
+
+    fn generate_fill_reports_task(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        self.inner.generate_fill_reports_task(cmd)
+    }
+
+    async fn generate_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        self.inner.generate_fill_reports(cmd).await
+    }
+
+    fn generate_position_status_reports_task(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        self.inner.generate_position_status_reports_task(cmd)
+    }
+
+    async fn generate_position_status_reports(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        self.inner.generate_position_status_reports(cmd).await
+    }
+
+    async fn generate_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        let client_id = self.inner.client_id().to_string();
+        let mut cancel_guard = ExecReconcileCancelGuard {
+            observer: &self.observer,
+            client_id: client_id.clone(),
+            completed: false,
+        };
+        let result = self.inner.generate_mass_status(lookback_mins).await;
+        cancel_guard.completed = true;
+        match &result {
+            Ok(Some(_)) => {
+                self.observer.record_reconciled(client_id);
+            }
+            Ok(None) | Err(_) => {
+                self.observer.record_reconciliation_failed(client_id);
+            }
+        }
+        result
+    }
+
+    fn register_external_order(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        strategy_id: StrategyId,
+        ts_init: UnixNanos,
+    ) {
+        self.inner.register_external_order(
+            client_order_id,
+            venue_order_id,
+            instrument_id,
+            strategy_id,
+            ts_init,
+        );
+    }
+
+    fn on_instrument(&mut self, instrument: InstrumentAny) {
+        self.inner.on_instrument(instrument);
+    }
+
+    fn calculate_commission(
+        &self,
+        instrument: &InstrumentAny,
+        last_qty: Quantity,
+        last_px: Price,
+        liquidity_side: LiquiditySide,
+    ) -> anyhow::Result<Option<Money>> {
+        self.inner
+            .calculate_commission(instrument, last_qty, last_px, liquidity_side)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +1137,50 @@ mod tests {
             observer.outcome(),
             DataConnectionOutcome::Failed {
                 failed_client_ids: vec!["binance-usdm-md".into()],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn execution_observer_tracks_connect_reconcile_and_cancel_guards() {
+        let observer = ExecutionLifecycleObserver::new(["binance-testnet-exec".to_owned()]);
+        assert_eq!(
+            observer.connection_outcome(),
+            ExecutionConnectionOutcome::Pending
+        );
+        assert_eq!(
+            observer.reconciliation_outcome(),
+            ReconciliationOutcome::Pending
+        );
+
+        observer.record_connected("binance-testnet-exec".into());
+        assert_eq!(
+            observer.wait_connection().await,
+            ExecutionConnectionOutcome::Connected {
+                connected_client_ids: vec!["binance-testnet-exec".into()],
+            }
+        );
+
+        observer.record_reconciled("binance-testnet-exec".into());
+        assert_eq!(
+            observer.wait_reconciliation().await,
+            ReconciliationOutcome::Completed {
+                reconciled_client_ids: vec!["binance-testnet-exec".into()],
+            }
+        );
+
+        let aborted = ExecutionLifecycleObserver::new(["binance-testnet-exec".to_owned()]);
+        {
+            let _guard = ExecConnectCancelGuard {
+                observer: &aborted,
+                client_id: "binance-testnet-exec".into(),
+                completed: false,
+            };
+        }
+        assert_eq!(
+            aborted.connection_outcome(),
+            ExecutionConnectionOutcome::Failed {
+                failed_client_ids: vec!["binance-testnet-exec".into()],
             }
         );
     }
