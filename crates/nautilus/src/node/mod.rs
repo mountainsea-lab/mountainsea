@@ -11,8 +11,8 @@ use crate::{
     BuilderError, BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient,
     DataConnectionObserver, DataTransportOptions, ExecutionLifecycleObserver,
     ObservedDataClientFactory, ObservedExecutionClientFactory, VenueExecutionCredentials,
-    build_binance_venue_execution_client, build_data_client_with_transport,
-    build_paper_execution_client,
+    build_binance_live_execution_client, build_binance_venue_execution_client,
+    build_data_client_with_transport, build_paper_execution_client,
 };
 
 enum BuiltExecutionClientKind {
@@ -261,6 +261,43 @@ pub fn build_venue_paper_clients_with_transport(
     })
 }
 
+/// Validates and builds static Binance USD-M **Mainnet Live** data + execution factories/configs
+/// without touching the network. Callers MUST pass the 4-layer Live safety gates first.
+pub fn build_live_clients_with_transport(
+    spec: &RunSpec,
+    credentials: &VenueExecutionCredentials,
+    transport: &DataTransportOptions,
+) -> Result<PaperClientBuild, BuilderError> {
+    if spec.trading_profile != TradingProfile::Live
+        || spec.execution.mode != ExecutionMode::Venue
+        || spec.execution.environment != Some(ExecutionEnvironment::Live)
+    {
+        return Err(BuilderError::Unsupported {
+            path: "trading_profile",
+            value: "Live Mainnet Venue trading profile required",
+        });
+    }
+    validate_common_trading_spec(spec)?;
+    let data_clients = spec
+        .data_clients
+        .iter()
+        .map(|client| build_data_client_with_transport(client, transport))
+        .collect::<Result<Vec<_>, _>>()?;
+    let instruments = spec
+        .data_clients
+        .iter()
+        .flat_map(|client| client.instruments.iter().cloned())
+        .collect::<Vec<_>>();
+    let execution_client =
+        build_binance_live_execution_client(&spec.execution, &instruments, credentials, transport)?;
+    Ok(PaperClientBuild {
+        spec: spec.clone(),
+        spec_hash: canonical_spec_hash(spec),
+        data_clients,
+        execution_client: BuiltExecutionClientKind::Venue(execution_client),
+    })
+}
+
 fn validate_common_trading_spec(spec: &RunSpec) -> Result<(), BuilderError> {
     let mut ids = HashSet::new();
     for id in spec
@@ -423,10 +460,13 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
             };
             venue_execution_client_ids.push(exec.client_id.clone());
             let observer = ExecutionLifecycleObserver::new(venue_execution_client_ids.clone());
-            let wrapped_factory = Box::new(ObservedExecutionClientFactory::wrap(
-                exec.factory,
-                observer.clone(),
-            ));
+            let mut wrapped_factory =
+                ObservedExecutionClientFactory::wrap(exec.factory, observer.clone());
+            if let Some((expected_oms_mode, probe)) = exec.position_mode_guard {
+                wrapped_factory =
+                    wrapped_factory.with_position_mode_guard(expected_oms_mode, probe);
+            }
+            let wrapped_factory = Box::new(wrapped_factory);
             builder = builder
                 .with_exec_engine_config(exec_engine_config)
                 .with_risk_engine_config(risk_engine_config)

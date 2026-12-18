@@ -43,6 +43,9 @@ fn capabilities_match_compiled_builders_without_claiming_live_execution_support(
     assert!(capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution));
     #[cfg(not(feature = "binance-usdm-exec"))]
     assert!(!capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution));
+    #[cfg(feature = "binance-usdm-live-exec")]
+    assert!(capabilities.contains(Capability::BinanceUsdmLiveExecution));
+    #[cfg(not(feature = "binance-usdm-live-exec"))]
     assert!(!capabilities.contains(Capability::BinanceUsdmLiveExecution));
     assert!(!capabilities.contains(Capability::BinanceVenueExecution));
 }
@@ -421,7 +424,8 @@ fn venue_execution_builder_enforces_feature_gate_demo_ws_default_redaction_and_l
         assert!(!demo_cfg.use_ws_trading);
     }
 
-    // Mainnet Live execution MUST always be rejected until M5.3 `binance-usdm-live-exec` exists.
+    // Mainnet Live execution MUST always be rejected by the Testnet/Demo builder even when
+    // `binance-usdm-live-exec` is compiled; Live must use `build_binance_live_execution_client`.
     testnet_exec.environment = Some(ExecutionEnvironment::Live);
     assert!(matches!(
         build_binance_venue_execution_client(&testnet_exec, &instruments, &credentials, &transport),
@@ -430,4 +434,82 @@ fn venue_execution_builder_enforces_feature_gate_demo_ws_default_redaction_and_l
             ..
         })
     ));
+
+    // Dedicated Live execution builder: gated by `binance-usdm-live-exec`, requires
+    // `ExecutionEnvironment::Live` + `live_approval_ref`, attaches position-mode guard, and
+    // redacts credentials & proxy secrets.
+    let mut live_exec = testnet_exec.clone();
+    live_exec.id = ClientId("binance-live-exec".into());
+    live_exec.account_binding = AccountBinding("live:btc-main".into());
+    live_exec.oms_mode = Some(ExecutionOmsMode::Netting);
+    live_exec.live_approval_ref = Some(mountainsea_core::ApprovalRef("apr-live-test".into()));
+
+    let live_result = crate::build_binance_live_execution_client(
+        &live_exec,
+        &instruments,
+        &credentials,
+        &transport,
+    );
+    #[cfg(not(feature = "binance-usdm-live-exec"))]
+    assert!(matches!(
+        live_result,
+        Err(BuilderError::FeatureUnavailable {
+            required_feature: "binance-usdm-live-exec",
+            ..
+        })
+    ));
+    #[cfg(feature = "binance-usdm-live-exec")]
+    {
+        let built = live_result.unwrap();
+        assert_eq!(built.environment, ExecutionEnvironment::Live);
+        assert!(built.position_mode_guard.is_some());
+        let cfg = built
+            .config
+            .as_any()
+            .downcast_ref::<nautilus_binance::config::BinanceExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(
+            cfg.environment,
+            nautilus_binance::common::enums::BinanceEnvironment::Live
+        );
+        assert_eq!(cfg.oms_type, Some(nautilus_model::enums::OmsType::Netting));
+        assert_eq!(
+            cfg.api_key.as_ref().map(|s| s.expose_secret()),
+            Some("EXEC_KEY_SENTINEL")
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("EXEC_KEY_SENTINEL"));
+        assert!(!dbg.contains("EXEC_SECRET_SENTINEL"));
+        assert!(!dbg.contains("PROXY_PASS_SENTINEL"));
+
+        // Rejects missing approval_ref and non-Live environments.
+        let mut no_ref = live_exec.clone();
+        no_ref.live_approval_ref = None;
+        assert!(matches!(
+            crate::build_binance_live_execution_client(
+                &no_ref,
+                &instruments,
+                &credentials,
+                &transport
+            ),
+            Err(BuilderError::Unsupported {
+                path: "live_approval_ref",
+                ..
+            })
+        ));
+        let mut wrong_env = live_exec.clone();
+        wrong_env.environment = Some(ExecutionEnvironment::Testnet);
+        assert!(matches!(
+            crate::build_binance_live_execution_client(
+                &wrong_env,
+                &instruments,
+                &credentials,
+                &transport
+            ),
+            Err(BuilderError::Unsupported {
+                path: "environment",
+                ..
+            })
+        ));
+    }
 }

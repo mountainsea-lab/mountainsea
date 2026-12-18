@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 #[cfg(feature = "binance-usdm-data")]
 use std::str::FromStr;
+#[cfg(feature = "binance-usdm-live-exec")]
+use std::sync::Arc;
 
 #[cfg(feature = "binance-usdm-data")]
 use mountainsea_core::is_canonical_binance_usdm_instrument;
@@ -62,6 +64,11 @@ pub struct BuiltVenueExecutionClient {
     pub environment: ExecutionEnvironment,
     pub factory: Box<dyn ExecutionClientFactory>,
     pub config: Box<dyn ClientConfig>,
+    #[cfg(feature = "paper-live-node")]
+    pub position_mode_guard: Option<(
+        mountainsea_core::ExecutionOmsMode,
+        crate::observed_client::PositionModeProbe,
+    )>,
 }
 
 /// Process-local, zeroizing carrier for venue API credentials passed directly into an execution
@@ -734,6 +741,8 @@ pub fn build_binance_venue_execution_client(
             environment,
             factory: Box::new(BinanceExecutionClientFactory::new()),
             config: Box::new(config),
+            #[cfg(feature = "paper-live-node")]
+            position_mode_guard: None,
         })
     }
 
@@ -741,5 +750,195 @@ pub fn build_binance_venue_execution_client(
     Err(BuilderError::FeatureUnavailable {
         capability: "Binance USD-M Testnet/Demo execution",
         required_feature: "binance-usdm-exec",
+    })
+}
+
+/// Constructs a Binance USD-M **Mainnet Live** execution client config, factory, and mandatory
+/// post-connect account position-mode alignment probe without touching the network.
+///
+/// Strictly separated from [`build_binance_venue_execution_client`] and compiled ONLY behind the
+/// opt-in `binance-usdm-live-exec` Cargo feature. Callers MUST enforce the 4-layer Live approval,
+/// arming, allowlist, and hard risk-ceiling gates before invoking this builder.
+#[allow(clippy::needless_return)]
+pub fn build_binance_live_execution_client(
+    spec: &ExecutionSpec,
+    instruments: &[DomainInstrumentId],
+    #[allow(unused_variables)] credentials: &VenueExecutionCredentials,
+    #[allow(unused_variables)] transport: &DataTransportOptions,
+) -> Result<BuiltVenueExecutionClient, BuilderError> {
+    if spec.id.0.trim().is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "id",
+            value: "client ID must not be empty",
+        });
+    }
+    if spec.mode != ExecutionMode::Venue {
+        return Err(BuilderError::Unsupported {
+            path: "mode",
+            value: "live execution builder requires ExecutionMode::Venue",
+        });
+    }
+    if spec.venue != Venue::Binance || spec.product != Product::UsdM {
+        return Err(BuilderError::Unsupported {
+            path: "venue/product",
+            value: "Binance USD-M live execution only",
+        });
+    }
+    if spec.environment != Some(ExecutionEnvironment::Live) {
+        return Err(BuilderError::Unsupported {
+            path: "environment",
+            value: "live execution builder requires ExecutionEnvironment::Live",
+        });
+    }
+    if spec.live_approval_ref.is_none() {
+        return Err(BuilderError::Unsupported {
+            path: "live_approval_ref",
+            value: "live execution requires an explicit live_approval_ref",
+        });
+    }
+    if instruments.is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "instruments",
+            value: "live execution requires at least one instrument",
+        });
+    }
+    if !compiled_capabilities().contains(Capability::BinanceUsdmLiveExecution) {
+        return Err(BuilderError::FeatureUnavailable {
+            capability: "Binance USD-M Live execution",
+            required_feature: "binance-usdm-live-exec",
+        });
+    }
+
+    #[cfg(feature = "binance-usdm-live-exec")]
+    {
+        let load_ids = instruments
+            .iter()
+            .map(|id| id.0.clone())
+            .collect::<Vec<_>>();
+        if load_ids
+            .iter()
+            .any(|instrument| !is_canonical_binance_usdm_instrument(instrument))
+        {
+            return Err(BuilderError::Unsupported {
+                path: "instruments",
+                value: "Binance USD-M requires canonical <BASE>USDT-PERP.BINANCE instrument IDs",
+            });
+        }
+        let mut raw_symbols = Vec::with_capacity(load_ids.len());
+        for value in &load_ids {
+            NautilusInstrumentId::from_str(value).map_err(|_| BuilderError::InvalidInstrument {
+                client_id: spec.id.0.clone(),
+            })?;
+            let symbol =
+                value
+                    .strip_suffix("-PERP.BINANCE")
+                    .ok_or(BuilderError::InvalidInstrument {
+                        client_id: spec.id.0.clone(),
+                    })?;
+            raw_symbols.push(symbol.to_owned());
+        }
+
+        let account_id =
+            map_account_binding_to_nautilus_id(&spec.account_binding, ExecutionEnvironment::Live)?;
+        let expected_oms_mode = spec.oms_mode.unwrap_or_default();
+        let oms_type = Some(match expected_oms_mode {
+            ExecutionOmsMode::Netting => OmsType::Netting,
+            ExecutionOmsMode::Hedging => OmsType::Hedging,
+        });
+        let futures_leverages = spec.default_leverage.map(|leverage| {
+            raw_symbols
+                .iter()
+                .map(|symbol| (symbol.clone(), leverage))
+                .collect::<HashMap<_, _>>()
+        });
+        let futures_margin_types = spec.margin_mode.map(|margin_mode| {
+            let binance_margin = match margin_mode {
+                ExecutionMarginMode::Cross => BinanceMarginType::Cross,
+                ExecutionMarginMode::Isolated => BinanceMarginType::Isolated,
+            };
+            raw_symbols
+                .iter()
+                .map(|symbol| (symbol.clone(), binance_margin))
+                .collect::<HashMap<_, _>>()
+        });
+        let proxy_url_string = transport.proxy_url().map(|proxy| proxy.expose().to_owned());
+
+        let config = BinanceExecutionClientConfig {
+            account_id,
+            product_type: BinanceProductType::UsdM,
+            environment: BinanceEnvironment::Live,
+            api_key: Some(SecretString::from(credentials.api_key().to_owned())),
+            api_secret: Some(SecretString::from(credentials.api_secret().to_owned())),
+            proxy_url: proxy_url_string.clone().map(SecretString::from),
+            use_ws_trading: spec.effective_use_ws_trading(),
+            instrument_provider: BinanceInstrumentProviderConfig {
+                load_all: false,
+                load_ids: Some(load_ids),
+                ..Default::default()
+            },
+            oms_type,
+            futures_leverages,
+            futures_margin_types,
+            treat_expired_as_canceled: true,
+            recv_window_ms: 5_000,
+            ..Default::default()
+        };
+        config
+            .validate()
+            .map_err(|_| BuilderError::InvalidAdapterConfig {
+                client_id: spec.id.0.clone(),
+                adapter: "binance live execution",
+            })?;
+
+        // Build a lazy post-connect hedge-mode verification probe (zero network I/O until connect).
+        let probe_key = Zeroizing::new(credentials.api_key().to_owned());
+        let probe_secret = Zeroizing::new(credentials.api_secret().to_owned());
+        let probe_proxy = proxy_url_string;
+        let position_mode_probe: crate::observed_client::PositionModeProbe = Arc::new(move || {
+            let key = probe_key.as_str().to_owned();
+            let secret = probe_secret.as_str().to_owned();
+            let proxy = probe_proxy.clone();
+            Box::pin(async move {
+                let clock = nautilus_core::time::get_atomic_clock_realtime();
+                let http_client =
+                    nautilus_binance::futures::http::client::BinanceFuturesHttpClient::new(
+                        BinanceProductType::UsdM,
+                        BinanceEnvironment::Live,
+                        clock,
+                        Some(key),
+                        Some(secret),
+                        None,
+                        Some(5_000),
+                        None,
+                        proxy,
+                        true,
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "failed to build read-only Binance Futures position-mode client"
+                        )
+                    })?;
+                let response = http_client.query_hedge_mode().await.map_err(|_| {
+                    anyhow::anyhow!(
+                        "Binance Futures position-mode query failed during Live startup"
+                    )
+                })?;
+                Ok(response.dual_side_position)
+            })
+        });
+
+        Ok(BuiltVenueExecutionClient {
+            client_id: spec.id.0.clone(),
+            environment: ExecutionEnvironment::Live,
+            factory: Box::new(BinanceExecutionClientFactory::new()),
+            config: Box::new(config),
+            position_mode_guard: Some((expected_oms_mode, position_mode_probe)),
+        })
+    }
+
+    #[cfg(not(feature = "binance-usdm-live-exec"))]
+    Err(BuilderError::FeatureUnavailable {
+        capability: "Binance USD-M Live execution",
+        required_feature: "binance-usdm-live-exec",
     })
 }

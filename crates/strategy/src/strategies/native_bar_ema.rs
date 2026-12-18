@@ -77,11 +77,11 @@ impl Strategy for NativeBarEmaSpec {
         if run.strategy != self.descriptor().reference
             || !matches!(
                 run.trading_profile,
-                TradingProfile::Backtest | TradingProfile::Paper
+                TradingProfile::Backtest | TradingProfile::Paper | TradingProfile::Live
             )
         {
             return Err(StrategyError::IncompatibleRun(
-                "native.bar-ema 1.0.0 supports Backtest and Paper runs only".into(),
+                "native.bar-ema 1.0.0 supports Backtest, Paper, and Live runs".into(),
             ));
         }
         let _ = NativeBarEmaParameters::parse_and_validate(&parameters)?;

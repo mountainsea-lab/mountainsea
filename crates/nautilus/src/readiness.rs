@@ -44,6 +44,7 @@ pub enum ReadinessFailure {
     NodeConstruction,
     DataConnection,
     ExecutionConnection,
+    PositionModeMismatch,
     Reconciliation,
     InstrumentAvailability,
     StrategyStartup,
@@ -590,6 +591,9 @@ impl PaperReadinessSink {
     pub(crate) fn record_execution_connection_outcome(&self, outcome: &ExecutionConnectionOutcome) {
         self.inner.update(|state| match outcome {
             ExecutionConnectionOutcome::Pending => {}
+            ExecutionConnectionOutcome::PositionModeMismatch { .. } => {
+                let _ = state.tracker.fail(ReadinessFailure::PositionModeMismatch);
+            }
             ExecutionConnectionOutcome::Failed { .. } => {
                 let _ = state.tracker.fail(ReadinessFailure::ExecutionConnection);
             }

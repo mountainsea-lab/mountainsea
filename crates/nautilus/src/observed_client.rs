@@ -4,11 +4,14 @@
 use std::{
     cell::RefCell,
     collections::BTreeSet,
+    future::Future,
+    pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
+use mountainsea_core::ExecutionOmsMode;
 use nautilus_common::{
     cache::CacheView,
     clients::{DataClient, ExecutionClient, ExecutionReportTask},
@@ -489,6 +492,39 @@ impl DataClient for ObservedDataClient {
     }
 }
 
+/// Error returned when a Binance Futures account's `dual_side_position` (Hedge vs One-way) does
+/// not match the configured [`ExecutionOmsMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Binance Futures account position mode mismatch: dual_side_position={actual_dual_side_position} conflicts with configured oms_mode={expected_oms_mode:?}"
+)]
+pub struct PositionModeMismatchError {
+    pub expected_oms_mode: ExecutionOmsMode,
+    pub actual_dual_side_position: bool,
+}
+
+/// Verifies strict alignment between MountainSea's configured [`ExecutionOmsMode`] and the
+/// venue account's `dual_side_position` setting (`Netting` => `false`, `Hedging` => `true`).
+pub const fn verify_binance_position_mode_alignment(
+    expected_oms_mode: ExecutionOmsMode,
+    actual_dual_side_position: bool,
+) -> Result<(), PositionModeMismatchError> {
+    let expected_hedge = matches!(expected_oms_mode, ExecutionOmsMode::Hedging);
+    if actual_dual_side_position == expected_hedge {
+        Ok(())
+    } else {
+        Err(PositionModeMismatchError {
+            expected_oms_mode,
+            actual_dual_side_position,
+        })
+    }
+}
+
+/// Async probe invoked immediately after `ExecutionClient::connect()` succeeds to verify the
+/// venue account's `dual_side_position` mode before allowing trader startup.
+pub type PositionModeProbe =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send>> + Send + Sync>;
+
 /// Aggregate startup execution-client connection outcome observed through MountainSea's
 /// `ExecutionClient` decorator without patching upstream Nautilus.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -497,6 +533,11 @@ pub enum ExecutionConnectionOutcome {
     Pending,
     Connected {
         connected_client_ids: Vec<String>,
+    },
+    PositionModeMismatch {
+        client_id: String,
+        expected_hedge_mode: bool,
+        actual_hedge_mode: bool,
     },
     Failed {
         failed_client_ids: Vec<String>,
@@ -636,6 +677,31 @@ impl ExecutionLifecycleObserver {
         let _ = self.inner.conn_tx.send_replace(outcome);
     }
 
+    pub(crate) fn record_position_mode_mismatch(
+        &self,
+        client_id: String,
+        expected_hedge_mode: bool,
+        actual_hedge_mode: bool,
+    ) {
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.connected_clients.remove(&client_id);
+            state.failed_connection_clients.insert(client_id.clone());
+        }
+        let _ = self
+            .inner
+            .conn_tx
+            .send_replace(ExecutionConnectionOutcome::PositionModeMismatch {
+                client_id,
+                expected_hedge_mode,
+                actual_hedge_mode,
+            });
+    }
+
     pub(crate) fn record_reconciled(&self, client_id: String) {
         let next = {
             let mut state = self
@@ -748,10 +814,23 @@ impl ExecutionLifecycleObserver {
 /// Wraps any Nautilus `ExecutionClientFactory` so the created `ExecutionClient` reports real
 /// `connect()` and startup `generate_mass_status()` reconciliation outcomes into an
 /// [`ExecutionLifecycleObserver`] without modifying upstream `nautilus_trader`.
-#[derive(Debug)]
 pub struct ObservedExecutionClientFactory {
     inner: Box<dyn ExecutionClientFactory>,
     observer: ExecutionLifecycleObserver,
+    position_mode_guard: Option<(ExecutionOmsMode, PositionModeProbe)>,
+}
+
+impl std::fmt::Debug for ObservedExecutionClientFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedExecutionClientFactory")
+            .field("inner", &self.inner)
+            .field("observer", &self.observer)
+            .field(
+                "position_mode_guard",
+                &self.position_mode_guard.as_ref().map(|(mode, _)| mode),
+            )
+            .finish()
+    }
 }
 
 impl ObservedExecutionClientFactory {
@@ -760,7 +839,23 @@ impl ObservedExecutionClientFactory {
         inner: Box<dyn ExecutionClientFactory>,
         observer: ExecutionLifecycleObserver,
     ) -> Self {
-        Self { inner, observer }
+        Self {
+            inner,
+            observer,
+            position_mode_guard: None,
+        }
+    }
+
+    /// Attaches a post-connect account position-mode alignment guard that aborts Live startup
+    /// before trader activation whenever `dual_side_position` conflicts with `expected_oms_mode`.
+    #[must_use]
+    pub fn with_position_mode_guard(
+        mut self,
+        expected_oms_mode: ExecutionOmsMode,
+        probe: PositionModeProbe,
+    ) -> Self {
+        self.position_mode_guard = Some((expected_oms_mode, probe));
+        self
     }
 }
 
@@ -778,6 +873,8 @@ impl ExecutionClientFactory for ObservedExecutionClientFactory {
             inner,
             observer: self.observer.clone(),
             connect_attempted: false,
+            position_mode_guard: self.position_mode_guard.clone(),
+            position_mode_verified: self.position_mode_guard.is_none(),
         }))
     }
 
@@ -824,13 +921,15 @@ struct ObservedExecutionClient {
     inner: Box<dyn ExecutionClient>,
     observer: ExecutionLifecycleObserver,
     connect_attempted: bool,
+    position_mode_guard: Option<(ExecutionOmsMode, PositionModeProbe)>,
+    position_mode_verified: bool,
 }
 
 #[async_trait(?Send)]
 impl ExecutionClient for ObservedExecutionClient {
     fn is_connected(&self) -> bool {
         let connected = self.inner.is_connected();
-        if connected && self.connect_attempted {
+        if connected && self.connect_attempted && self.position_mode_verified {
             self.observer
                 .record_connected(self.inner.client_id().to_string());
         }
@@ -916,6 +1015,7 @@ impl ExecutionClient for ObservedExecutionClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.connect_attempted = true;
+        self.position_mode_verified = self.position_mode_guard.is_none();
         let client_id = self.inner.client_id().to_string();
         let mut cancel_guard = ExecConnectCancelGuard {
             observer: &self.observer,
@@ -923,18 +1023,44 @@ impl ExecutionClient for ObservedExecutionClient {
             completed: false,
         };
         let result = self.inner.connect().await;
-        cancel_guard.completed = true;
-        match &result {
-            Ok(()) => {
-                if self.inner.is_connected() {
-                    self.observer.record_connected(client_id);
+        if result.is_err() {
+            cancel_guard.completed = true;
+            self.observer.record_connection_failed(client_id);
+            return result;
+        }
+        if let Some((expected_oms_mode, ref probe)) = self.position_mode_guard {
+            match (probe)().await {
+                Ok(actual_dual_side_position) => {
+                    if let Err(mismatch) = verify_binance_position_mode_alignment(
+                        expected_oms_mode,
+                        actual_dual_side_position,
+                    ) {
+                        cancel_guard.completed = true;
+                        self.observer.record_position_mode_mismatch(
+                            client_id,
+                            matches!(expected_oms_mode, ExecutionOmsMode::Hedging),
+                            actual_dual_side_position,
+                        );
+                        let _ = self.inner.disconnect().await;
+                        return Err(anyhow::anyhow!("{mismatch}"));
+                    }
+                    self.position_mode_verified = true;
+                }
+                Err(error) => {
+                    cancel_guard.completed = true;
+                    self.observer.record_connection_failed(client_id);
+                    let _ = self.inner.disconnect().await;
+                    return Err(anyhow::anyhow!(
+                        "failed to verify Binance Futures position mode alignment: {error}"
+                    ));
                 }
             }
-            Err(_) => {
-                self.observer.record_connection_failed(client_id);
-            }
         }
-        result
+        cancel_guard.completed = true;
+        if self.inner.is_connected() {
+            self.observer.record_connected(client_id);
+        }
+        Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {

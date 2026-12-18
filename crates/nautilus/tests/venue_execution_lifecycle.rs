@@ -11,10 +11,11 @@ use std::{
 };
 
 use async_trait::async_trait;
+use mountainsea_core::ExecutionOmsMode;
 use mountainsea_nautilus::{
     DataConnectionObserver, ExecutionLifecycleObserver, ObservedDataClientFactory,
     ObservedExecutionClientFactory, PaperNodeCoordinator, PaperPhase, PaperRunOutcome,
-    ReadinessFailure, ShutdownConfig, StrategyReadinessReporter,
+    PositionModeProbe, ReadinessFailure, ShutdownConfig, StrategyReadinessReporter,
 };
 use nautilus_common::{
     actor::DataActor,
@@ -52,6 +53,9 @@ enum ExecFault {
     None,
     ConnectError,
     ReconcileError,
+    PositionModeMismatch,
+    PositionModeProbeError,
+    PositionModeAligned,
 }
 
 #[derive(Debug)]
@@ -59,6 +63,8 @@ struct FixtureState {
     fault: ExecFault,
     data_sender: OnceLock<EventSender<DataEvent>>,
     strategy_started_notify: tokio::sync::Notify,
+    strategy_started_count: AtomicUsize,
+    disconnect_calls: AtomicUsize,
     mass_status_calls: AtomicUsize,
 }
 
@@ -68,6 +74,8 @@ impl FixtureState {
             fault,
             data_sender: OnceLock::new(),
             strategy_started_notify: tokio::sync::Notify::new(),
+            strategy_started_count: AtomicUsize::new(0),
+            disconnect_calls: AtomicUsize::new(0),
             mass_status_calls: AtomicUsize::new(0),
         }
     }
@@ -149,6 +157,7 @@ impl DataClient for FixtureDataClient {
         Ok(())
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.state.disconnect_calls.fetch_add(1, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -240,6 +249,7 @@ impl ExecutionClient for FixtureExecClient {
         Ok(())
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.state.disconnect_calls.fetch_add(1, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -274,6 +284,9 @@ nautilus_strategy!(VenueLifecycleStrategy);
 
 impl DataActor for VenueLifecycleStrategy {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        self.state
+            .strategy_started_count
+            .fetch_add(1, Ordering::SeqCst);
         self.subscribe_instrument(self.instrument_id, Some(self.data_client_id), None);
         self.subscribe_quotes(self.instrument_id, Some(self.data_client_id), None);
         self.reporter.on_strategy_started();
@@ -298,6 +311,34 @@ async fn run_venue_fixture(fault: ExecFault) -> (PaperRunOutcome, Arc<FixtureSta
 
     let data_observer = DataConnectionObserver::new([data_client_name.clone()]);
     let exec_observer = ExecutionLifecycleObserver::new([exec_client_name.clone()]);
+    let base_exec_factory = ObservedExecutionClientFactory::wrap(
+        Box::new(FixtureExecFactory {
+            state: Arc::clone(&state),
+        }),
+        exec_observer.clone(),
+    );
+    let exec_factory = match fault {
+        ExecFault::PositionModeMismatch => {
+            let probe: PositionModeProbe = Arc::new(|| Box::pin(async { Ok(true) }));
+            base_exec_factory.with_position_mode_guard(ExecutionOmsMode::Netting, probe)
+        }
+        ExecFault::PositionModeProbeError => {
+            let probe: PositionModeProbe = Arc::new(|| {
+                Box::pin(async {
+                    Err(anyhow::anyhow!(
+                        "simulated Binance positionSide/dual API failure"
+                    ))
+                })
+            });
+            base_exec_factory.with_position_mode_guard(ExecutionOmsMode::Netting, probe)
+        }
+        ExecFault::PositionModeAligned => {
+            let probe: PositionModeProbe = Arc::new(|| Box::pin(async { Ok(false) }));
+            base_exec_factory.with_position_mode_guard(ExecutionOmsMode::Netting, probe)
+        }
+        _ => base_exec_factory,
+    };
+
     let builder = LiveNode::builder(TraderId::from("MOUNTAINSEA-VENUE-TEST"), Environment::Live)
         .unwrap()
         .with_reconciliation(true)
@@ -318,12 +359,7 @@ async fn run_venue_fixture(fault: ExecFault) -> (PaperRunOutcome, Arc<FixtureSta
         .unwrap()
         .add_exec_client(
             Some(exec_client_name.clone()),
-            Box::new(ObservedExecutionClientFactory::wrap(
-                Box::new(FixtureExecFactory {
-                    state: Arc::clone(&state),
-                }),
-                exec_observer.clone(),
-            )),
+            Box::new(exec_factory),
             Box::new(DummyConfig),
         )
         .unwrap();
@@ -363,7 +399,7 @@ async fn run_venue_fixture(fault: ExecFault) -> (PaperRunOutcome, Arc<FixtureSta
     let state_for_driver = Arc::clone(&state);
 
     let driver = async move {
-        if matches!(fault, ExecFault::None) {
+        if matches!(fault, ExecFault::None | ExecFault::PositionModeAligned) {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 state_for_driver.strategy_started_notify.notified(),
@@ -458,4 +494,74 @@ async fn venue_execution_reconciliation_failure_aborts_startup_with_reconciliati
         "expected Reconciliation failure, got {outcome:?}"
     );
     assert_eq!(state.mass_status_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_position_mode_mismatch_aborts_startup_before_strategy_starts_and_disconnects() {
+    let _serial = LIVE_NODE_SERIAL.lock().await;
+    let (outcome, state) = run_venue_fixture(ExecFault::PositionModeMismatch).await;
+    assert!(
+        matches!(
+            outcome,
+            PaperRunOutcome::Failed {
+                failure: ReadinessFailure::PositionModeMismatch,
+                ..
+            }
+        ),
+        "expected PositionModeMismatch failure, got {outcome:?}"
+    );
+    assert_eq!(
+        state.strategy_started_count.load(Ordering::SeqCst),
+        0,
+        "strategy must NEVER start when account position mode mismatches"
+    );
+    assert_eq!(
+        state.mass_status_calls.load(Ordering::SeqCst),
+        0,
+        "reconciliation must not proceed after position-mode mismatch abort"
+    );
+    assert!(
+        state.disconnect_calls.load(Ordering::SeqCst) >= 1,
+        "execution client must disconnect immediately on position-mode mismatch"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_position_mode_probe_error_aborts_startup_with_execution_connection_failure() {
+    let _serial = LIVE_NODE_SERIAL.lock().await;
+    let (outcome, state) = run_venue_fixture(ExecFault::PositionModeProbeError).await;
+    assert!(
+        matches!(
+            outcome,
+            PaperRunOutcome::Failed {
+                failure: ReadinessFailure::ExecutionConnection,
+                ..
+            }
+        ),
+        "expected ExecutionConnection failure on probe error, got {outcome:?}"
+    );
+    assert_eq!(state.strategy_started_count.load(Ordering::SeqCst), 0);
+    assert!(state.disconnect_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_position_mode_aligned_reconciles_and_supports_idempotent_second_generation_restart() {
+    let _serial = LIVE_NODE_SERIAL.lock().await;
+    for generation in 1..=2 {
+        let (outcome, state) = run_venue_fixture(ExecFault::PositionModeAligned).await;
+        assert!(
+            matches!(outcome, PaperRunOutcome::Stopped { .. }),
+            "generation {generation} expected clean Stopped outcome, got {outcome:?}"
+        );
+        assert_eq!(state.strategy_started_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.mass_status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcome.report().connected_execution_clients,
+            ["fixture-exec"]
+        );
+        assert_eq!(
+            outcome.report().reconciled_execution_clients,
+            ["fixture-exec"]
+        );
+    }
 }

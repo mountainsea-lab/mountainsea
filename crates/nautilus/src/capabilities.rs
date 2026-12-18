@@ -92,6 +92,20 @@ pub fn compiled_capabilities() -> CapabilitySet {
         entries
     };
 
+    #[cfg(feature = "binance-usdm-live-exec")]
+    let entries = {
+        let mut entries = entries;
+        entries.push(CapabilityInfo {
+            capability: Capability::BinanceUsdmLiveExecution,
+            venue: Some(Venue::Binance),
+            product: Some(Product::UsdM),
+            data_environment: Some(DataEnvironment::Live),
+            execution_mode: Some(ExecutionMode::Venue),
+            required_feature: Some("binance-usdm-live-exec"),
+        });
+        entries
+    };
+
     #[cfg(feature = "backtest-engine")]
     let entries = {
         let mut entries = entries;

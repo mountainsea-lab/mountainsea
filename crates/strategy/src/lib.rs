@@ -140,10 +140,13 @@ impl Strategy for SmokeExecTester {
 
     fn configure(&mut self, run: &RunSpec, parameters: Value) -> Result<(), StrategyError> {
         if run.strategy != Strategy::descriptor(self).reference
-            || run.trading_profile != TradingProfile::Paper
+            || !matches!(
+                run.trading_profile,
+                TradingProfile::Paper | TradingProfile::Live
+            )
         {
             return Err(StrategyError::IncompatibleRun(
-                "smoke.exec-tester 1.0.0 requires a matching Paper run".into(),
+                "smoke.exec-tester 1.0.0 requires a matching Paper or Live trading run".into(),
             ));
         }
         self.validate_parameters(&parameters)?;
@@ -379,11 +382,11 @@ impl Strategy for EmaCrossStrategy {
         if run.strategy != Strategy::descriptor(self).reference
             || !matches!(
                 run.trading_profile,
-                TradingProfile::Backtest | TradingProfile::Paper
+                TradingProfile::Backtest | TradingProfile::Paper | TradingProfile::Live
             )
         {
             return Err(StrategyError::IncompatibleRun(
-                "trend.ema-cross 1.0.0 supports Backtest and Paper runs only".into(),
+                "trend.ema-cross 1.0.0 supports Backtest, Paper, and Live runs".into(),
             ));
         }
         let validated = EmaCrossParameters::parse_and_validate(&parameters)?;

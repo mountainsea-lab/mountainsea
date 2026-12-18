@@ -418,7 +418,7 @@ pub struct ApprovalRef(pub String);
 pub struct ClientId(pub String);
 
 /// Logical account mapping used by execution setup; it must not contain account credentials.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AccountBinding(pub String);
 
 /// Provider's canonical instrument identifier, kept independent from client and account IDs.
