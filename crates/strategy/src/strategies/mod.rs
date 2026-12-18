@@ -9,13 +9,20 @@
 //!    and its concrete Nautilus constructor in [`register_native_strategy`].
 
 pub mod native_bar_ema;
+pub mod native_ewo_lambo;
 
 pub use native_bar_ema::{
     NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION, NativeBarEmaParameters, NativeBarEmaSpec,
 };
+pub use native_ewo_lambo::{
+    EwoLamboParameters, EwoLamboPreset, NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION,
+    NativeEwoLamboSpec,
+};
 
 #[cfg(feature = "nautilus")]
 pub use native_bar_ema::NativeBarEmaStrategy;
+#[cfg(feature = "nautilus")]
+pub use native_ewo_lambo::NativeEwoLamboStrategy;
 
 use serde_json::Value;
 
@@ -28,7 +35,11 @@ use crate::native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
 /// custom strategy under [`crate::strategies`].
 #[must_use]
 pub fn is_native_strategy(key: &str, version: &str) -> bool {
-    matches!((key, version), (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION))
+    matches!(
+        (key, version),
+        (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION)
+            | (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION)
+    )
 }
 
 /// Resolves the zero-Nautilus metadata/validation wrapper for a native custom strategy.
@@ -38,6 +49,9 @@ pub fn static_native_strategy(
 ) -> Result<Box<dyn Strategy>, StrategyError> {
     match (key, version) {
         (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION) => Ok(Box::<NativeBarEmaSpec>::default()),
+        (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION) => {
+            Ok(Box::<NativeEwoLamboSpec>::default())
+        }
         _ => Err(StrategyError::IncompatibleRun(
             "native strategy key or version is not statically registered".into(),
         )),
@@ -69,6 +83,13 @@ pub fn register_native_strategy<R: NativeStrategyRegistrar>(
     match (key, version) {
         (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION) => {
             let strategy = NativeBarEmaStrategy::from_launch_context(ctx)?;
+            registrar
+                .register_strategy(strategy)
+                .map_err(|err| StrategyError::IncompatibleRun(err.to_string()))?;
+            Ok(true)
+        }
+        (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION) => {
+            let strategy = NativeEwoLamboStrategy::from_launch_context(ctx)?;
             registrar
                 .register_strategy(strategy)
                 .map_err(|err| StrategyError::IncompatibleRun(err.to_string()))?;

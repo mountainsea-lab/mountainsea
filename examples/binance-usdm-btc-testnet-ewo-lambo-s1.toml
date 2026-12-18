@@ -1,0 +1,74 @@
+# Example Binance USD-M Futures Testnet / Demo run specification for `native.ewo-lambo@1.0.0`
+# using the `ls_atr` preset (`s1.py` / `ls`).
+#
+# - Zero credentials live in this file; `credential_ref` is resolved in-process via
+#   `ScopedFileSecretProvider` (see `ops/binance-testnet-secrets.example`).
+# - Switch `environment = "testnet"` -> `"demo"` (on both data and execution) to target Binance
+#   Demo Trading (`demo-fapi.binance.com`).
+# - Internal `5m -> 4h` bar aggregation is enabled so only `bars:5m` is subscribed on the wire;
+#   on startup, the strategy requests `startup_bars = 288` historical 5m bars via `request_bars`
+#   so indicators warm up immediately instead of waiting 24 hours.
+# - Short leg is disabled by default (`short.enabled = false` + `allowed_sides = "long_only"`).
+#   To test shorting, set BOTH `short.enabled = true` and `allowed_sides = "both"`.
+
+schema_version = 1
+run_id = "example-btc-testnet-ewo-lambo-s1"
+trading_profile = "paper"
+
+[strategy]
+key = "native.ewo-lambo"
+version = "1.0.0"
+
+[strategy.parameters]
+preset = "ls_atr"
+base_timeframe = "5m"
+higher_timeframe = "4h"
+use_internal_bar_aggregation = true
+startup_bars = 288
+request_history_on_start = true
+max_open_trades = 4
+close_on_stop = false
+
+[strategy.parameters.short]
+enabled = false
+
+[strategy.parameters.sizing]
+fixed_order_notional_usdt = "200.00"
+
+[[clients.data]]
+id = "binance-testnet-md"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+market_data_profile = "public_stream"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "bars:5m"]
+
+[clients.execution]
+id = "binance-testnet-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+account_binding = "testnet:btc-sim"
+credential_ref = "secret:binance:testnet:btc-sim"
+oms_mode = "netting"
+margin_mode = "cross"
+default_leverage = 5
+on_stop_policy = "cancel_open_orders"
+
+[clients.execution.reconciliation]
+enabled = true
+lookback_mins = 60
+open_check_interval_secs = 10
+position_check_interval_secs = 30
+
+[risk]
+profile = "paper-conservative"
+
+[risk.limits]
+max_order_notional_usdt = "500.00"
+max_position_notional_usdt = "1000.00"
+max_daily_loss_usdt = "100.00"
+max_orders_per_minute = 20
+allowed_sides = "long_only"

@@ -1342,6 +1342,187 @@ mod tests {
     }
 
     #[test]
+    fn native_ewo_lambo_strategy_backtest_runs_ls_atr_and_ls_dca_deterministically() {
+        let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let bar_type = to_nautilus_bar_type(id, mountainsea_core::BarInterval::Minute5);
+        let base_ts: u64 = 1_735_689_600_000_000_000;
+        let step_ns: u64 = 5 * 60_000_000_000;
+
+        let make_bar = |idx: u64, o: f64, h: f64, l: f64, c: f64| -> Bar {
+            let ts = UnixNanos::from(base_ts + idx * step_ns);
+            Bar::new(
+                bar_type,
+                Price::from(format!("{o:.2}").as_str()),
+                Price::from(format!("{h:.2}").as_str()),
+                Price::from(format!("{l:.2}").as_str()),
+                Price::from(format!("{c:.2}").as_str()),
+                Quantity::from("15.000"),
+                ts,
+                ts,
+            )
+        };
+
+        // 1) LsAtr (s1) scenario: stable warmup -> bearish dip -> bullish confirm -> rally -> pullback
+        let mut s1_bars = Vec::new();
+        for i in 0..14_u64 {
+            let mid = 50_000.0 + if i % 2 == 0 { 200.0 } else { -200.0 };
+            s1_bars.push(make_bar(i, mid - 100.0, mid + 300.0, mid - 300.0, mid));
+        }
+        s1_bars.push(make_bar(14, 50_000.0, 50_000.0, 47_500.0, 47_750.0));
+        s1_bars.push(make_bar(15, 47_750.0, 47_900.0, 46_000.0, 46_250.0));
+        s1_bars.push(make_bar(16, 47_000.0, 49_750.0, 46_900.0, 49_500.0)); // bullish confirm -> EnterLong
+        for (idx, close) in [
+            (17_u64, 51_000.0),
+            (18, 52_500.0),
+            (19, 54_250.0),
+            (20, 56_000.0),
+            (21, 58_000.0),
+        ] {
+            s1_bars.push(make_bar(
+                idx,
+                close - 1_000.0,
+                close + 250.0,
+                close - 1_100.0,
+                close,
+            ));
+        }
+        s1_bars.push(make_bar(22, 57_800.0, 57_800.0, 51_000.0, 51_500.0)); // trailing stop hit -> ExitLong
+        s1_bars.push(make_bar(23, 51_500.0, 51_700.0, 51_300.0, 51_600.0));
+
+        let mut s1_spec = sample_spec();
+        s1_spec.run_id = RunId("unit-bt-native-ewo-lambo-s1".into());
+        s1_spec.strategy = StrategyRef {
+            key: mountainsea_strategy::NATIVE_EWO_LAMBO_KEY.into(),
+            version: mountainsea_strategy::NATIVE_EWO_LAMBO_VERSION.into(),
+        };
+        s1_spec.strategy_parameters = json!({
+            "preset": "ls_atr",
+            "base_timeframe": "5m",
+            "higher_timeframe": "15m",
+            "use_internal_bar_aggregation": true,
+            "startup_bars": 12,
+            "entry": {
+                "fast_ewo": 3,
+                "slow_ewo": 6,
+                "atr_period": 4,
+                "atr_mean_period": 4,
+                "ema_lambo_period": 5,
+                "ma_buy_period": 4,
+                "ma_sell_period": 6,
+                "confirm_sma_period": 4,
+                "rsi_fast_period": 3,
+                "rsi_mid_period": 4,
+                "rsi_slow_period": 5,
+                "signal_window_bars": 6,
+                "lambo2_ema_factor": 0.5,
+                "atr_mean_min": 0.001,
+                "atr_mean_max": 0.50
+            },
+            "sizing": {
+                "fixed_order_notional_usdt": "1000.00"
+            }
+        });
+        s1_spec.data = BacktestDataSourceSpec {
+            format: BacktestDataFormat::BarCsv,
+            path: "synthetic-5m-s1.csv".into(),
+            bar_interval: Some(mountainsea_core::BarInterval::Minute5),
+            data_types: Vec::new(),
+            chunk_size: None,
+            extra_instruments: Vec::new(),
+        };
+
+        let s1_first = run_backtest_with_bars(&s1_spec, s1_bars.clone()).unwrap();
+        let s1_second = run_backtest_with_bars(&s1_spec, s1_bars).unwrap();
+        assert_eq!(s1_first.bars_processed, 24);
+        assert_eq!(s1_first.risk_denials, 0);
+        assert_eq!(s1_first.fills_observed, 2);
+        assert_eq!(
+            s1_first.filled_sides,
+            vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
+        );
+        assert_eq!(s1_first.fills, s1_second.fills);
+        assert_eq!(
+            s1_first.canonical_result_digest,
+            s1_second.canonical_result_digest
+        );
+        assert!(!s1_first.equity_points.is_empty());
+
+        // 2) LsDca (s2) scenario: warmup -> dip entry -> deeper dip + rebound DCA #1 -> rally exit
+        let mut s2_bars = Vec::new();
+        for i in 0..14_u64 {
+            let mid = 50_000.0 + if i % 2 == 0 { 150.0 } else { -150.0 };
+            s2_bars.push(make_bar(i, mid, mid + 250.0, mid - 250.0, mid));
+        }
+        s2_bars.push(make_bar(14, 50_000.0, 50_000.0, 48_250.0, 48_400.0)); // immediate EnterLong (~48,400)
+        s2_bars.push(make_bar(15, 48_400.0, 48_400.0, 47_100.0, 47_200.0)); // fall (-2.48%, no rebound)
+        s2_bars.push(make_bar(16, 47_200.0, 47_500.0, 47_150.0, 47_450.0)); // rebound close (-1.96% <= -1.8%) -> DCA #1 Buy
+        s2_bars.push(make_bar(17, 47_450.0, 49_200.0, 47_400.0, 49_100.0)); // rally (+2.8% > +1.2% fixed trail)
+        s2_bars.push(make_bar(18, 49_100.0, 49_100.0, 48_800.0, 48_900.0)); // pullback hits 0.1% fixed trail -> ExitLong
+        s2_bars.push(make_bar(19, 48_900.0, 49_000.0, 48_850.0, 48_950.0));
+
+        let mut s2_spec = s1_spec.clone();
+        s2_spec.run_id = RunId("unit-bt-native-ewo-lambo-s2".into());
+        s2_spec.strategy_parameters = json!({
+            "preset": "ls_dca",
+            "base_timeframe": "5m",
+            "higher_timeframe": "15m",
+            "use_internal_bar_aggregation": true,
+            "startup_bars": 12,
+            "entry": {
+                "fast_ewo": 3,
+                "slow_ewo": 6,
+                "atr_period": 4,
+                "atr_mean_period": 4,
+                "ema_lambo_period": 5,
+                "ma_buy_period": 4,
+                "ma_sell_period": 6,
+                "confirm_sma_period": 4,
+                "rsi_fast_period": 3,
+                "rsi_mid_period": 4,
+                "rsi_slow_period": 5
+            },
+            "signal_exit": {
+                "enabled": true,
+                "hma_period": 6
+            },
+            "sizing": {
+                "fixed_order_notional_usdt": "500.00"
+            }
+        });
+
+        let s2_first = run_backtest_with_bars(&s2_spec, s2_bars.clone()).unwrap();
+        let s2_second = run_backtest_with_bars(&s2_spec, s2_bars.clone()).unwrap();
+        assert_eq!(s2_first.bars_processed, 20);
+        assert_eq!(s2_first.risk_denials, 0);
+        assert_eq!(
+            s2_first.filled_sides,
+            vec![
+                DomainOrderSide::Buy,
+                DomainOrderSide::Buy,
+                DomainOrderSide::Sell
+            ]
+        );
+        assert_eq!(s2_first.fills, s2_second.fills);
+        assert_eq!(
+            s2_first.canonical_result_digest,
+            s2_second.canonical_result_digest
+        );
+        // Combined position exit quantity must equal initial entry + DCA #1 quantity.
+        let q0: f64 = s2_first.fills[0].quantity.parse().unwrap();
+        let q1: f64 = s2_first.fills[1].quantity.parse().unwrap();
+        let q_exit: f64 = s2_first.fills[2].quantity.parse().unwrap();
+        assert!((q0 + q1 - q_exit).abs() < 1e-6);
+
+        // 3) Fail-closed when backtest bar_interval mismatches base_timeframe.
+        let mut wrong_tf_spec = s1_spec;
+        wrong_tf_spec.data.bar_interval = Some(mountainsea_core::BarInterval::Minute1);
+        assert!(matches!(
+            run_backtest_with_bars(&wrong_tf_spec, s2_bars),
+            Err(BacktestEngineError::InvalidStrategy(_))
+        ));
+    }
+
+    #[test]
     fn simulation_slippage_latency_leverage_and_equity_extraction_work_deterministically() {
         let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
         let quotes = synthetic_quotes(id);
