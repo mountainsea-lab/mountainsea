@@ -1,6 +1,6 @@
 # M5 开发任务规划：交易所执行客户端（模拟盘 / 正式盘）与控制面生产化
 
-> 状态：M5.1 已完成并验证通过；下一步推进 M5.2（按已确认顺序 `M5.1 -> M5.2 -> M5.4 -> M5.3 -> M5.5`；严禁未经明确批准直接启用正式盘真实资金下单）。
+> 状态：M5.1 / M5.2（离线验收完成，实网手册就绪）/ M5.4 / M5.3（离线实现、四重安全门禁测试与人工上线手册完成，严禁自动实盘下单）均已落地；下一步推进 M5.5（隔离部署模板与 Linux 宿主签收）。
 > 创建日期：2026-12-18
 > 前置基线：M1–M4（M4.1 → M4.5）已全部完成并推送至 `origin/dev`（`382abd6`）；`../nautilus_trader` 锁定 `09036241d0c2bd98b4d24fa779945d01394769ec`（v0.70.0，零改动）。
 > 架构与历史基线：[trading-platform-architecture.md](trading-platform-architecture.md)、[config-driven-client-builders.md](data-execution-clients/config-driven-client-builders.md)、[config-driven-client-builders-implementation-plan.md](data-execution-clients/config-driven-client-builders-implementation-plan.md)（承接原 TASK8）。
@@ -177,9 +177,9 @@ flowchart LR
   - 故障注入测试套件：模拟断线重连、未知下单结果（依赖 `inflight_check` + `reconciliation` 查单而非盲目重试）、部分成交、停机 `cancel_open_orders` / `keep_positions` 策略。
 
 **验收标准**：
-- [ ] 离线安全负向全覆盖测试：未编译 `binance-usdm-live-exec`、缺审批、过期审批、`spec_hash` 变更、未设 `ARMED`、账户/标的越权、缺风控限额或超部署上限、使用非 `live` scope 凭证、持仓模式不匹配——全部在连接/下单前 100% 拒绝并留痕审计；
-- [ ] 离线故障注入测试：覆盖断线重连、在途单超时对账、停机策略与幂等重启；
-- [ ] 正式盘人工上线清单（Runbook）就绪；**未获用户独立书面授权前，不执行任何 Mainnet 下单**。
+- [x] 离线安全负向全覆盖测试（`crates/worker/tests/live_safety_gates.rs`、`crates/trading/src/live_gates.rs`、`crates/control` SQLite migration `0002_live_approvals_v1.sql`、`crates/cli/tests/cli_control.rs`）：覆盖未编译 `binance-usdm-live-exec`、缺审批、过期审批、`spec_hash` 变更、未设 `MOUNTAINSEA_LIVE_EXECUTION_ARMED=true`、账户/标的越权、缺风控限额或超部署上限、使用非 `live` scope 凭证、普通 `control-run` 不误领 Live 任务、持仓模式不匹配——全部在连接/下单前 100% 拒绝、零密钥回显并留痕审计；
+- [x] 离线故障注入测试（`crates/nautilus/tests/venue_execution_lifecycle.rs`）：真实 `LiveNode` 覆盖持仓模式错配立刻断连并在策略启动前以 `ReadinessFailure::PositionModeMismatch` 中止、持仓模式探针失败以 `ExecutionConnection` 中止、连接/对账失败中止、对齐后启动对账与多代幂等重启；
+- [x] 正式盘人工上线清单（[M5.3 Binance USDⓈ-M 正式盘人工上线与应急操作手册](data-execution-clients/binance-live-launch-runbook.md)）与零密钥策略白名单模板（`ops/binance-live-policy.example.json`）就绪；**未获用户独立书面授权前，不执行任何 Mainnet 下单**。
 
 ---
 
@@ -235,7 +235,7 @@ flowchart LR
 | **M5.1** | 多环境执行领域模型（Sandbox / Testnet / Demo / Live）+ 静态矩阵校验 + 受控只读映射文件 `SecretProvider` | M4.5 | 零联网、零下单 | ✅ 已完成（离线全量测试、9 组 Clippy 与 6 项隔离门全通过） |
 | **M5.2** | `binance-usdm-exec` + Binance USDⓈ-M 模拟盘（Testnet/Demo 双支持）执行客户端 + 对账 + `ObservedExecutionClient` | M5.1 | 仅模拟盘，禁止 Live 凭证 | ✅ 离线实现与验收完成（待提供 Testnet/Demo API Key 执行代理实网联调） |
 | **M5.4** | Worker 心跳租约 + SQLite 持久化后端 + 远程 HTTP CLI / Worker 模式 | M5.1 | 零 Nautilus 渗透控制面 | ✅ 已完成（离线单测、SQLite 契约测试、远程 HTTP 端到端集成测试、严格 Clippy 与 7 项隔离门全通过） |
-| **M5.3** | `binance-usdm-live-exec` + Binance USDⓈ-M 正式盘执行客户端 + 四重审批/白名单/风控门禁（原 TASK8） | M5.2、M5.4 | **需独立人工审批，严禁自动实盘下单** | ⏳ 待启动 |
+| **M5.3** | `binance-usdm-live-exec` + Binance USDⓈ-M 正式盘执行客户端 + 四重审批/白名单/风控门禁 + 持仓模式强对齐（原 TASK8） | M5.2、M5.4 | **需独立人工审批，严禁自动实盘下单** | ✅ 离线实现、负向门禁/故障注入测试与人工上线手册完成（零 Mainnet 联网） |
 | **M5.5** | Testnet/Live 隔离 systemd 模板 + `verify-mvp-linux.sh` 更新 + `VM-0-14-ubuntu` 签收 | M5.2、M5.3、M5.4 | 最小权限、零真实密钥入库 | ⏳ 待启动 |
 
 ---

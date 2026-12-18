@@ -1,5 +1,11 @@
 //! Paper/live trading runtime orchestration boundary.
 
+pub mod live_gates;
+pub use live_gates::{
+    LIVE_POLICY_SCHEMA_VERSION_V1, LiveApprovalSnapshot, LiveDeploymentPolicy, LiveGateError,
+    LiveRiskHardCeiling, evaluate_live_execution_gates, live_execution_compiled,
+};
+
 use mountainsea_core::{
     DataEnvironment, ExecutionEnvironment, ExecutionMode, MarketDataProfile, Product, RunId,
     RunKind, RunSpec, TradingProfile, Venue, config::validate_static,
@@ -129,13 +135,14 @@ mod paper_runtime {
     use mountainsea_nautilus::{
         BuilderError, DataTransportOptions, PaperControlHooks, PaperNodeCoordinator,
         PaperNodeRegistrations, PaperRunOutcome, ShutdownConfig, VenueExecutionCredentials,
-        assemble_paper_node, build_paper_clients_with_transport,
+        assemble_paper_node, build_live_clients_with_transport, build_paper_clients_with_transport,
         build_venue_paper_clients_with_transport, get_nautilus_runtime, run_paper_node,
         run_paper_node_with_hooks,
     };
 
     use crate::{
-        PaperOrchestrationError, PaperRuntimeError, validate_local_public_paper_profile,
+        LiveApprovalSnapshot, LiveDeploymentPolicy, LiveGateError, PaperOrchestrationError,
+        PaperRuntimeError, evaluate_live_execution_gates, validate_local_public_paper_profile,
         validate_paper_profile, validate_venue_paper_profile,
     };
 
@@ -244,6 +251,38 @@ mod paper_runtime {
         })
     }
 
+    /// Evaluates all four Mainnet Live safety gates in strict fail-fast order, then builds the
+    /// Live Binance USD-M execution client (with mandatory post-connect position-mode guard) and
+    /// assembles static unbuilt Nautilus node registrations. Never starts the node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_live_run(
+        spec: RunSpec,
+        generation: u64,
+        approval: Option<&LiveApprovalSnapshot>,
+        now_unix_ms: u64,
+        policy: &LiveDeploymentPolicy,
+        credentials: &VenueExecutionCredentials,
+        transport: &DataTransportOptions,
+    ) -> Result<PreparedPaperRun, LiveGateError> {
+        let _spec_hash =
+            evaluate_live_execution_gates(&spec, generation, approval, now_unix_ms, policy)?;
+        let clients =
+            build_live_clients_with_transport(&spec, credentials, transport).map_err(|error| {
+                match error {
+                    BuilderError::FeatureUnavailable {
+                        required_feature, ..
+                    } => LiveGateError::FeatureUnavailable { required_feature },
+                    _ => LiveGateError::StaticValidationFailed,
+                }
+            })?;
+        let registrations =
+            assemble_paper_node(clients).map_err(|_| LiveGateError::StaticValidationFailed)?;
+        Ok(PreparedPaperRun {
+            spec,
+            registrations,
+        })
+    }
+
     fn assemble_prepared_paper_run(
         spec: RunSpec,
         transport: &DataTransportOptions,
@@ -270,14 +309,16 @@ pub use mountainsea_nautilus::{
     PaperFillEvent, PaperNodeCoordinator, PaperNodeRegistrations, PaperOrderEvent, PaperPhase,
     PaperPositionSnapshot, PaperReadinessHandle, PaperRunOutcome, PaperShutdownHandle,
     PaperTelemetryDelta, PaperTelemetryHandle, PaperTelemetrySink, PaperTelemetrySnapshot,
-    PlatformRiskLimits, PlatformRiskSnapshot, ReadinessFailure, ReadinessReport,
-    ReconciliationOutcome, RuntimeControlCallback, RuntimeControlCommandKind, RuntimeControlHandle,
-    ShutdownConfig, TradingNodeRegistrations, get_nautilus_runtime, run_paper_node,
-    run_paper_node_with_hooks,
+    PlatformRiskLimits, PlatformRiskSnapshot, PositionModeMismatchError, PositionModeProbe,
+    ReadinessFailure, ReadinessReport, ReconciliationOutcome, RuntimeControlCallback,
+    RuntimeControlCommandKind, RuntimeControlHandle, ShutdownConfig, TradingNodeRegistrations,
+    get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
+    verify_binance_position_mode_alignment,
 };
 #[cfg(feature = "paper-live-node")]
 pub use paper_runtime::{
-    PreparedPaperRun, prepare_local_public_paper_run, prepare_paper_run, prepare_venue_paper_run,
+    PreparedPaperRun, prepare_live_run, prepare_local_public_paper_run, prepare_paper_run,
+    prepare_venue_paper_run,
 };
 
 #[cfg(test)]

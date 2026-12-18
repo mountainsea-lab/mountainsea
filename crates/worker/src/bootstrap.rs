@@ -11,9 +11,10 @@ use mountainsea_core::RunSpec;
 use mountainsea_core::SpecHash;
 #[cfg(feature = "paper-live-node")]
 use mountainsea_trading::{
-    DataTransportOptions, PaperNodeCoordinator, PaperNodeRegistrations, PaperOrchestrationError,
-    PreparedPaperRun, ShutdownConfig, VenueExecutionCredentials, prepare_local_public_paper_run,
-    prepare_paper_run, prepare_venue_paper_run,
+    DataTransportOptions, LiveApprovalSnapshot, LiveDeploymentPolicy, LiveGateError,
+    PaperNodeCoordinator, PaperNodeRegistrations, PaperOrchestrationError, PreparedPaperRun,
+    ShutdownConfig, VenueExecutionCredentials, evaluate_live_execution_gates, prepare_live_run,
+    prepare_local_public_paper_run, prepare_paper_run, prepare_venue_paper_run,
 };
 use std::time::Instant;
 
@@ -258,6 +259,113 @@ pub fn prepare_venue_paper_worker(
             _ => SecretError::StaticValidationFailed,
         })?;
     Ok(VenuePaperWorkerBootstrap {
+        prepared,
+        generation,
+        spec_hash,
+        _preflight: preflight,
+    })
+}
+
+/// Fail-fast error returned while preparing a Mainnet Live worker (never echoes secret material).
+#[cfg(feature = "paper-live-node")]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LiveWorkerPrepareError {
+    #[error(transparent)]
+    Gate(#[from] LiveGateError),
+    #[error(transparent)]
+    Secret(#[from] SecretError),
+}
+
+/// Prepared Mainnet Live trading worker bootstrap holding resolved `live`-scoped secret leases
+/// and unbuilt Nautilus node registrations (with mandatory post-connect position-mode guard).
+#[cfg(feature = "paper-live-node")]
+pub struct LiveWorkerBootstrap {
+    prepared: PreparedPaperRun,
+    generation: u64,
+    spec_hash: SpecHash,
+    _preflight: TradingPreflight,
+}
+
+#[cfg(feature = "paper-live-node")]
+impl LiveWorkerBootstrap {
+    pub fn spec(&self) -> &RunSpec {
+        self.prepared.spec()
+    }
+
+    pub fn registrations(&self) -> &PaperNodeRegistrations {
+        self.prepared.registrations()
+    }
+
+    pub fn into_registrations(self) -> PaperNodeRegistrations {
+        self.prepared.into_registrations()
+    }
+
+    pub fn into_prepared(self) -> PreparedPaperRun {
+        self.prepared
+    }
+
+    pub fn role(&self) -> WorkerRole {
+        WorkerRole::Trading
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn spec_hash(&self) -> SpecHash {
+        self.spec_hash
+    }
+}
+
+/// Evaluates all four Mainnet Live safety gates BEFORE touching any secret provider, then executes
+/// `live`-scoped secret preflight and prepares unbuilt Binance USD-M Live node registrations with
+/// mandatory post-connect position-mode alignment enforcement. Never starts the node.
+#[cfg(feature = "paper-live-node")]
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_live_worker(
+    spec: RunSpec,
+    generation: u64,
+    approval: Option<&LiveApprovalSnapshot>,
+    now_unix_ms: u64,
+    policy: &LiveDeploymentPolicy,
+    command_deadline: Instant,
+    fence: RunFence,
+    authorization: WorkerAuthorizationContext,
+    provider: &dyn SecretProvider,
+    transport: &DataTransportOptions,
+) -> Result<LiveWorkerBootstrap, LiveWorkerPrepareError> {
+    // Evaluate all 4 Live gates BEFORE resolving any secret lease or building clients.
+    let spec_hash =
+        evaluate_live_execution_gates(&spec, generation, approval, now_unix_ms, policy)?;
+    let preflight = trading_secret_preflight(
+        spec,
+        PreflightCommandMetadata {
+            protocol_version: 1,
+            deadline: command_deadline,
+            generation,
+            spec_hash,
+        },
+        fence,
+        authorization,
+        provider,
+    )?;
+    let lease = preflight
+        .execution_credentials()?
+        .ok_or(SecretError::ReferenceNotFound)?;
+    let credentials = lease
+        .with_credentials(|api_key, api_secret| VenueExecutionCredentials::new(api_key, api_secret))
+        .map_err(|_| SecretError::InvalidProviderResponse)?;
+    let spec = preflight.spec().clone();
+    let prepared = prepare_live_run(
+        spec,
+        generation,
+        approval,
+        now_unix_ms,
+        policy,
+        &credentials,
+        transport,
+    )?;
+    Ok(LiveWorkerBootstrap {
         prepared,
         generation,
         spec_hash,

@@ -1,16 +1,18 @@
 use std::{env, path::PathBuf, process::ExitCode};
 
 use mountainsea_cli::{
-    CliError, ControlTarget, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text,
-    format_dataset_manifest_text, format_fills_text, format_orders_text, format_outbox_text,
+    CliError, ControlTarget, DEFAULT_CONTROL_STATE_DIR, approve_live_run_file_with_target,
+    diff_report_files, format_audit_text, format_dataset_manifest_text, format_fills_text,
+    format_live_approval_text, format_live_approvals_text, format_orders_text, format_outbox_text,
     format_run_list_text, format_run_record_text, format_runtime_control_result_text,
     format_stop_result_text, format_submit_result_text, format_telemetry_text,
     get_run_status_with_target, import_catalog_from_csv, import_catalog_from_spec_file,
     inspect_catalog_path, list_control_audit_with_target, list_control_fills_with_target,
     list_control_orders_with_target, list_control_outbox_with_target,
-    list_control_runs_with_target, record_backtest_report_file, record_worker_state_with_target,
-    render_report_html_file, render_report_summary_file, request_runtime_control_with_target,
-    request_stop_run_with_target, submit_backtest_run_with_target, submit_paper_run_with_target,
+    list_control_runs_with_target, list_live_approvals_with_target, record_backtest_report_file,
+    record_worker_state_with_target, render_report_html_file, render_report_summary_file,
+    request_runtime_control_with_target, request_stop_run_with_target,
+    submit_backtest_run_with_target, submit_live_run_with_target, submit_paper_run_with_target,
     validate_backtest_file, validate_file,
 };
 use mountainsea_control::{RuntimeControlAction, WorkerStopPolicyV1};
@@ -71,7 +73,7 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
 }
 
 fn main_help() -> &'static str {
-    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli report-html <report.json> --out <report.html>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli catalog <import|inspect> ...\n  mountainsea-cli control <submit-paper|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, Parquet catalog management, and local control-plane state management."
+    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli report-html <report.json> --out <report.html>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli catalog <import|inspect> ...\n  mountainsea-cli control <approve|approvals|submit-paper|submit-live|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, Parquet catalog management, and local control-plane state management."
 }
 
 fn run_report_html(args: &[String]) -> Result<String, CliError> {
@@ -257,7 +259,7 @@ fn run_catalog_inspect(args: &[String]) -> Result<String, CliError> {
 }
 
 fn control_help() -> &'static str {
-    "Usage (local --state-dir <dir> OR remote --api-url <http://host:port>, optional env MOUNTAINSEA_CONTROL_API_TOKEN):\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control pause <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control resume <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control cancel-orders <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control flatten <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control telemetry <run-id> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control orders <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control fills <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control list [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]"
+    "Usage (local --state-dir <dir> OR remote --api-url <http://host:port>, optional env MOUNTAINSEA_CONTROL_API_TOKEN):\n  mountainsea-cli control approve <live-spec.toml> --generation <n> --approved-by <operator> --reason <text> [--approval-ref <ref>] [--ttl-ms <ms>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control approvals [--run-id <run-id>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control submit-live <live-spec.toml> --idempotency-key <key> --generation <n> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control pause <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control resume <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control cancel-orders <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control flatten <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control telemetry <run-id> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control orders <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control fills <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control list [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]"
 }
 
 fn control_api_token_from_env() -> Option<String> {
@@ -272,8 +274,11 @@ fn run_control(args: &[String]) -> Result<String, CliError> {
     };
     match subcommand.as_str() {
         "--help" | "-h" => Ok(control_help().into()),
-        "submit-paper" => run_submit(rest, false),
-        "submit-backtest" => run_submit(rest, true),
+        "approve" => run_approve_live(rest),
+        "approvals" => run_list_approvals(rest),
+        "submit-paper" => run_submit(rest, SubmitKind::Paper),
+        "submit-live" => run_submit(rest, SubmitKind::Live),
+        "submit-backtest" => run_submit(rest, SubmitKind::Backtest),
         "stop" => run_stop(rest),
         "pause" => run_runtime_control(rest, RuntimeControlAction::PauseStrategy),
         "resume" => run_runtime_control(rest, RuntimeControlAction::ResumeStrategy),
@@ -292,7 +297,120 @@ fn run_control(args: &[String]) -> Result<String, CliError> {
     }
 }
 
-fn run_submit(args: &[String], is_backtest: bool) -> Result<String, CliError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitKind {
+    Paper,
+    Live,
+    Backtest,
+}
+
+const DEFAULT_LIVE_APPROVAL_TTL_MS: u64 = 15 * 60 * 1_000;
+
+fn run_approve_live(args: &[String]) -> Result<String, CliError> {
+    let Some((spec_path, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
+    let mut approval_ref: Option<String> = None;
+    let mut generation: Option<u64> = None;
+    let mut approved_by: Option<String> = None;
+    let mut ttl_ms: u64 = DEFAULT_LIVE_APPROVAL_TTL_MS;
+    let mut reason: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--approval-ref" => {
+                approval_ref = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--generation" => {
+                generation = Some(
+                    next_flag_value(flags, &mut i)?
+                        .parse::<u64>()
+                        .map_err(|_| CliError::InvalidArguments)?,
+                );
+            }
+            "--approved-by" => {
+                approved_by = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--ttl-ms" => {
+                ttl_ms = next_flag_value(flags, &mut i)?
+                    .parse::<u64>()
+                    .map_err(|_| CliError::InvalidArguments)?;
+            }
+            "--reason" => {
+                reason = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let generation = generation.ok_or(CliError::InvalidArguments)?;
+    let approved_by = approved_by.ok_or(CliError::InvalidArguments)?;
+    let reason = reason.ok_or(CliError::InvalidArguments)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let record = approve_live_run_file_with_target(
+        &target,
+        spec_path.as_ref(),
+        approval_ref,
+        generation,
+        approved_by,
+        ttl_ms,
+        reason,
+    )?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&record))
+    } else {
+        Ok(format_live_approval_text(&record))
+    }
+}
+
+fn run_list_approvals(args: &[String]) -> Result<String, CliError> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(args, &mut i)?.to_owned());
+            }
+            "--run-id" => {
+                run_id = Some(next_flag_value(args, &mut i)?.to_owned());
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let records = list_live_approvals_with_target(&target, run_id.as_deref())?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&records))
+    } else {
+        Ok(format_live_approvals_text(&records))
+    }
+}
+
+fn run_submit(args: &[String], kind: SubmitKind) -> Result<String, CliError> {
     let Some((spec_path, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
@@ -328,11 +446,23 @@ fn run_submit(args: &[String], is_backtest: bool) -> Result<String, CliError> {
     }
 
     let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
+    if kind == SubmitKind::Live && generation == 0 {
+        return Err(CliError::InvalidArguments);
+    }
     let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
-    let result = if is_backtest {
-        submit_backtest_run_with_target(&target, spec_path.as_ref(), idempotency_key, generation)?
-    } else {
-        submit_paper_run_with_target(&target, spec_path.as_ref(), idempotency_key, generation)?
+    let result = match kind {
+        SubmitKind::Backtest => submit_backtest_run_with_target(
+            &target,
+            spec_path.as_ref(),
+            idempotency_key,
+            generation,
+        )?,
+        SubmitKind::Paper => {
+            submit_paper_run_with_target(&target, spec_path.as_ref(), idempotency_key, generation)?
+        }
+        SubmitKind::Live => {
+            submit_live_run_with_target(&target, spec_path.as_ref(), idempotency_key, generation)?
+        }
     };
     if as_json {
         render_json_result(serde_json::to_string_pretty(&serde_json::json!({

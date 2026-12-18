@@ -909,3 +909,276 @@ fn cli_control_remote_api_url_full_lifecycle_with_bearer_token_and_worker_lease(
 
     handle.shutdown();
 }
+
+const LIVE_SPEC_TOML: &str = r#"
+schema_version = 1
+run_id = "live-control-cli"
+trading_profile = "live"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.002"
+reduce_only_exit = true
+close_on_stop = false
+
+[[clients.data]]
+id = "binance-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "bars:1m"]
+
+[clients.execution]
+id = "binance-live-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+account_binding = "live:btc-main"
+credential_ref = "binance_live_main"
+oms_mode = "netting"
+margin_mode = "isolated"
+default_leverage = 2
+live_approval_ref = "apr-cli-live-001"
+
+[risk]
+profile = "live-strict"
+
+[risk.limits]
+max_order_notional_usdt = "100.00"
+max_position_notional_usdt = "250.00"
+max_daily_loss_usdt = "50.00"
+max_orders_per_minute = 6
+"#;
+
+#[test]
+fn cli_control_live_approval_and_submission_enforces_binding_locally_and_over_http() {
+    use mountainsea_control::{
+        ControlHttpConfig, ControlHttpServer, FixedClock, InMemoryAuditLog, InMemoryRunStore,
+        LocalRunControl,
+    };
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("live-state");
+    let spec_path = dir.path().join("live.toml");
+    let tampered_path = dir.path().join("live-tampered.toml");
+    fs::write(&spec_path, LIVE_SPEC_TOML).unwrap();
+    fs::write(
+        &tampered_path,
+        LIVE_SPEC_TOML.replace("max_orders_per_minute = 6", "max_orders_per_minute = 9"),
+    )
+    .unwrap();
+
+    // 1. Local mode: submit-live BEFORE approval fails.
+    let before = cli()
+        .args(["control", "submit-live"])
+        .arg(&spec_path)
+        .args([
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "live-idem-before",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!before.status.success());
+    assert!(
+        String::from_utf8_lossy(&before.stderr).contains("approval"),
+        "stderr: {}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+
+    // 2. Approve exact spec locally and list approvals.
+    let approve = cli()
+        .args(["control", "approve"])
+        .arg(&spec_path)
+        .args([
+            "--generation",
+            "1",
+            "--approved-by",
+            "risk-officer",
+            "--reason",
+            "offline stage-1 approval",
+            "--ttl-ms",
+            "600000",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        approve.status.success(),
+        "approve stderr: {}",
+        String::from_utf8_lossy(&approve.stderr)
+    );
+    assert!(String::from_utf8_lossy(&approve.stdout).contains("approval_ref=apr-cli-live-001"));
+
+    let approvals = cli()
+        .args([
+            "control",
+            "approvals",
+            "--run-id",
+            "live-control-cli",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(approvals.status.success());
+    assert!(String::from_utf8_lossy(&approvals.stdout).contains("apr-cli-live-001"));
+
+    // 3. Tampered spec fails with spec_hash mismatch.
+    let tampered = cli()
+        .args(["control", "submit-live"])
+        .arg(&tampered_path)
+        .args([
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "live-idem-tampered",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!tampered.status.success());
+
+    // 4. Exact approved spec succeeds and replays idempotently; outbox shows venue:start(live).
+    let submit = cli()
+        .args(["control", "submit-live"])
+        .arg(&spec_path)
+        .args([
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "live-idem-1",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        submit.status.success(),
+        "submit-live stderr: {}",
+        String::from_utf8_lossy(&submit.stderr)
+    );
+    let submit_out = String::from_utf8_lossy(&submit.stdout);
+    assert!(submit_out.contains("profile=Live"));
+    assert!(submit_out.contains("replayed=false"));
+
+    let outbox = cli()
+        .args([
+            "control",
+            "outbox",
+            "--run-id",
+            "live-control-cli",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(outbox.status.success());
+    assert!(String::from_utf8_lossy(&outbox.stdout).contains("action=venue:start(live)"));
+
+    // 5. Remote HTTP `--api-url` mode: approve -> approvals -> submit-live with Bearer token.
+    let clock = Arc::new(FixedClock::new(1_770_000_000_000));
+    let control = Arc::new(
+        LocalRunControl::new(
+            InMemoryRunStore::new(),
+            InMemoryAuditLog::new(),
+            Arc::clone(&clock),
+        )
+        .with_command_ttl_ms(60_000),
+    );
+    let token = "CLI_LIVE_HTTP_TOKEN_SENTINEL";
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        Arc::clone(&control),
+        ControlHttpConfig {
+            bearer_token: Some(token.into()),
+        },
+    )
+    .unwrap();
+    let api_url = format!("http://{}", server.local_addr());
+    let handle = server.spawn();
+
+    let http_approve = cli()
+        .args(["control", "approve"])
+        .arg(&spec_path)
+        .args([
+            "--generation",
+            "1",
+            "--approved-by",
+            "risk-officer",
+            "--reason",
+            "http live approval",
+            "--ttl-ms",
+            "300000",
+            "--api-url",
+            &api_url,
+            "--json",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(
+        http_approve.status.success(),
+        "http approve stderr: {}",
+        String::from_utf8_lossy(&http_approve.stderr)
+    );
+    let approved_json: serde_json::Value = serde_json::from_slice(&http_approve.stdout).unwrap();
+    assert_eq!(approved_json["approval_ref"], "apr-cli-live-001");
+
+    let http_submit = cli()
+        .args(["control", "submit-live"])
+        .arg(&spec_path)
+        .args([
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "http-live-idem-1",
+            "--api-url",
+            &api_url,
+            "--json",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(
+        http_submit.status.success(),
+        "http submit-live stderr: {}",
+        String::from_utf8_lossy(&http_submit.stderr)
+    );
+    let submitted_json: serde_json::Value = serde_json::from_slice(&http_submit.stdout).unwrap();
+    assert_eq!(submitted_json["run_id"], "live-control-cli");
+    assert_eq!(submitted_json["record"]["trading_profile"], "live");
+
+    let http_approvals = cli()
+        .args([
+            "control",
+            "approvals",
+            "--run-id",
+            "live-control-cli",
+            "--api-url",
+            &api_url,
+            "--json",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(http_approvals.status.success());
+    let approvals_json: serde_json::Value = serde_json::from_slice(&http_approvals.stdout).unwrap();
+    assert_eq!(approvals_json.as_array().unwrap().len(), 1);
+
+    handle.shutdown();
+}

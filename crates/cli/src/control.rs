@@ -7,15 +7,18 @@ use std::{
 
 use mountainsea_backtest::{BacktestOrchestrationError, BacktestReportV1, validate_backtest_spec};
 use mountainsea_control::{
-    AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry, ControlFillRecord,
-    ControlHttpClient, ControlOrderEventRecord, LocalRunControl, OutboxPayload, RunRecord,
-    RuntimeControlAccepted, RuntimeControlAction, RuntimeControlCommand, StartRunCommand,
-    StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult, TelemetryQuery,
-    WorkerCommandV1, WorkerStateProjection, WorkerStopPolicyV1,
+    ApproveLiveRunCommand, AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry,
+    ControlFillRecord, ControlHttpClient, ControlOrderEventRecord, LiveApprovalRecordV1,
+    LocalRunControl, OutboxPayload, RunRecord, RuntimeControlAccepted, RuntimeControlAction,
+    RuntimeControlCommand, StartRunCommand, StopRunAccepted, StopRunCommand, SubmitBacktestCommand,
+    SubmitRunResult, TelemetryQuery, WorkerCommandV1, WorkerStateProjection, WorkerStopPolicyV1,
 };
 use mountainsea_core::{
-    RunId, RunState, SpecHash,
-    config::{ConfigError, parse_backtest_run_file_safe, parse_local_run_file_safe},
+    RunId, RunState, SpecHash, TradingProfile,
+    config::{
+        ConfigError, canonical_spec_hash, parse_backtest_run_file_safe, parse_local_run_file_safe,
+        validate_static,
+    },
 };
 
 use crate::{
@@ -89,6 +92,110 @@ pub fn submit_paper_run_file(
         idempotency_key,
         generation,
     )
+}
+
+/// Records an audited operator approval for an exact Live run specification (`run_id`,
+/// `generation`, `spec_hash`, `approval_ref`, and TTL).
+#[allow(clippy::too_many_arguments)]
+pub fn approve_live_run_file_with_target(
+    target: &ControlTarget,
+    spec_path: &Path,
+    approval_ref: Option<String>,
+    generation: u64,
+    approved_by: String,
+    ttl_ms: u64,
+    reason: String,
+) -> Result<LiveApprovalRecordV1, CliError> {
+    let text = read_bounded_utf8_file(spec_path, MAX_CONFIG_BYTES)?;
+    let spec = parse_local_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
+    validate_static(&spec)?;
+    if spec.trading_profile != TradingProfile::Live {
+        return Err(CliError::DomainValidation {
+            path: "trading_profile".into(),
+            reason: "control approve requires trading_profile = live".into(),
+        });
+    }
+    let resolved_ref = match (approval_ref, spec.execution.live_approval_ref.as_ref()) {
+        (Some(explicit), Some(in_spec)) if explicit != in_spec.0 => {
+            return Err(CliError::DomainValidation {
+                path: "clients.execution.live_approval_ref".into(),
+                reason: "--approval-ref does not match spec live_approval_ref".into(),
+            });
+        }
+        (Some(explicit), _) => explicit,
+        (None, Some(in_spec)) => in_spec.0.clone(),
+        (None, None) => {
+            return Err(CliError::DomainValidation {
+                path: "clients.execution.live_approval_ref".into(),
+                reason: "Live spec must set live_approval_ref".into(),
+            });
+        }
+    };
+    let spec_hash = canonical_spec_hash(&spec);
+    let command = ApproveLiveRunCommand {
+        approval_ref: resolved_ref,
+        run_id: spec.run_id,
+        generation,
+        spec_hash,
+        approved_by,
+        ttl_ms,
+        reason,
+    };
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir).approve_live_run(command)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.approve_live_run(command)?),
+    }
+}
+
+/// Lists recorded Live approvals (optionally filtered by `run_id`).
+pub fn list_live_approvals_with_target(
+    target: &ControlTarget,
+    run_id: Option<&str>,
+) -> Result<Vec<LiveApprovalRecordV1>, CliError> {
+    let filter = run_id.map(|id| RunId(id.to_owned()));
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir).list_live_approvals(filter.as_ref())?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.list_live_approvals(filter.as_ref())?),
+    }
+}
+
+/// Submits a previously approved Live TOML spec to either a local state directory or remote control
+/// API. Fails fast in the control plane if no matching unexpired approval record exists.
+pub fn submit_live_run_with_target(
+    target: &ControlTarget,
+    spec_path: &Path,
+    idempotency_key: String,
+    generation: u64,
+) -> Result<SubmitRunResult, CliError> {
+    let text = read_bounded_utf8_file(spec_path, MAX_CONFIG_BYTES)?;
+    let spec = parse_local_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
+    validate_static(&spec)?;
+    if spec.trading_profile != TradingProfile::Live {
+        return Err(CliError::DomainValidation {
+            path: "trading_profile".into(),
+            reason: "control submit-live requires trading_profile = live".into(),
+        });
+    }
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            Ok(control.submit_live_run(
+                StartRunCommand {
+                    idempotency_key,
+                    generation,
+                    spec,
+                },
+                Vec::new(),
+            )?)
+        }
+        ControlTarget::RemoteApi(client) => {
+            Ok(client.submit_live_run(&spec, idempotency_key, generation)?)
+        }
+    }
 }
 
 /// Submits an offline Backtest TOML spec to either a local state directory or remote control API.
@@ -828,6 +935,43 @@ pub fn format_audit_text(events: &[AuditEventV1]) -> String {
             event.run_id,
             event.generation,
             event.detail
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+#[must_use]
+pub fn format_live_approval_text(record: &LiveApprovalRecordV1) -> String {
+    format!(
+        "Live approval recorded. approval_ref={} run_id={} generation={} spec_hash={} approved_by={} approved_at_ms={} expires_at_ms={} reason={}",
+        record.approval_ref,
+        record.run_id,
+        record.generation,
+        record.spec_hash.to_hex(),
+        record.approved_by,
+        record.approved_at_unix_ms,
+        record.expires_at_unix_ms,
+        record.reason,
+    )
+}
+
+#[must_use]
+pub fn format_live_approvals_text(records: &[LiveApprovalRecordV1]) -> String {
+    if records.is_empty() {
+        return "No Live approval records found.".into();
+    }
+    let mut out = String::new();
+    for record in records {
+        let _ = writeln!(
+            out,
+            "{} | run_id={} | gen={} | spec_hash={} | approved_by={} | expires_at_ms={} | reason={}",
+            record.approval_ref,
+            record.run_id,
+            record.generation,
+            record.spec_hash.to_hex(),
+            record.approved_by,
+            record.expires_at_unix_ms,
+            record.reason,
         );
     }
     out.trim_end().to_owned()

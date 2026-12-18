@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "allowed_account_bindings": [
+    "live:btc-main"
+  ],
+  "allowed_instruments": [
+    "BTCUSDT-PERP.BINANCE"
+  ],
+  "hard_ceiling": {
+    "max_order_notional_usdt": "200.00",
+    "max_position_notional_usdt": "500.00",
+    "max_daily_loss_usdt": "50.00",
+    "max_orders_per_minute": 6
+  }
+}

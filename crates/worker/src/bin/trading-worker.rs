@@ -3,18 +3,19 @@ use std::{
     ffi::OsString,
     path::PathBuf,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use mountainsea_control::{
-    ApiClaimedTradingStartV1, ClaimedRuntimeCommand, ClaimedStopCommand, ControlAccountSnapshot,
-    ControlError, ControlHttpClient, ControlPositionSnapshot, DEFAULT_WORKER_LEASE_TTL_MS,
-    FillEventInput, LocalRunControl, MAX_WORKER_LEASE_TTL_MS, MIN_WORKER_LEASE_TTL_MS,
-    OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, RunRecord,
-    RuntimeCommandAck, RuntimeControlAction, WorkerHeartbeatCommand, WorkerHeartbeatResult,
-    WorkerStateProjection,
+    ApiClaimedTradingStartV1, ClaimedLiveCommand, ClaimedRuntimeCommand, ClaimedStopCommand,
+    ControlAccountSnapshot, ControlError, ControlHttpClient, ControlPositionSnapshot,
+    DEFAULT_WORKER_LEASE_TTL_MS, FillEventInput, LocalRunControl, MAX_WORKER_LEASE_TTL_MS,
+    MIN_WORKER_LEASE_TTL_MS, OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection,
+    RunRecord, RuntimeCommandAck, RuntimeControlAction, WorkerHeartbeatCommand,
+    WorkerHeartbeatResult, WorkerStateProjection,
 };
-use mountainsea_core::{ExecutionEnvironment, RunId, RunState};
+use mountainsea_core::{ApprovalRef, ExecutionEnvironment, RunId, RunState};
+use mountainsea_trading::{LiveApprovalSnapshot, LiveDeploymentPolicy, live_execution_compiled};
 use mountainsea_worker::secrets::{
     ClientAuthorization, OpaqueAuthorizationRef, RunFence, ScopedFileSecretProvider,
     WorkerAuthorizationContext,
@@ -22,6 +23,7 @@ use mountainsea_worker::secrets::{
 
 const DEFAULT_POLL_MS: u64 = 250;
 const DEFAULT_SECRET_LEASE_TTL_SECS: u64 = 300;
+const LIVE_ARMED_ENV_VAR: &str = "MOUNTAINSEA_LIVE_EXECUTION_ARMED";
 
 #[derive(Debug, PartialEq, Eq)]
 enum ControlEndpoint {
@@ -39,6 +41,15 @@ enum Command {
     },
     ControlRun {
         endpoint: ControlEndpoint,
+        run_id: Option<String>,
+        poll_ms: u64,
+        secrets_file: Option<PathBuf>,
+        worker_id: Option<String>,
+        lease_ttl_ms: u64,
+    },
+    LiveControlRun {
+        endpoint: ControlEndpoint,
+        live_policy_file: PathBuf,
         run_id: Option<String>,
         poll_ms: u64,
         secrets_file: Option<PathBuf>,
@@ -210,6 +221,133 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                 lease_ttl_ms,
             })
         }
+        Some("live-control-run") => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut api_url: Option<String> = None;
+            let mut live_policy_file: Option<PathBuf> = None;
+            let mut run_id: Option<String> = None;
+            let mut poll_ms = DEFAULT_POLL_MS;
+            let mut secrets_file: Option<PathBuf> = None;
+            let mut worker_id: Option<String> = None;
+            let mut lease_ttl_ms = DEFAULT_WORKER_LEASE_TTL_MS;
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--state-dir") => {
+                        if state_dir.is_some() {
+                            return Err("duplicate --state-dir argument");
+                        }
+                        let Some(dir) = args.next() else {
+                            return Err("missing path after --state-dir");
+                        };
+                        state_dir = Some(PathBuf::from(dir));
+                    }
+                    Some("--api-url") => {
+                        if api_url.is_some() {
+                            return Err("duplicate --api-url argument");
+                        }
+                        let Some(url) = args.next() else {
+                            return Err("missing URL after --api-url");
+                        };
+                        let url = url.into_string().map_err(|_| "non-utf8 --api-url")?;
+                        if url.trim().is_empty() {
+                            return Err("empty --api-url");
+                        }
+                        api_url = Some(url);
+                    }
+                    Some("--live-policy-file") => {
+                        if live_policy_file.is_some() {
+                            return Err("duplicate --live-policy-file argument");
+                        }
+                        let Some(file) = args.next() else {
+                            return Err("missing path after --live-policy-file");
+                        };
+                        live_policy_file = Some(PathBuf::from(file));
+                    }
+                    Some("--run-id") => {
+                        if run_id.is_some() {
+                            return Err("duplicate --run-id argument");
+                        }
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --run-id");
+                        };
+                        let value = value.into_string().map_err(|_| "non-utf8 --run-id")?;
+                        if value.trim().is_empty() {
+                            return Err("empty --run-id");
+                        }
+                        run_id = Some(value);
+                    }
+                    Some("--poll-ms") => {
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --poll-ms");
+                        };
+                        let parsed = value
+                            .to_str()
+                            .and_then(|raw| raw.parse::<u64>().ok())
+                            .filter(|ms| *ms >= 50 && *ms <= 10_000)
+                            .ok_or("invalid --poll-ms (expected 50..=10000)")?;
+                        poll_ms = parsed;
+                    }
+                    Some("--secrets-file") => {
+                        if secrets_file.is_some() {
+                            return Err("duplicate --secrets-file argument");
+                        }
+                        let Some(file) = args.next() else {
+                            return Err("missing path after --secrets-file");
+                        };
+                        secrets_file = Some(PathBuf::from(file));
+                    }
+                    Some("--worker-id") => {
+                        if worker_id.is_some() {
+                            return Err("duplicate --worker-id argument");
+                        }
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --worker-id");
+                        };
+                        let value = value.into_string().map_err(|_| "non-utf8 --worker-id")?;
+                        if value.trim().is_empty()
+                            || value
+                                .chars()
+                                .any(|ch| ch.is_control() || ch.is_whitespace())
+                        {
+                            return Err("invalid --worker-id");
+                        }
+                        worker_id = Some(value);
+                    }
+                    Some("--lease-ttl-ms") => {
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --lease-ttl-ms");
+                        };
+                        let parsed = value
+                            .to_str()
+                            .and_then(|raw| raw.parse::<u64>().ok())
+                            .filter(|ms| {
+                                (MIN_WORKER_LEASE_TTL_MS..=MAX_WORKER_LEASE_TTL_MS).contains(ms)
+                            })
+                            .ok_or("invalid --lease-ttl-ms (expected 1000..=300000)")?;
+                        lease_ttl_ms = parsed;
+                    }
+                    _ => return Err("unexpected argument"),
+                }
+            }
+            let endpoint = match (state_dir, api_url) {
+                (Some(_), Some(_)) => {
+                    return Err("--state-dir and --api-url are mutually exclusive");
+                }
+                (Some(dir), None) => ControlEndpoint::StateDir(dir),
+                (None, Some(url)) => ControlEndpoint::ApiUrl(url),
+                (None, None) => return Err("missing required --state-dir or --api-url"),
+            };
+            let live_policy_file = live_policy_file.ok_or("missing required --live-policy-file")?;
+            Ok(Command::LiveControlRun {
+                endpoint,
+                live_policy_file,
+                run_id,
+                poll_ms,
+                secrets_file,
+                worker_id,
+                lease_ttl_ms,
+            })
+        }
         _ => Err("unknown command"),
     }
 }
@@ -225,7 +363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let command = parse_args(args).map_err(|_| {
-        "usage:\n  mountainsea-trading-worker validate-paper <run-spec.toml>\n  mountainsea-trading-worker paper-run <run-spec.toml>\n  mountainsea-trading-worker venue-paper-run <run-spec.toml> [--secrets-file <secrets.toml>]\n  mountainsea-trading-worker control-run (--state-dir <dir> | --api-url <http://host:port>) [--run-id <id>] [--poll-ms <50..=10000>] [--worker-id <id>] [--lease-ttl-ms <1000..=300000>] [--secrets-file <secrets.toml>]"
+        "usage:\n  mountainsea-trading-worker validate-paper <run-spec.toml>\n  mountainsea-trading-worker paper-run <run-spec.toml>\n  mountainsea-trading-worker venue-paper-run <run-spec.toml> [--secrets-file <secrets.toml>]\n  mountainsea-trading-worker control-run (--state-dir <dir> | --api-url <http://host:port>) [--run-id <id>] [--poll-ms <50..=10000>] [--worker-id <id>] [--lease-ttl-ms <1000..=300000>] [--secrets-file <secrets.toml>]\n  mountainsea-trading-worker live-control-run (--state-dir <dir> | --api-url <http://host:port>) --live-policy-file <policy.json> [--run-id <id>] [--poll-ms <50..=10000>] [--worker-id <id>] [--lease-ttl-ms <1000..=300000>] [--secrets-file <live-secrets.toml>]"
     })?;
     match command {
         Command::ValidatePaper(path) => {
@@ -251,6 +389,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             lease_ttl_ms,
         } => run_control_paper(
             endpoint,
+            run_id,
+            poll_ms,
+            secrets_file,
+            worker_id,
+            lease_ttl_ms,
+        )?,
+        Command::LiveControlRun {
+            endpoint,
+            live_policy_file,
+            run_id,
+            poll_ms,
+            secrets_file,
+            worker_id,
+            lease_ttl_ms,
+        } => run_control_live(
+            endpoint,
+            live_policy_file,
             run_id,
             poll_ms,
             secrets_file,
@@ -436,6 +591,16 @@ impl WorkerControlClient {
                     None => Ok(None),
                 }
             }
+        }
+    }
+
+    fn claim_live_start(
+        &self,
+        target: Option<&RunId>,
+    ) -> Result<Option<ClaimedLiveCommand>, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).claim_live_start(target),
+            Self::Remote(client) => client.claim_live_start(target),
         }
     }
 
@@ -675,6 +840,198 @@ fn run_control_paper(
     } else {
         "Paper/SimulatedVenue"
     };
+    drive_claimed_trading_run(
+        control,
+        prepared,
+        mode_label,
+        run_id,
+        generation,
+        spec_hash,
+        command_id,
+        worker_instance_id,
+        lease_ttl_ms,
+        poll_ms,
+        &transport,
+    )
+}
+
+fn live_execution_armed_from_env() -> bool {
+    env::var(LIVE_ARMED_ENV_VAR)
+        .ok()
+        .is_some_and(|raw| raw.trim() == "true")
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| dur.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+fn run_control_live(
+    endpoint: ControlEndpoint,
+    live_policy_file: PathBuf,
+    run_id: Option<String>,
+    poll_ms: u64,
+    secrets_file: Option<PathBuf>,
+    worker_id: Option<String>,
+    lease_ttl_ms: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Gate 1: Fail fast BEFORE claiming or touching secrets if binance-usdm-live-exec is absent.
+    if !live_execution_compiled() {
+        return Err(
+            "Binance USD-M Live execution is not compiled into this worker binary (rebuild with --features binance-usdm-live-exec)".into(),
+        );
+    }
+
+    // Gate 3 pre-check: require explicit process arming and valid read-only deployment policy.
+    let armed = live_execution_armed_from_env();
+    let policy = LiveDeploymentPolicy::from_file(&live_policy_file, armed)?;
+    if !policy.armed {
+        return Err(
+            "Live execution is disarmed: set MOUNTAINSEA_LIVE_EXECUTION_ARMED=true explicitly"
+                .into(),
+        );
+    }
+
+    let secrets_path = resolve_secrets_path(secrets_file).ok_or(
+        "live-control-run requires --secrets-file <live-secrets.toml> or MOUNTAINSEA_SECRETS_FILE (never reads ambient BINANCE_* env vars)",
+    )?;
+    let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
+    let control = WorkerControlClient::from_endpoint(endpoint)?;
+    let target = run_id.map(RunId);
+
+    let Some(claimed) = control.claim_live_start(target.as_ref())? else {
+        println!("no pending approved Live start command to claim in control state");
+        return Ok(());
+    };
+
+    let cmd = claimed.command;
+    let approval_rec = claimed.approval;
+    let run_id = cmd.run_id.clone();
+    let generation = cmd.generation;
+    let spec_hash = cmd.spec_hash;
+    let command_id = cmd.command_id.clone();
+    let worker_instance_id =
+        worker_id.unwrap_or_else(|| format!("live-trading-worker-pid-{}", std::process::id()));
+
+    // Acquire exclusive worker lease before touching secrets or building Nautilus clients.
+    if let Err(error) = control.record_worker_heartbeat(WorkerHeartbeatCommand {
+        run_id: run_id.clone(),
+        generation,
+        spec_hash,
+        worker_instance_id: worker_instance_id.clone(),
+        lease_ttl_ms: Some(lease_ttl_ms),
+        telemetry: None,
+    }) {
+        return Err(format!("failed to acquire worker lease: {error}").into());
+    }
+
+    let provider = match ScopedFileSecretProvider::from_file(
+        &secrets_path,
+        Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS),
+    ) {
+        Ok(provider) => provider,
+        Err(error) => {
+            let reason = error.to_string();
+            let _ = control.record_worker_state(WorkerStateProjection {
+                run_id,
+                generation,
+                spec_hash,
+                next_state: RunState::Failed,
+                detail: Some("live secret provider initialization failed".into()),
+                failure_reason: Some(reason.clone()),
+            });
+            return Err(reason.into());
+        }
+    };
+
+    let approval_snapshot = LiveApprovalSnapshot {
+        approval_ref: ApprovalRef(approval_rec.approval_ref),
+        run_id: RunId(approval_rec.run_id),
+        generation: approval_rec.generation,
+        spec_hash: approval_rec.spec_hash,
+        approved_by: approval_rec.approved_by,
+        approved_at_unix_ms: approval_rec.approved_at_unix_ms,
+        expires_at_unix_ms: approval_rec.expires_at_unix_ms,
+        reason: approval_rec.reason,
+    };
+    let deadline = Instant::now() + Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS);
+    let auth_ref = cmd
+        .authorization_refs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("control-live-exec:{command_id}"));
+    let authorization = WorkerAuthorizationContext {
+        run_id: cmd.run_id.clone(),
+        profile: cmd.spec.trading_profile,
+        deadline,
+        client_authorizations: vec![ClientAuthorization {
+            client_id: cmd.spec.execution.id.clone(),
+            authorization_ref: OpaqueAuthorizationRef::new(auth_ref),
+        }],
+    };
+
+    let prepared = match mountainsea_worker::bootstrap::prepare_live_worker(
+        (*cmd.spec).clone(),
+        generation,
+        Some(&approval_snapshot),
+        now_unix_ms(),
+        &policy,
+        deadline,
+        RunFence {
+            generation,
+            spec_hash,
+        },
+        authorization,
+        &provider,
+        &transport,
+    ) {
+        Ok(bootstrap) => bootstrap.into_prepared(),
+        Err(error) => {
+            let reason = error.to_string();
+            let _ = control.record_worker_state(WorkerStateProjection {
+                run_id,
+                generation,
+                spec_hash,
+                next_state: RunState::Failed,
+                detail: Some(
+                    "Live safety gate or secret preflight rejected run before startup".into(),
+                ),
+                failure_reason: Some(reason.clone()),
+            });
+            return Err(reason.into());
+        }
+    };
+
+    drive_claimed_trading_run(
+        control,
+        prepared,
+        "Live/BinanceMainnet",
+        run_id,
+        generation,
+        spec_hash,
+        command_id,
+        worker_instance_id,
+        lease_ttl_ms,
+        poll_ms,
+        &transport,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_claimed_trading_run(
+    control: WorkerControlClient,
+    prepared: mountainsea_trading::PreparedPaperRun,
+    mode_label: &'static str,
+    run_id: RunId,
+    generation: u64,
+    spec_hash: mountainsea_core::SpecHash,
+    command_id: String,
+    worker_instance_id: String,
+    lease_ttl_ms: u64,
+    poll_ms: u64,
+    transport: &mountainsea_trading::DataTransportOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     control.record_worker_state(WorkerStateProjection {
         run_id: run_id.clone(),
         generation,
@@ -1124,11 +1481,48 @@ mod tests {
                 lease_ttl_ms: 10_000,
             })
         );
+        assert_eq!(
+            parse_args(args(&[
+                "live-control-run",
+                "--api-url",
+                "http://127.0.0.1:8080",
+                "--live-policy-file",
+                "live-policy.json",
+                "--secrets-file",
+                "live-secrets.toml",
+                "--run-id",
+                "live-btc-1",
+                "--poll-ms",
+                "200",
+                "--worker-id",
+                "live-worker-1",
+                "--lease-ttl-ms",
+                "15000"
+            ])),
+            Ok(Command::LiveControlRun {
+                endpoint: ControlEndpoint::ApiUrl("http://127.0.0.1:8080".into()),
+                live_policy_file: PathBuf::from("live-policy.json"),
+                run_id: Some("live-btc-1".into()),
+                poll_ms: 200,
+                secrets_file: Some(PathBuf::from("live-secrets.toml")),
+                worker_id: Some("live-worker-1".into()),
+                lease_ttl_ms: 15_000,
+            })
+        );
     }
 
     #[test]
     fn rejects_unknown_missing_and_extra_arguments() {
         assert!(parse_args(args(&["live", "run.toml"])).is_err());
+        assert!(parse_args(args(&["live-control-run", "--state-dir", "s"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "live-control-run",
+                "--live-policy-file",
+                "policy.json"
+            ]))
+            .is_err()
+        );
         assert!(parse_args(args(&["paper-run"])).is_err());
         assert!(parse_args(args(&["paper-run", "run.toml", "extra"])).is_err());
         assert!(parse_args(args(&["venue-paper-run"])).is_err());

@@ -2646,6 +2646,8 @@ dependencies = [
  "mountainsea-core",
  "mountainsea-nautilus",
  "mountainsea-strategy",
+ "rust_decimal",
+ "serde",
  "serde_json",
  "thiserror",
 ]

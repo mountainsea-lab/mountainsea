@@ -13,6 +13,7 @@ workspace = true
 default = []
 binance-usdm-data = ["mountainsea-nautilus/binance-usdm-data"]
 binance-usdm-exec = ["binance-usdm-data", "mountainsea-nautilus/binance-usdm-exec"]
+binance-usdm-live-exec = ["binance-usdm-exec", "mountainsea-nautilus/binance-usdm-live-exec"]
 backtest-engine = ["mountainsea-nautilus/backtest-engine"]
 parquet-catalog = ["backtest-engine", "mountainsea-nautilus/parquet-catalog", "mountainsea-backtest/parquet-catalog"]
 

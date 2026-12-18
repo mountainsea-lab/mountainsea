@@ -14,12 +14,13 @@ default = []
 binance-usdm-data = ["dep:mountainsea-nautilus", "mountainsea-nautilus/binance-usdm-data"]
 paper-live-node = ["dep:mountainsea-nautilus", "binance-usdm-data", "mountainsea-nautilus/paper-live-node"]
 binance-usdm-exec = ["paper-live-node", "mountainsea-nautilus/binance-usdm-exec"]
+binance-usdm-live-exec = ["binance-usdm-exec", "mountainsea-nautilus/binance-usdm-live-exec"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
 mountainsea-strategy = { path = "../strategy" }
 mountainsea-nautilus = { path = "../nautilus", default-features = false, optional = true }
-thiserror.workspace = true
-
-[dev-dependencies]
+rust_decimal.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
