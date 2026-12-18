@@ -1,40 +1,54 @@
-# MountainSea MVP v1 Linux 部署与运维手册
+# MountainSea Linux 隔离部署与运维手册（MVP v1 + M4 + M5）
 
-> 范围：纯 Rust MVP v1（Binance USDⓈ-M 公共行情 + Nautilus Sandbox Paper 模拟盘 + 离线确定性 Backtest + 本地持久化控制面与 HTTP/1.1 API）。  
-> 目标宿主：Linux（如 `VM-0-14-ubuntu`，`x86_64-unknown-linux-gnu`）。  
-> 安全红线：零 Python、零改动同级 `../nautilus_trader`、**不启用 TASK8 实盘下单**、绝不在仓库/RunSpec/Paper 环境文件/日志中放置真实交易凭证。
+> 范围：纯 Rust 交易平台（本地控制面 HTTP/1.1 API + SQLite WAL / JSON、离线 Backtest + Parquet Catalog、Paper/Sandbox、Binance USDⓈ-M Testnet/Demo 模拟盘，以及默认关闭且受四重门禁保护的 Mainnet Live 隔离部署模板）。
+> 目标宿主：Linux（如 `VM-0-14-ubuntu`，`x86_64-unknown-linux-gnu`）。
+> 安全红线：零 Python、零改动同级 `../nautilus_trader`、默认产物严禁包含 `binance-usdm-live-exec`、默认模板严禁设置 `MOUNTAINSEA_LIVE_EXECUTION_ARMED=true`、绝不在仓库/RunSpec/日志中放置真实交易凭证。
 
 ---
 
-## 1. 服务拓扑与隔离边界
+## 1. 服务拓扑与四域物理隔离边界
 
-MVP v1 采用“单一本地控制面 + 独立隔离 Worker 进程”的单机多进程模型，与架构基线一致：
+MountainSea 采用“单一控制面 + 独立隔离 Worker 进程（`1 process = 1 run`）”的多域最小权限模型：
 
-| 进程 / Unit | 职责 | 网络与权限边界 |
-|---|---|---|
-| `mountainsea-control-api.service` | HTTP/1.1 JSON API（默认仅监听 `127.0.0.1:8080`），读写 `/var/lib/mountainsea/control` | 零 Nautilus；可选 `MOUNTAINSEA_CONTROL_API_TOKEN` Bearer 鉴权 |
-| `mountainsea-trading-worker@<run_id>.service` | 单个 Paper/Sandbox `LiveNode`（`1 process = 1 run`） | 仅允许 Binance 公共行情出口（可选 `MOUNTAINSEA_DATA_PROXY_URL`）；`Restart=no`、`KillSignal=SIGINT`、`TimeoutStopSec=30s` |
-| `mountainsea-backtest-worker@<run_id>.service` | 一次性离线回测作业（`Type=oneshot`） | `PrivateNetwork=true`（内核级零公网出口）、`CPUQuota=100%`、`MemoryMax=2G` |
-| `mountainsea-cli` | 运维命令行（静态校验、提交/停机、状态/观测/审计/报告对比） | 不驻留，按需执行 |
+| 进程 / Unit | 运行用户与二进制目录 | 职责 | 网络与文件系统隔离边界 |
+|---|---|---|---|
+| `mountainsea-control-api.service` | `mountainsea` / `/opt/mountainsea/bin` | HTTP/1.1 JSON API（`127.0.0.1:8080`），管理 `/var/lib/mountainsea/control`（支持 `--storage json \| sqlite`） | 零 Nautilus；强制配置 `MOUNTAINSEA_CONTROL_API_TOKEN` Bearer 鉴权 |
+| `mountainsea-backtest-worker@<run_id>.service` | `mountainsea` / `/opt/mountainsea/bin` | 一次性离线回测作业（`Type=oneshot`，含 Parquet Catalog） | `PrivateNetwork=true`（内核级零公网出口）、`CPUQuota=100%`、`MemoryMax=2G`、零 `live`/`binance`/`trading` 依赖 |
+| `mountainsea-trading-worker@<run_id>.service` | `mountainsea` / `/opt/mountainsea/bin` | 单个 Paper/Sandbox `LiveNode` | 仅 Binance 公共行情出口；零交易密钥；`Restart=no`、`KillSignal=SIGINT` |
+| `mountainsea-trading-worker-testnet@<run_id>.service` | `mountainsea-testnet` / `/opt/mountainsea-testnet/bin` | 单个 Binance Testnet/Demo 模拟盘 `LiveNode`（`--api-url` + 心跳租约） | 仅编译 `binance-usdm-exec`（**无 `binance-usdm-live-exec`**）；仅读 `/etc/mountainsea-testnet`（`0600` 模拟盘密钥）；`InaccessiblePaths=` 封锁 Live 目录与控制面 DB |
+| `mountainsea-trading-worker-live@<run_id>.service` | `mountainsea-live` / `/opt/mountainsea-live/bin` | 单个 Binance Mainnet Live `LiveNode`（`live-control-run`） | 独立编译 `binance-usdm-live-exec`；默认 `MOUNTAINSEA_LIVE_EXECUTION_ARMED=false`；仅读 `/etc/mountainsea-live`（`0440` `live-policy.json` + `0600` `live-secrets.toml`）；`InaccessiblePaths=` 封锁 Testnet/Backtest/控制面 DB |
+| `mountainsea-cli` | 操作员 / `mountainsea` | 静态校验、审批/提交/停机、状态/遥测/审计/HTML 报告（支持 `--state-dir` 与 `--api-url`） | 不驻留，按需执行；日常运维使用无 Live 特性的默认二进制 |
 
 控制面持久化目录 `/var/lib/mountainsea/control/` 结构：
-- `control-state.json`：原子替换写入的 Run Registry、幂等索引与 Command Outbox（含最新 `telemetry` 摘要）。
-- `audit.jsonl`：只追加单调序列审计流（不含任何密钥或凭证引用原文）。
-- `orders.jsonl` / `fills.jsonl`：只追加单调序列 Paper 运行期订单与成交记录。
-- `artifacts/<run_id>/gen-<n>/`：离线回测产出的 `report.json` 与 `fills.csv`。
+- `--storage json`（默认）：`control-state.json`、`audit.jsonl`、`orders.jsonl`、`fills.jsonl`；
+- `--storage sqlite`（推荐生产，`--features sqlite`）：`control.db`（WAL 模式 + 自动版本化迁移 `0001_control_plane_v1.sql` 与 `0002_live_approvals_v1.sql`）；
+- `artifacts/<run_id>/gen-<n>/`：离线回测产出的 `report.json`、`report.html`（零外链内联 SVG）与 `fills.csv`。
 
 ---
 
 ## 2. 宿主准备与离线构建
 
-### 2.1 创建最小权限用户与目录
+### 2.1 创建最小权限隔离用户与目录
 
 ```sh
+# 1. 控制面 + Paper/Sandbox + Backtest 用户
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin mountainsea || true
 sudo mkdir -p /opt/mountainsea/bin /opt/mountainsea/examples \
               /etc/mountainsea /var/lib/mountainsea/control /var/lib/mountainsea/datasets
 sudo chown -R mountainsea:mountainsea /var/lib/mountainsea
 sudo chmod 750 /etc/mountainsea /var/lib/mountainsea /var/lib/mountainsea/control
+
+# 2. Binance Testnet/Demo 模拟盘独立用户与目录
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin mountainsea-testnet || true
+sudo mkdir -p /opt/mountainsea-testnet/bin /etc/mountainsea-testnet /var/lib/mountainsea-testnet
+sudo chown -R mountainsea-testnet:mountainsea-testnet /var/lib/mountainsea-testnet
+sudo chmod 750 /etc/mountainsea-testnet /var/lib/mountainsea-testnet
+
+# 3. Binance Mainnet Live 正式盘独立用户与目录（仅在完成人工审批与模拟盘签收后部署）
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin mountainsea-live || true
+sudo mkdir -p /opt/mountainsea-live/bin /etc/mountainsea-live /var/lib/mountainsea-live
+sudo chown -R mountainsea-live:mountainsea-live /var/lib/mountainsea-live
+sudo chmod 750 /etc/mountainsea-live /var/lib/mountainsea-live
 ```
 
 ### 2.2 在构建目录执行离线复验脚本
@@ -45,49 +59,71 @@ sudo chmod 750 /etc/mountainsea /var/lib/mountainsea /var/lib/mountainsea/contro
 bash deploy/scripts/verify-mvp-linux.sh
 ```
 
-脚本会顺序验证：
-1. `mountainsea` 与 `../nautilus_trader` commit 及后者零改动；
-2. `core`/`control`/`strategy` 零 Nautilus、全 workspace 零 Python、`backtest-worker` 隔离；
-3. 四个 MVP v1 二进制离线编译；
-4. 全 workspace、双特性 CLI、`nautilus`（含 Sandbox 验收与 Backtest/Paper Parity）、`worker` 全特性离线测试；
-5. 全特性严格 Clippy（`-D warnings`）；
-6. 临时目录内 `cli control submit-backtest` -> `backtest-worker run-control-job` -> `control status` / `audit` 离线闭环冒烟。
+脚本会顺序验证 7 项离线门禁：
+1. `mountainsea` 与 `../nautilus_trader` commit 及后者零改动 + 全部 systemd 单元/脚本/零密钥模板 LF 换行、零私钥、零默认 `ARMED=true`；
+2. 8 项 `cargo tree --offline` 依赖与特性隔离门（含 `control --features sqlite` 零 Nautilus/Tokio、`--all-features` 零 Python、`backtest-worker` 零实时执行与凭证、默认与 `binance-usdm-exec` Worker 不含 `binance-usdm-live-exec`）；
+3. 离线编译隔离二进制（`control-api --features sqlite`、非 Live `cli`、`backtest-worker`、`binance-usdm-exec` `trading-worker`）；
+4. 离线 CLI 静态校验 + 非 Live 二进制拒收 Live 配置/命令 + Backtest 控制面作业与无外链 HTML 报告冒烟；
+5. 全特性离线测试（`--workspace`、SQLite migration 1/2、原生策略、Testnet/Demo 与 Live 门禁负向测试、真实 `LiveNode` 持仓模式错配/断连/对账故障注入、`cli_control` 审批闭环）；
+6. 全特性组合严格 Clippy（`-D warnings`）；
+7. 恢复默认非 Live 二进制，输出 `M5_LINUX_OFFLINE_VERIFICATION_OK`。
 
-### 2.3 构建并安装 Release 二进制
+### 2.3 构建并按环境隔离安装 Release 二进制
 
 ```sh
-cargo build --release -p mountainsea-control --bin mountainsea-control-api --offline
-cargo build --release -p mountainsea-cli --features "binance-usdm-data backtest-engine" --bin mountainsea-cli --offline
-cargo build --release -p mountainsea-worker --features backtest-engine --bin mountainsea-backtest-worker --offline
-cargo build --release -p mountainsea-worker --features paper-live-node --bin mountainsea-trading-worker --offline
+# A. 控制面（SQLite WAL）、默认运维 CLI、回测 Worker 与 Paper/Sandbox Worker
+cargo build --release -p mountainsea-control --features sqlite --bin mountainsea-control-api --offline
+cargo build --release -p mountainsea-cli --features "binance-usdm-exec backtest-engine" --bin mountainsea-cli --offline
+cargo build --release -p mountainsea-worker --no-default-features --features parquet-catalog --bin mountainsea-backtest-worker --offline
+cargo build --release -p mountainsea-worker --no-default-features --features paper-live-node --bin mountainsea-trading-worker --offline
 
 sudo install -m 0755 target/release/mountainsea-control-api /opt/mountainsea/bin/
 sudo install -m 0755 target/release/mountainsea-cli /opt/mountainsea/bin/
 sudo install -m 0755 target/release/mountainsea-backtest-worker /opt/mountainsea/bin/
 sudo install -m 0755 target/release/mountainsea-trading-worker /opt/mountainsea/bin/
 sudo cp -r examples/* /opt/mountainsea/examples/
+
+# B. 独立 Binance Testnet/Demo Worker（仅含 binance-usdm-exec，绝不含 binance-usdm-live-exec）
+cargo build --release -p mountainsea-worker --no-default-features --features binance-usdm-exec --bin mountainsea-trading-worker --offline
+sudo install -m 0755 target/release/mountainsea-trading-worker /opt/mountainsea-testnet/bin/
+
+# C. 仅在完成 M5.2 模拟盘签收与 M5.3 正式盘上线评审后，单独安装 Live 二进制：
+# cargo build --release -p mountainsea-worker --no-default-features --features binance-usdm-live-exec --bin mountainsea-trading-worker --offline
+# sudo install -m 0755 target/release/mountainsea-trading-worker /opt/mountainsea-live/bin/
 ```
 
-### 2.4 安装环境变量与 Systemd Unit
+### 2.4 安装环境变量、隔离密钥与 Systemd Unit
 
 ```sh
-# 1. 生成控制面 API Token（仅存放于宿主机 600 权限文件）
+# 1. 控制面 API Token 与 Paper 环境变量（推荐在 control-api.env 中设 MOUNTAINSEA_CONTROL_STORAGE=sqlite）
 sudo cp ops/control-api.env.example /etc/mountainsea/control-api.env
 sudo cp ops/trading-worker.env.example /etc/mountainsea/trading-worker.env
 TOKEN="$(openssl rand -hex 32)"
 sudo sed -i "s/REPLACE_WITH_GENERATED_HEX_TOKEN/${TOKEN}/" /etc/mountainsea/control-api.env
-unset TOKEN
 sudo chown root:mountainsea /etc/mountainsea/*.env
 sudo chmod 640 /etc/mountainsea/*.env
 
-# 2. 安装 systemd units 并启动控制面 API
+# 2. Testnet/Demo 模拟盘独立环境与 0600 密钥文件（严禁填入 Mainnet 密钥）
+sudo cp ops/trading-worker-testnet.env.example /etc/mountainsea-testnet/trading-worker-testnet.env
+sudo sed -i "s/REPLACE_WITH_CONTROL_API_BEARER_TOKEN/${TOKEN}/" /etc/mountainsea-testnet/trading-worker-testnet.env
+sudo cp ops/binance-testnet-secrets.example /etc/mountainsea-testnet/testnet-secrets.toml
+sudo chown root:mountainsea-testnet /etc/mountainsea-testnet/trading-worker-testnet.env
+sudo chmod 640 /etc/mountainsea-testnet/trading-worker-testnet.env
+sudo chown mountainsea-testnet:mountainsea-testnet /etc/mountainsea-testnet/testnet-secrets.toml
+sudo chmod 600 /etc/mountainsea-testnet/testnet-secrets.toml
+unset TOKEN
+
+# 3. 安装 systemd units 并启动控制面 API
 sudo cp deploy/systemd/mountainsea-control-api.service /etc/systemd/system/
 sudo cp deploy/systemd/mountainsea-trading-worker@.service /etc/systemd/system/
+sudo cp deploy/systemd/mountainsea-trading-worker-testnet@.service /etc/systemd/system/
 sudo cp deploy/systemd/mountainsea-backtest-worker@.service /etc/systemd/system/
+# 仅在人工评审批准后安装 Live unit（并按 binance-live-launch-runbook.md 配置 /etc/mountainsea-live/*）:
+# sudo cp deploy/systemd/mountainsea-trading-worker-live@.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now mountainsea-control-api.service
 
-# 3. 验证探活与鉴权生效
+# 4. 验证探活与鉴权生效
 curl -fsS http://127.0.0.1:8080/healthz
 # 未带 Bearer Token 访问 /v1/runs 应返回 401
 curl -i -s http://127.0.0.1:8080/v1/runs | head -n 5
@@ -199,14 +235,15 @@ sudo systemctl stop mountainsea-trading-worker@example-btc-paper.service
 
 ---
 
-## 5. `VM-0-14-ubuntu` MVP v1 上线复验签收表
+## 5. `VM-0-14-ubuntu` Linux 上线复验签收表（MVP v1 + M4 + M5）
 
-> 说明：以下严格区分**本地开发环境已验证证据**与**目标 Linux 服务器待实机签收项**，不混用结果。
+> 说明：以下严格区分**本地 Windows 开发环境已验证证据**与**目标 Linux 服务器待实机签收项**，不混用结果。
 
 | 验收项 | 本地 Windows 开发环境 | 目标服务器 `VM-0-14-ubuntu`（待实机执行并填表） |
 |---|---|---|
-| A. 离线验证总脚本（`verify-mvp-linux.sh`：V1–V4/V6/V7 + Backtest + Control API + Parity + Clippy） | ✅ 全量通过（零 Python、零改动 `nautilus_trader`、0 警告） | ⏳ 待执行 `bash deploy/scripts/verify-mvp-linux.sh`（记录 HEAD 与退出码 `0`） |
-| B. Release 构建与 systemd 安装（`control-api` `/healthz` `200` + 未鉴权 `/v1/runs` `401`） | ✅ 本地 HTTP API 实测通过 | ⏳ 待执行并记录 `systemctl is-active mountainsea-control-api` |
-| C. 离线 Backtest Worker（`PrivateNetwork=true` 跑通 `example-btc-backtest`、`blake3` 摘要与 `report.json`/`fills.csv`） | ✅ 本地实测通过（`quotes=110 orders=4 fills=4`） | ⏳ 待执行 `systemctl start mountainsea-backtest-worker@example-btc-backtest` 并核对 `blake3` 一致性 |
-| D. Paper Smoke 实网公有行情 + Sandbox + 实时 Telemetry + HTTP `/stop` 优雅停机（阶段 A–I + 退出码 `0`） | ✅ 2026-12-16 ConPTY `Ctrl-C` 与 2026-12-17 HTTP `/stop` + `/telemetry` 均实测通过（退出码 `0`、`#1`–`#12` 无噪审计） | ⏳ 待在 `VM-0-14-ubuntu` 实机执行并记录 UTC 时间、`observed=stopped`、首条行情、账户净值、`exit_code=0` |
-| E. TASK8 实盘 Live 执行 | ❌ 明确不在 MVP v1 范围 | ❌ 禁止在 MVP v1 启用（须独立人工安全审批） |
+| A. 离线验证总脚本（`verify-mvp-linux.sh`：LF/零密钥卫生 + 8 项隔离门 + 全特性测试 + 严格 Clippy + Backtest/HTML 冒烟） | ✅ 全量通过（零 Python、零改动 `nautilus_trader`、0 警告） | ⏳ 待执行 `bash deploy/scripts/verify-mvp-linux.sh`（记录 HEAD 与退出码 `0`） |
+| B. Release 构建与 SQLite 控制面安装（`control-api --storage sqlite` `/healthz` `200` + 未鉴权 `/v1/runs` `401`） | ✅ 本地 SQLite + HTTP API 实测通过 | ⏳ 待执行并记录 `systemctl is-active mountainsea-control-api` |
+| C. 离线 Backtest Worker（`PrivateNetwork=true` 跑通 `example-btc-backtest`、`blake3` 摘要、`report.json` / `report.html` / `fills.csv`） | ✅ 本地实测通过（`quotes=110 orders=4 fills=4`） | ⏳ 待执行 `systemctl start mountainsea-backtest-worker@example-btc-backtest` 并核对 `blake3` 一致性 |
+| D. Paper Smoke 实网公有行情 + Sandbox + 实时 Telemetry + HTTP `/stop` 优雅停机（阶段 A–I + 退出码 `0`） | ✅ 2026-12-16 ConPTY `Ctrl-C` 与 2026-12-17 HTTP `/stop` + `/telemetry` 均实测通过（退出码 `0`） | ⏳ 待在 `VM-0-14-ubuntu` 实机执行并记录 UTC 时间、`observed=stopped`、`exit_code=0` |
+| E. Binance USDⓈ-M Testnet/Demo 模拟盘隔离服务（`mountainsea-trading-worker-testnet@` + `0600` 密钥 + `--api-url` 心跳租约 + 对账/下单/停机） | ✅ 离线构建、真实 `LiveNode` 对账/故障注入测试全通过（操作步骤见 [binance-testnet-demo-validation-runbook.md](data-execution-clients/binance-testnet-demo-validation-runbook.md)） | ⏳ 待配置 Testnet/Demo API Key 后实机联调签收 |
+| F. Binance USDⓈ-M Mainnet Live 正式盘隔离模板与四重门禁（`mountainsea-trading-worker-live@`） | ✅ 四重安全门禁负向测试、持仓模式错配中止与模板卫生检查 100% 离线通过（**零 Mainnet 联网**） | ⏳ 仅在完成 A–E 签收并按 [binance-live-launch-runbook.md](data-execution-clients/binance-live-launch-runbook.md) 取得独立人工书面批准后方可启动 Stage 1 |

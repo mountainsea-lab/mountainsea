@@ -681,3 +681,31 @@ fn control_plane_rejects_live_submission_on_missing_expired_or_tampered_approval
         Err(ControlError::LiveApprovalExpired { .. })
     ));
 }
+
+#[test]
+fn ops_zero_secret_live_policy_and_secrets_templates_parse_cleanly_and_default_disarmed() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let policy_path = repo_root.join("ops/binance-live-policy.example.json");
+    let policy = LiveDeploymentPolicy::from_file(&policy_path, false)
+        .expect("ops/binance-live-policy.example.json must remain valid schema_version=1");
+    assert!(!policy.armed);
+    assert!(
+        policy
+            .allowed_account_bindings
+            .contains(&AccountBinding("live:btc-main".into()))
+    );
+    assert!(
+        policy
+            .allowed_instruments
+            .contains(&InstrumentId("BTCUSDT-PERP.BINANCE".into()))
+    );
+
+    // On Unix hosts, ScopedFileSecretProvider rejects repo files whose mode is not 0600, so parse
+    // a copy or verify the schema via from_toml_str.
+    let live_secrets_text = fs::read_to_string(repo_root.join("ops/binance-live-secrets.example"))
+        .expect("ops/binance-live-secrets.example must exist");
+    let provider =
+        ScopedFileSecretProvider::from_toml_str(&live_secrets_text, Duration::from_secs(60))
+            .expect("ops/binance-live-secrets.example must parse cleanly");
+    let _ = provider;
+}

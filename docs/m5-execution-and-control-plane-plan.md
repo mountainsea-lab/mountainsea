@@ -1,6 +1,6 @@
 # M5 开发任务规划：交易所执行客户端（模拟盘 / 正式盘）与控制面生产化
 
-> 状态：M5.1 / M5.2（离线验收完成，实网手册就绪）/ M5.4 / M5.3（离线实现、四重安全门禁测试与人工上线手册完成，严禁自动实盘下单）均已落地；下一步推进 M5.5（隔离部署模板与 Linux 宿主签收）。
+> 状态：M5.1 → M5.5 **全部本地工程实现、隔离模板、安全测试与验证脚本已完成**；待人工在本地代理执行 M5.2 Testnet/Demo 实网联调并在 `VM-0-14-ubuntu` 执行 Linux 宿主签收（严禁未经明确批准直接启用正式盘真实资金下单）。
 > 创建日期：2026-12-18
 > 前置基线：M1–M4（M4.1 → M4.5）已全部完成并推送至 `origin/dev`（`382abd6`）；`../nautilus_trader` 锁定 `09036241d0c2bd98b4d24fa779945d01394769ec`（v0.70.0，零改动）。
 > 架构与历史基线：[trading-platform-architecture.md](trading-platform-architecture.md)、[config-driven-client-builders.md](data-execution-clients/config-driven-client-builders.md)、[config-driven-client-builders-implementation-plan.md](data-execution-clients/config-driven-client-builders-implementation-plan.md)（承接原 TASK8）。
@@ -221,8 +221,8 @@ flowchart LR
   - 在 `VM-0-14-ubuntu` 执行离线全量构建、测试、Clippy 与 Testnet/Demo 端到端实测签收，并回填 [mvp-v1-linux-deployment-runbook.md](mvp-v1-linux-deployment-runbook.md)。
 
 **验收标准**：
-- [ ] 新增 systemd 模板、secret 模板与 `verify-mvp-linux.sh` 检查通过（LF 换行、零真实密钥）；
-- [ ] 目标 Linux 宿主 `VM-0-14-ubuntu` 全量构建、离线验证与 Testnet/Demo 模拟盘运行签收完成。
+- [x] 新增隔离 systemd 模板（`deploy/systemd/mountainsea-trading-worker-testnet@.service`、`deploy/systemd/mountainsea-trading-worker-live@.service`，含独立用户与 `InaccessiblePaths=` 跨域隔离）、零密钥模板（`ops/binance-live-secrets.example`、`ops/trading-worker-testnet.env.example`、`ops/trading-worker-live.env.example`、`examples/binance-usdm-btc-live.example.toml`）与升级版 7 阶段 `deploy/scripts/verify-mvp-linux.sh`（LF 换行、零私钥、零默认 `ARMED=true`、8 项依赖/特性隔离门与非 Live 二进制拒收实盘验证）全部就绪并本地校验通过；
+- [ ] 目标 Linux 宿主 `VM-0-14-ubuntu` 全量构建、离线脚本复验与 Testnet/Demo 模拟盘运行签收（待同步至目标 Linux 服务器执行并回填 [mvp-v1-linux-deployment-runbook.md](mvp-v1-linux-deployment-runbook.md)）。
 
 ---
 
@@ -236,7 +236,7 @@ flowchart LR
 | **M5.2** | `binance-usdm-exec` + Binance USDⓈ-M 模拟盘（Testnet/Demo 双支持）执行客户端 + 对账 + `ObservedExecutionClient` | M5.1 | 仅模拟盘，禁止 Live 凭证 | ✅ 离线实现与验收完成（待提供 Testnet/Demo API Key 执行代理实网联调） |
 | **M5.4** | Worker 心跳租约 + SQLite 持久化后端 + 远程 HTTP CLI / Worker 模式 | M5.1 | 零 Nautilus 渗透控制面 | ✅ 已完成（离线单测、SQLite 契约测试、远程 HTTP 端到端集成测试、严格 Clippy 与 7 项隔离门全通过） |
 | **M5.3** | `binance-usdm-live-exec` + Binance USDⓈ-M 正式盘执行客户端 + 四重审批/白名单/风控门禁 + 持仓模式强对齐（原 TASK8） | M5.2、M5.4 | **需独立人工审批，严禁自动实盘下单** | ✅ 离线实现、负向门禁/故障注入测试与人工上线手册完成（零 Mainnet 联网） |
-| **M5.5** | Testnet/Live 隔离 systemd 模板 + `verify-mvp-linux.sh` 更新 + `VM-0-14-ubuntu` 签收 | M5.2、M5.3、M5.4 | 最小权限、零真实密钥入库 | ⏳ 待启动 |
+| **M5.5** | Testnet/Live 隔离 systemd 模板 + 零密钥模板 + 7 阶段 `verify-mvp-linux.sh` 升级 + Linux 手册更新 | M5.2、M5.3、M5.4 | 最小权限、零真实密钥入库 | ✅ 模板/脚本/文档本地交付完成（待 `VM-0-14-ubuntu` 实机签收） |
 
 ---
 

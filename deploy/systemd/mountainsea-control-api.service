@@ -9,9 +9,11 @@ Type=simple
 User=mountainsea
 Group=mountainsea
 WorkingDirectory=/opt/mountainsea
+Environment=MOUNTAINSEA_CONTROL_STORAGE=json
 EnvironmentFile=-/etc/mountainsea/control-api.env
 ExecStart=/opt/mountainsea/bin/mountainsea-control-api \
   --state-dir /var/lib/mountainsea/control \
+  --storage ${MOUNTAINSEA_CONTROL_STORAGE} \
   --bind 127.0.0.1:8080
 Restart=on-failure
 RestartSec=3s

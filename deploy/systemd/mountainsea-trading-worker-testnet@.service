@@ -1,0 +1,50 @@
+[Unit]
+Description=MountainSea Binance USD-M Testnet/Demo Trading Worker (run_id=%i)
+Documentation=file:///opt/mountainsea/docs/data-execution-clients/binance-testnet-demo-validation-runbook.md
+After=network-online.target mountainsea-control-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mountainsea-testnet
+Group=mountainsea-testnet
+WorkingDirectory=/var/lib/mountainsea-testnet
+# Defaults keep Mainnet Live permanently disarmed and communicate with control plane over HTTP.
+Environment=MOUNTAINSEA_LIVE_EXECUTION_ARMED=false
+Environment=MOUNTAINSEA_CONTROL_API_URL=http://127.0.0.1:8080
+Environment=MOUNTAINSEA_WORKER_LEASE_TTL_MS=15000
+# Copy ops/trading-worker-testnet.env.example to /etc/mountainsea-testnet/trading-worker-testnet.env (0600).
+# Copy ops/binance-testnet-secrets.example to /etc/mountainsea-testnet/testnet-secrets.toml (0600).
+# NEVER place Mainnet Live API keys in Testnet/Demo secret files.
+EnvironmentFile=/etc/mountainsea-testnet/trading-worker-testnet.env
+# Binary in /opt/mountainsea-testnet/bin MUST be built with `--no-default-features --features binance-usdm-exec`
+# (NEVER with `binance-usdm-live-exec`).
+ExecStart=/opt/mountainsea-testnet/bin/mountainsea-trading-worker \
+  control-run \
+  --api-url ${MOUNTAINSEA_CONTROL_API_URL} \
+  --run-id %i \
+  --poll-ms 250 \
+  --worker-id testnet-%i \
+  --lease-ttl-ms ${MOUNTAINSEA_WORKER_LEASE_TTL_MS} \
+  --secrets-file /etc/mountainsea-testnet/testnet-secrets.toml
+
+# Never blindly restart a venue trading worker; new attempts must advance generation via control plane.
+Restart=no
+KillSignal=SIGINT
+TimeoutStopSec=35s
+
+# Process and filesystem hardening + cross-environment isolation
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/etc/mountainsea-testnet
+ReadWritePaths=/var/lib/mountainsea-testnet
+InaccessiblePaths=-/etc/mountainsea-live -/var/lib/mountainsea-live -/opt/mountainsea-live -/var/lib/mountainsea/control -/var/lib/mountainsea/datasets
+
+[Install]
+WantedBy=multi-user.target

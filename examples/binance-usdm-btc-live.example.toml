@@ -1,0 +1,62 @@
+# Example Binance USD-M Futures Mainnet Live Stage-1 connectivity run specification.
+#
+# SAFETY NOTICE:
+# - Zero credentials live in this file; `credential_ref` is an opaque reference resolved strictly
+#   in-process by `ScopedFileSecretProvider` (see `ops/binance-live-secrets.example`).
+# - Uses the order-free `smoke.exec-tester@1.0.0` strategy for Stage-1 Mainnet connectivity,
+#   position-mode alignment (`query_hedge_mode()`), startup reconciliation, and bounded shutdown
+#   verification (zero orders submitted).
+# - Rejected unless ALL 4 Live safety gates pass:
+#     1. Compiled with opt-in `--features binance-usdm-live-exec`
+#     2. Persisted unexpired control-plane approval matching exact `(run_id, generation, spec_hash)`
+#     3. `MOUNTAINSEA_LIVE_EXECUTION_ARMED=true` + account & instrument allowlisted in `live-policy.json`
+#     4. All 4 explicit `risk.limits` configured within deployment `hard_ceiling`
+# - See `docs/data-execution-clients/binance-live-launch-runbook.md` before any manual launch.
+
+schema_version = 1
+run_id = "example-btc-live-stage1"
+trading_profile = "live"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[[clients.data]]
+id = "binance-live-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "trades"]
+
+[clients.execution]
+id = "binance-live-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+account_binding = "live:btc-main"
+credential_ref = "secret:binance:live:btc-main"
+oms_mode = "netting"
+margin_mode = "isolated"
+default_leverage = 2
+use_ws_trading = true
+on_stop_policy = "cancel_open_orders"
+live_approval_ref = "apr-live-stage1-placeholder"
+
+[clients.execution.reconciliation]
+enabled = true
+lookback_mins = 60
+open_check_interval_secs = 10
+position_check_interval_secs = 30
+
+[risk]
+profile = "live-strict"
+
+[risk.limits]
+max_order_notional_usdt = "100.00"
+max_position_notional_usdt = "250.00"
+max_daily_loss_usdt = "50.00"
+max_orders_per_minute = 6
+allowed_sides = "both"

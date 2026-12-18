@@ -264,13 +264,25 @@ max_position_notional_usdt = "1000.00"
 max_daily_loss_usdt = "100.00"
 max_orders_per_minute = 10
 "#;
+    let live_example_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/binance-usdm-btc-live.example.toml");
     let live_result = validate_text(live);
+    let live_example_result = validate_file(&live_example_path);
     #[cfg(feature = "binance-usdm-live-exec")]
     {
         let report = live_result.unwrap();
         assert_eq!(report.profile, "live");
         assert!(report.static_only);
         assert!(report.capabilities.contains(&"binance-usdm-live-execution"));
+
+        let example_report = live_example_result.unwrap();
+        assert_eq!(example_report.profile, "live");
+        assert!(example_report.static_only);
+        assert!(
+            example_report
+                .capabilities
+                .contains(&"binance-usdm-live-execution")
+        );
     }
     #[cfg(all(feature = "binance-usdm-data", not(feature = "binance-usdm-live-exec")))]
     {
@@ -284,6 +296,13 @@ max_orders_per_minute = 10
         );
         assert!(!live_err.to_string().contains("REF_SENTINEL_LIVE"));
         assert!(!live_err.to_string().contains("APPROVAL_SENTINEL_LIVE"));
+        assert_eq!(
+            live_example_result.unwrap_err(),
+            CliError::FeatureUnavailable {
+                capability: "Binance USD-M Live execution",
+                required_feature: "binance-usdm-live-exec",
+            }
+        );
     }
     #[cfg(not(feature = "binance-usdm-data"))]
     {
@@ -297,5 +316,12 @@ max_orders_per_minute = 10
         );
         assert!(!live_err.to_string().contains("REF_SENTINEL_LIVE"));
         assert!(!live_err.to_string().contains("APPROVAL_SENTINEL_LIVE"));
+        assert_eq!(
+            live_example_result.unwrap_err(),
+            CliError::FeatureUnavailable {
+                capability: "Binance USD-M public data",
+                required_feature: "binance-usdm-data",
+            }
+        );
     }
 }
