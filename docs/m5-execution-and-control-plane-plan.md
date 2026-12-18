@@ -1,6 +1,6 @@
 # M5 开发任务规划：交易所执行客户端（模拟盘 / 正式盘）与控制面生产化
 
-> 状态：已确认核心决策，M5.1 实施中（按 `M5.1 -> M5.2 -> M5.4 -> M5.3 -> M5.5` 顺序推进；严禁未经明确批准直接启用正式盘真实资金下单）。
+> 状态：M5.1 已完成并验证通过；下一步推进 M5.2（按已确认顺序 `M5.1 -> M5.2 -> M5.4 -> M5.3 -> M5.5`；严禁未经明确批准直接启用正式盘真实资金下单）。
 > 创建日期：2026-12-18
 > 前置基线：M1–M4（M4.1 → M4.5）已全部完成并推送至 `origin/dev`（`382abd6`）；`../nautilus_trader` 锁定 `09036241d0c2bd98b4d24fa779945d01394769ec`（v0.70.0，零改动）。
 > 架构与历史基线：[trading-platform-architecture.md](trading-platform-architecture.md)、[config-driven-client-builders.md](data-execution-clients/config-driven-client-builders.md)、[config-driven-client-builders-implementation-plan.md](data-execution-clients/config-driven-client-builders-implementation-plan.md)（承接原 TASK8）。
@@ -116,9 +116,9 @@ flowchart LR
   - 新增受控 `ScopedFileSecretProvider` / `ScopedEnvSecretProvider`：通过部署级只读映射文件（`0600` 权限检查）或受控变量前缀将 `SecretRef` 绑定到精确的 `(trading_profile, environment, account_binding)` 作用域；**跨环境解析（如 `paper/testnet` 请求 `live` key，或 `live` 请求 `testnet` key）直接返回 `SecretError::ScopeMismatch`**。
 
 **验收标准**：
-- [ ] `mountainsea-core` / `mountainsea-control` 覆盖全部正反向矩阵测试（Sandbox 兼容、`spec_hash` 稳定性、Testnet/Demo 缺凭证拒绝、Data/Exec 环境错配拒绝、Live 缺审批/缺硬风控限额拒绝）；
-- [ ] `mountainsea-worker` 凭证边界单测：验证 scope 隔离、租约过期拒绝、Drop 清零、错误/日志/序列化零哨兵密钥泄露；
-- [ ] 依赖隔离与严格 `clippy -D warnings` 全部通过。
+- [x] `mountainsea-core` / `mountainsea-control` / `mountainsea-cli` 覆盖全部正反向矩阵测试（Sandbox 兼容、`spec_hash` 稳定性、Demo 默认 `use_ws_trading = false`、Testnet/Demo 缺凭证拒绝、Data/Exec 环境错配拒绝、Live 缺审批/缺硬风控限额拒绝、`StartVenueRun` 物理分型、`LiveApprovalRecordV1` 校验，以及 CLI 精确回报缺失 `binance-usdm-exec` / `binance-usdm-live-exec` 特性）；
+- [x] `mountainsea-worker` 凭证边界单测（`ScopedFileSecretProvider` + `VenueApiCredentialLease` + `trading_secret_preflight`）：验证 HMAC 与 Ed25519 PEM 解析、Unix `0600` 文件权限门禁、跨环境/跨账户 scope 隔离、租约过期拒绝、Drop 清零、错误/日志/序列化零哨兵密钥泄露；
+- [x] 6 项依赖隔离门、8 个 crate 格式检查与 9 组严格 `clippy -D warnings` 全部通过。
 
 ---
 
@@ -232,7 +232,7 @@ flowchart LR
 
 | 子阶段 | 核心交付 | 依赖前置 | 安全门禁 | 状态 |
 |---|---|---|---|---|
-| **M5.1** | 多环境执行领域模型（Sandbox / Testnet / Demo / Live）+ 静态矩阵校验 + 受控只读映射文件 `SecretProvider` | M4.5 | 零联网、零下单 | 🚧 实施中 |
+| **M5.1** | 多环境执行领域模型（Sandbox / Testnet / Demo / Live）+ 静态矩阵校验 + 受控只读映射文件 `SecretProvider` | M4.5 | 零联网、零下单 | ✅ 已完成（离线全量测试、9 组 Clippy 与 6 项隔离门全通过） |
 | **M5.2** | `binance-usdm-exec` + Binance USDⓈ-M 模拟盘（Testnet/Demo 双支持）执行客户端 + 对账 + `ObservedExecutionClient` | M5.1 | 仅模拟盘，禁止 Live 凭证 | ⏳ 待启动 |
 | **M5.4** | Worker 心跳租约 + SQLite 持久化后端 + 远程 HTTP CLI / Worker 模式 | M5.1 | 零 Nautilus 渗透控制面 | ⏳ 待启动 |
 | **M5.3** | `binance-usdm-live-exec` + Binance USDⓈ-M 正式盘执行客户端 + 四重审批/白名单/风控门禁（原 TASK8） | M5.2、M5.4 | **需独立人工审批，严禁自动实盘下单** | ⏳ 待启动 |
