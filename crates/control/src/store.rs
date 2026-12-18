@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ControlError,
     telemetry::ControlTelemetrySummary,
-    wire::{WorkerCommandEnvelopeV1, WorkerStopPolicyV1},
+    wire::{LiveApprovalRecordV1, WorkerCommandEnvelopeV1, WorkerStopPolicyV1},
 };
 
 pub const CONTROL_STATE_SCHEMA_VERSION_V1: u32 = 1;
@@ -27,6 +27,8 @@ pub const BACKTEST_PROTOCOL_VERSION_V1: u32 = 1;
 pub const DEFAULT_WORKER_LEASE_TTL_MS: u64 = 15_000;
 pub const MIN_WORKER_LEASE_TTL_MS: u64 = 1_000;
 pub const MAX_WORKER_LEASE_TTL_MS: u64 = 300_000;
+pub const MIN_LIVE_APPROVAL_TTL_MS: u64 = 1_000;
+pub const MAX_LIVE_APPROVAL_TTL_MS: u64 = 86_400_000;
 
 const MAX_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -59,6 +61,7 @@ pub enum StoredRunSpec {
 #[serde(rename_all = "snake_case")]
 pub enum IdempotencyOperation {
     StartPaperRun,
+    StartLiveRun,
     StartBacktestRun,
     StopRun,
     PauseStrategy,
@@ -230,6 +233,8 @@ pub struct ControlStateSnapshot {
     pub runs: BTreeMap<String, RunRecord>,
     pub idempotency_index: BTreeMap<String, IdempotencyEntry>,
     pub outbox: Vec<CommandOutboxEntry>,
+    #[serde(default)]
+    pub approvals: BTreeMap<String, LiveApprovalRecordV1>,
 }
 
 impl Default for ControlStateSnapshot {
@@ -240,6 +245,7 @@ impl Default for ControlStateSnapshot {
             runs: BTreeMap::new(),
             idempotency_index: BTreeMap::new(),
             outbox: Vec::new(),
+            approvals: BTreeMap::new(),
         }
     }
 }

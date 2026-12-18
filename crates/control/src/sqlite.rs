@@ -15,16 +15,19 @@ use crate::{
     AUDIT_SCHEMA_VERSION_V1, AuditEventDraft, AuditEventV1, AuditLog, AuditQuery,
     CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlError, ControlFillRecord,
     ControlOrderEventRecord, ControlStateSnapshot, FillEventInput, IdempotencyEntry,
-    OrderEventInput, RunRecord, RunStore, TELEMETRY_SCHEMA_VERSION_V1, TelemetryQuery,
-    TelemetryStore,
+    LiveApprovalRecordV1, OrderEventInput, RunRecord, RunStore, TELEMETRY_SCHEMA_VERSION_V1,
+    TelemetryQuery, TelemetryStore,
 };
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_control_plane_v1.sql");
+const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_live_approvals_v1.sql");
 
 /// Versioned embedded SQL migrations applied atomically on database open.
-pub const SQLITE_MIGRATIONS: &[(i64, &str, &str)] =
-    &[(1, "0001_control_plane_v1", MIGRATION_0001_SQL)];
+pub const SQLITE_MIGRATIONS: &[(i64, &str, &str)] = &[
+    (1, "0001_control_plane_v1", MIGRATION_0001_SQL),
+    (2, "0002_live_approvals_v1", MIGRATION_0002_SQL),
+];
 
 /// Shared handle to a WAL-mode SQLite control-plane database with versioned migrations.
 #[derive(Clone, Debug)]
@@ -277,12 +280,39 @@ impl RunStore for SqliteRunStore {
             }
         }
 
+        let mut approvals = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT approval_ref, record_json FROM live_approvals ORDER BY approval_ref ASC")
+                .map_err(|_| {
+                    ControlError::Storage("failed to query sqlite live_approvals".into())
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| {
+                    ControlError::Storage("failed to iterate sqlite live_approvals".into())
+                })?;
+            for row in rows {
+                let (approval_ref, raw_json) = row.map_err(|_| {
+                    ControlError::Storage("failed to decode sqlite live_approval row".into())
+                })?;
+                let record: LiveApprovalRecordV1 =
+                    serde_json::from_str(&raw_json).map_err(|_| {
+                        ControlError::Storage("corrupt live approval JSON in sqlite store".into())
+                    })?;
+                approvals.insert(approval_ref, record);
+            }
+        }
+
         Ok(ControlStateSnapshot {
             schema_version,
             next_command_seq,
             runs,
             idempotency_index,
             outbox,
+            approvals,
         })
     }
 
@@ -423,6 +453,43 @@ impl RunStore for SqliteRunStore {
                     ])
                     .map_err(|_| {
                         ControlError::Storage("failed to insert sqlite outbox row".into())
+                    })?;
+            }
+        }
+
+        tx.execute("DELETE FROM live_approvals", []).map_err(|_| {
+            ControlError::Storage("failed to refresh sqlite live_approvals table".into())
+        })?;
+        {
+            let mut insert_approval = tx
+                .prepare(
+                    "INSERT INTO live_approvals (
+                        approval_ref, run_id, generation, expires_at_unix_ms, record_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|_| {
+                    ControlError::Storage("failed to prepare sqlite live_approval insert".into())
+                })?;
+            for (approval_ref, record) in &snapshot.approvals {
+                let record_json = serde_json::to_string(record).map_err(|_| {
+                    ControlError::Storage("failed to serialize live approval for sqlite".into())
+                })?;
+                let generation = i64::try_from(record.generation).map_err(|_| {
+                    ControlError::Storage("generation exceeds sqlite integer range".into())
+                })?;
+                let expires_at = i64::try_from(record.expires_at_unix_ms).map_err(|_| {
+                    ControlError::Storage("timestamp exceeds sqlite integer range".into())
+                })?;
+                insert_approval
+                    .execute(params![
+                        approval_ref,
+                        &record.run_id,
+                        generation,
+                        expires_at,
+                        record_json,
+                    ])
+                    .map_err(|_| {
+                        ControlError::Storage("failed to insert sqlite live_approval row".into())
                     })?;
             }
         }
@@ -980,7 +1047,7 @@ mod tests {
 
         let sqlite_dir = tempfile::tempdir().unwrap();
         let sqlite_db = SqliteControlDatabase::in_state_dir(sqlite_dir.path()).unwrap();
-        assert_eq!(sqlite_db.applied_migrations().unwrap(), vec![1]);
+        assert_eq!(sqlite_db.applied_migrations().unwrap(), vec![1, 2]);
         let sqlite_clock = Arc::new(FixedClock::new(20_000));
         let sqlite_control =
             LocalRunControl::new(sqlite_db.run_store(), sqlite_db.audit_log(), sqlite_clock)
@@ -992,7 +1059,7 @@ mod tests {
 
         // Reopen the same SQLite database file and verify durable persistence + idempotent migrations.
         let reopened = SqliteControlDatabase::in_state_dir(sqlite_dir.path()).unwrap();
-        assert_eq!(reopened.applied_migrations().unwrap(), vec![1]);
+        assert_eq!(reopened.applied_migrations().unwrap(), vec![1, 2]);
         let persisted_snapshot = reopened.run_store().load_snapshot().unwrap();
         assert_eq!(
             persisted_snapshot.runs.get("paper-contract"),

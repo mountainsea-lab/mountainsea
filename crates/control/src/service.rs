@@ -30,8 +30,9 @@ use crate::{
         BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
         CommandOutboxEntry, ControlStateSnapshot, DEFAULT_WORKER_LEASE_TTL_MS, DesiredRunState,
         IdempotencyEntry, IdempotencyOperation, InMemoryRunStore, JsonFileRunStore,
-        MAX_WORKER_LEASE_TTL_MS, MIN_WORKER_LEASE_TTL_MS, OutboxCommandStatus, OutboxPayload,
-        PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec, WorkerLeaseV1,
+        MAX_LIVE_APPROVAL_TTL_MS, MAX_WORKER_LEASE_TTL_MS, MIN_LIVE_APPROVAL_TTL_MS,
+        MIN_WORKER_LEASE_TTL_MS, OutboxCommandStatus, OutboxPayload, PaperOutcomeRecord, RunRecord,
+        RunStore, StoredRunSpec, WorkerLeaseV1,
     },
     telemetry::{
         ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord,
@@ -39,9 +40,10 @@ use crate::{
         JsonlTelemetryStore, OrderEventInput, TelemetryQuery, TelemetryStore,
     },
     wire::{
-        ApiSubmitRunRequestV1, RuntimeControlAction, ValidatedWorkerAction,
-        WORKER_PROTOCOL_VERSION_V1, WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1,
-        WorkerStopPolicyV1, map_api_submit_request_v1, map_worker_command_envelope_v1,
+        ApiSubmitRunRequestV1, LiveApprovalRecordV1, LiveApprovalValidationError,
+        RuntimeControlAction, ValidatedWorkerAction, WORKER_PROTOCOL_VERSION_V1,
+        WorkerCommandEnvelopeV1, WorkerCommandV1, WorkerRunSpecV1, WorkerStopPolicyV1,
+        map_api_submit_request_v1, map_worker_command_envelope_v1,
     },
 };
 
@@ -299,6 +301,25 @@ pub struct WorkerHeartbeatCommand {
     pub telemetry: Option<PaperTelemetryProjection>,
 }
 
+/// Command recording an operator approval for an exact Live `(run_id, generation, spec_hash)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveLiveRunCommand {
+    pub approval_ref: String,
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub approved_by: String,
+    pub ttl_ms: u64,
+    pub reason: String,
+}
+
+/// Fenced Live execution start command paired with its re-verified approval record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedLiveCommand {
+    pub command: ClaimedVenueCommand,
+    pub approval: LiveApprovalRecordV1,
+}
+
 /// Control-plane acknowledgement returned after a fenced worker heartbeat / lease renewal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerHeartbeatResult {
@@ -396,6 +417,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
     }
 
     /// Validates an API v1 submission request and persists/dispatches it idempotently.
+    /// Live runs are strictly routed through [`Self::submit_live_run`] requiring a valid approval.
     pub fn submit_api_request_v1(
         &self,
         request: ApiSubmitRunRequestV1,
@@ -403,7 +425,397 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
     ) -> Result<SubmitRunResult, ControlError> {
         let generation = request.generation;
         let validated = map_api_submit_request_v1(request)?;
-        self.submit_paper_run(validated.into_start_command(generation), authorization_refs)
+        if validated.spec.trading_profile == TradingProfile::Live {
+            self.submit_live_run(validated.into_start_command(generation), authorization_refs)
+        } else {
+            self.submit_paper_run(validated.into_start_command(generation), authorization_refs)
+        }
+    }
+
+    /// Persists an audited operator approval bound to an exact Live `(run_id, generation, spec_hash)`.
+    pub fn approve_live_run(
+        &self,
+        command: ApproveLiveRunCommand,
+    ) -> Result<LiveApprovalRecordV1, ControlError> {
+        let approval_ref = command.approval_ref.trim().to_owned();
+        let approved_by = command.approved_by.trim().to_owned();
+        let reason = sanitize_free_text(&command.reason, MAX_DETAIL_CHARS);
+        if approval_ref.is_empty()
+            || approval_ref.len() > 128
+            || approval_ref
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(ControlError::Rejected(
+                "approval_ref must be 1..=128 non-whitespace printable characters".into(),
+            ));
+        }
+        if approved_by.is_empty()
+            || approved_by.len() > 128
+            || approved_by.chars().any(char::is_control)
+        {
+            return Err(ControlError::Rejected(
+                "approved_by must be 1..=128 printable characters".into(),
+            ));
+        }
+        if reason.is_empty() {
+            return Err(ControlError::Rejected(
+                "approval reason must not be empty".into(),
+            ));
+        }
+        if command.run_id.0.trim().is_empty() {
+            return Err(ControlError::Rejected(
+                "approval run_id must not be empty".into(),
+            ));
+        }
+        if command.generation == 0 {
+            return Err(ControlError::Rejected(
+                "live approval requires an explicit generation >= 1".into(),
+            ));
+        }
+        if !(MIN_LIVE_APPROVAL_TTL_MS..=MAX_LIVE_APPROVAL_TTL_MS).contains(&command.ttl_ms) {
+            return Err(ControlError::Rejected(format!(
+                "approval ttl_ms must be within {MIN_LIVE_APPROVAL_TTL_MS}..={MAX_LIVE_APPROVAL_TTL_MS}"
+            )));
+        }
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        if let Some(existing) = snapshot.approvals.get(&approval_ref).cloned() {
+            let expected_ref = ApprovalRef(approval_ref.clone());
+            if existing.approved_by == approved_by
+                && existing
+                    .validate_for(
+                        &command.run_id,
+                        command.generation,
+                        command.spec_hash,
+                        &expected_ref,
+                        now_ms,
+                    )
+                    .is_ok()
+            {
+                return Ok(existing);
+            }
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::LiveRunApprovalRejected,
+                run_id: command.run_id.0.clone(),
+                generation: command.generation,
+                spec_hash_hex: Some(command.spec_hash.to_hex()),
+                command_id: None,
+                from_state: None,
+                to_state: None,
+                detail: "conflicting reuse of existing live approval reference rejected".into(),
+            })?;
+            return Err(ControlError::ApprovalSpecMismatch {
+                run_id: command.run_id.0,
+            });
+        }
+
+        let record = LiveApprovalRecordV1 {
+            approval_ref: approval_ref.clone(),
+            run_id: command.run_id.0.clone(),
+            generation: command.generation,
+            spec_hash: command.spec_hash,
+            approved_by: approved_by.clone(),
+            approved_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms.saturating_add(command.ttl_ms),
+            reason: reason.clone(),
+        };
+        snapshot.approvals.insert(approval_ref, record.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::LiveRunApproved,
+            run_id: record.run_id.clone(),
+            generation: record.generation,
+            spec_hash_hex: Some(record.spec_hash.to_hex()),
+            command_id: None,
+            from_state: None,
+            to_state: None,
+            detail: format!(
+                "live execution approved by {approved_by} (ttl_ms={}): {reason}",
+                command.ttl_ms
+            ),
+        })?;
+        Ok(record)
+    }
+
+    pub fn get_live_approval(
+        &self,
+        approval_ref: &ApprovalRef,
+    ) -> Result<Option<LiveApprovalRecordV1>, ControlError> {
+        let _guard = self.lock()?;
+        let snapshot = self.store.load_snapshot()?;
+        Ok(snapshot.approvals.get(&approval_ref.0).cloned())
+    }
+
+    pub fn list_live_approvals(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<Vec<LiveApprovalRecordV1>, ControlError> {
+        let _guard = self.lock()?;
+        let snapshot = self.store.load_snapshot()?;
+        Ok(snapshot
+            .approvals
+            .into_values()
+            .filter(|rec| run_id.is_none_or(|target| rec.run_id == target.0))
+            .collect())
+    }
+
+    /// Persists and dispatches a Mainnet Live trading run ONLY after verifying a persisted,
+    /// unexpired [`LiveApprovalRecordV1`] matching the exact `(run_id, generation, spec_hash)`.
+    pub fn submit_live_run(
+        &self,
+        command: StartRunCommand,
+        authorization_refs: Vec<String>,
+    ) -> Result<SubmitRunResult, ControlError> {
+        let idempotency_key = validate_idempotency_key(command.idempotency_key)?;
+        validate_static(&command.spec)?;
+        if command.spec.trading_profile != TradingProfile::Live
+            || command.spec.kind != RunKind::Trading
+            || command.spec.execution.mode != mountainsea_core::ExecutionMode::Venue
+            || command.spec.execution.environment != Some(ExecutionEnvironment::Live)
+        {
+            return Err(ControlError::Rejected(
+                "submit_live_run requires TradingProfile::Live + Venue + ExecutionEnvironment::Live"
+                    .into(),
+            ));
+        }
+        let Some(approval_ref) = command.spec.execution.live_approval_ref.clone() else {
+            return Err(ControlError::LiveApprovalRequired {
+                run_id: command.spec.run_id.0,
+            });
+        };
+        let spec_hash = canonical_spec_hash(&command.spec);
+        let spec_hash_hex = spec_hash.to_hex();
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        if let Some(existing_idem) = snapshot.idempotency_index.get(&idempotency_key).cloned() {
+            let matches = existing_idem.operation == IdempotencyOperation::StartLiveRun
+                && existing_idem.run_id == command.spec.run_id
+                && existing_idem.spec_hash == spec_hash
+                && (command.generation == 0 || command.generation == existing_idem.generation);
+            if !matches {
+                self.append_rejection(
+                    now_ms,
+                    &command.spec.run_id.0,
+                    command.generation,
+                    Some(&spec_hash_hex),
+                    None,
+                    "idempotency key conflict on live run submission",
+                )?;
+                return Err(ControlError::IdempotencyConflict {
+                    run_id: command.spec.run_id.0,
+                });
+            }
+            let Some(record) = snapshot.runs.get(&existing_idem.run_id.0).cloned() else {
+                return Err(ControlError::RunNotFound {
+                    run_id: existing_idem.run_id.0,
+                });
+            };
+            let command_id = existing_idem.command_id.unwrap_or_default();
+            let outbox_entry = snapshot
+                .outbox
+                .iter()
+                .find(|entry| entry.command_id == command_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::Storage(
+                        "missing outbox entry for replayed live submission".into(),
+                    )
+                })?;
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunSubmissionReplayed,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(command_id.clone()),
+                from_state: Some(record.observed_state),
+                to_state: Some(record.observed_state),
+                detail: "idempotent replay of Live run submission".into(),
+            })?;
+            return Ok(SubmitRunResult {
+                accepted: StartRunAccepted {
+                    run_id: record.run_id.clone(),
+                    generation: record.generation,
+                },
+                replayed: true,
+                spec_hash: record.spec_hash,
+                spec_hash_hex: record.spec_hash_hex.clone(),
+                command_id,
+                record,
+                outbox_entry,
+            });
+        }
+
+        let generation = resolve_new_generation(
+            snapshot.runs.get(&command.spec.run_id.0),
+            command.generation,
+            &command.spec.run_id.0,
+        )?;
+
+        let Some(approval) = snapshot.approvals.get(&approval_ref.0) else {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::LiveRunApprovalRejected,
+                run_id: command.spec.run_id.0.clone(),
+                generation,
+                spec_hash_hex: Some(spec_hash_hex),
+                command_id: None,
+                from_state: None,
+                to_state: None,
+                detail: "live run rejected: approval record not found".into(),
+            })?;
+            return Err(ControlError::LiveApprovalRequired {
+                run_id: command.spec.run_id.0,
+            });
+        };
+        if let Err(err) = approval.validate_for(
+            &command.spec.run_id,
+            generation,
+            spec_hash,
+            &approval_ref,
+            now_ms,
+        ) {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::LiveRunApprovalRejected,
+                run_id: command.spec.run_id.0.clone(),
+                generation,
+                spec_hash_hex: Some(spec_hash_hex),
+                command_id: None,
+                from_state: None,
+                to_state: None,
+                detail: format!("live run rejected: {err}"),
+            })?;
+            return Err(match err {
+                LiveApprovalValidationError::Expired => ControlError::LiveApprovalExpired {
+                    run_id: command.spec.run_id.0,
+                },
+                _ => ControlError::ApprovalSpecMismatch {
+                    run_id: command.spec.run_id.0,
+                },
+            });
+        }
+
+        let command_id = allocate_command_id(&mut snapshot, "live-start");
+        let run_spec_wire = WorkerRunSpecV1::from_run_spec(&command.spec)?;
+        let envelope = WorkerCommandEnvelopeV1 {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            command_id: command_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+            run_id: command.spec.run_id.0.clone(),
+            generation,
+            expires_at_unix_ms: now_ms.saturating_add(self.command_ttl_ms),
+            spec_hash,
+            command: WorkerCommandV1::StartVenueRun {
+                run_spec: run_spec_wire,
+                execution_environment: ExecutionEnvironment::Live,
+                authorization_refs,
+                live_approval_ref: Some(approval_ref.0),
+            },
+        };
+        map_worker_command_envelope_v1(envelope.clone())?;
+
+        let outbox_entry = CommandOutboxEntry {
+            command_id: command_id.clone(),
+            run_id: command.spec.run_id.clone(),
+            generation,
+            idempotency_key: idempotency_key.clone(),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            status: OutboxCommandStatus::Pending,
+            payload: OutboxPayload::PaperWorker(Box::new(envelope)),
+        };
+
+        let record = RunRecord {
+            run_id: command.spec.run_id.clone(),
+            kind: command.spec.kind,
+            trading_profile: TradingProfile::Live,
+            generation,
+            spec_hash,
+            spec_hash_hex: spec_hash_hex.clone(),
+            strategy_key: command.spec.strategy.key.clone(),
+            strategy_version: command.spec.strategy.version.clone(),
+            desired_state: DesiredRunState::Running,
+            observed_state: RunState::Queued,
+            spec: StoredRunSpec::Paper(Box::new(command.spec)),
+            created_at_unix_ms: now_ms,
+            updated_at_unix_ms: now_ms,
+            last_command_id: Some(command_id.clone()),
+            stop_policy: None,
+            failure_reason: None,
+            backtest_outcome: None,
+            paper_outcome: None,
+            telemetry: None,
+            worker_lease: None,
+            worker_lease_expired: false,
+        };
+
+        snapshot
+            .runs
+            .insert(record.run_id.0.clone(), record.clone());
+        snapshot.idempotency_index.insert(
+            idempotency_key.clone(),
+            IdempotencyEntry {
+                idempotency_key,
+                operation: IdempotencyOperation::StartLiveRun,
+                run_id: record.run_id.clone(),
+                generation,
+                spec_hash,
+                command_id: Some(command_id.clone()),
+                recorded_at_unix_ms: now_ms,
+            },
+        );
+        snapshot.outbox.push(outbox_entry.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::RunSubmitted,
+            run_id: record.run_id.0.clone(),
+            generation,
+            spec_hash_hex: Some(spec_hash_hex.clone()),
+            command_id: Some(command_id.clone()),
+            from_state: None,
+            to_state: Some(RunState::Queued),
+            detail: format!(
+                "approved Live run submitted for strategy {}@{}",
+                record.strategy_key, record.strategy_version
+            ),
+        })?;
+        self.audit.append(AuditEventDraft {
+            timestamp_unix_ms: now_ms,
+            kind: AuditEventKind::WorkerCommandIssued,
+            run_id: record.run_id.0.clone(),
+            generation,
+            spec_hash_hex: Some(spec_hash_hex.clone()),
+            command_id: Some(command_id.clone()),
+            from_state: Some(RunState::Queued),
+            to_state: Some(RunState::Queued),
+            detail: "issued StartVenueRun (live) command to outbox".into(),
+        })?;
+
+        Ok(SubmitRunResult {
+            accepted: StartRunAccepted {
+                run_id: record.run_id.clone(),
+                generation,
+            },
+            replayed: false,
+            spec_hash,
+            spec_hash_hex,
+            command_id,
+            record,
+            outbox_entry,
+        })
     }
 
     /// Persists a Paper run submission, assigns or checks generation fencing,
@@ -2016,6 +2428,11 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         target_run_id: Option<&RunId>,
         allowed_environments: &[ExecutionEnvironment],
     ) -> Result<Option<ClaimedVenueCommand>, ControlError> {
+        if allowed_environments.contains(&ExecutionEnvironment::Live) {
+            return Err(ControlError::Rejected(
+                "Live runs must be claimed via claim_live_start with verified approval".into(),
+            ));
+        }
         if allowed_environments.is_empty() {
             return Ok(None);
         }
@@ -2206,6 +2623,204 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
                 execution_environment,
                 authorization_refs,
                 live_approval_ref,
+            });
+            break;
+        }
+
+        if dirty {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Claims the oldest valid pending `StartVenueRun (Live)` command, re-verifying that the
+    /// bound [`LiveApprovalRecordV1`] is still present, exact, and unexpired at claim time.
+    pub fn claim_live_start(
+        &self,
+        target_run_id: Option<&RunId>,
+    ) -> Result<Option<ClaimedLiveCommand>, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+        let mut dirty = false;
+        let mut pending_audits = Vec::new();
+        let mut claimed = None;
+
+        for entry in &mut snapshot.outbox {
+            if entry.status != OutboxCommandStatus::Pending {
+                continue;
+            }
+            if let Some(target) = target_run_id
+                && entry.run_id != *target
+            {
+                continue;
+            }
+            let OutboxPayload::PaperWorker(ref envelope) = entry.payload else {
+                continue;
+            };
+            let WorkerCommandV1::StartVenueRun {
+                execution_environment: ExecutionEnvironment::Live,
+                ..
+            } = envelope.command
+            else {
+                continue;
+            };
+
+            if now_ms > envelope.expires_at_unix_ms {
+                entry.status = OutboxCommandStatus::Expired;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::WorkerCommandExpired,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(envelope.spec_hash.to_hex()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: None,
+                    to_state: None,
+                    detail: "expired pending Live StartVenueRun command before worker claim".into(),
+                });
+                continue;
+            }
+
+            let Some(record) = snapshot.runs.get_mut(&entry.run_id.0) else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                continue;
+            };
+
+            let validated = match map_worker_command_envelope_v1((**envelope).clone()) {
+                Ok(validated) => validated,
+                Err(_) => {
+                    entry.status = OutboxCommandStatus::Rejected;
+                    entry.updated_at_unix_ms = now_ms;
+                    dirty = true;
+                    continue;
+                }
+            };
+            let ValidatedWorkerAction::StartVenueRun {
+                spec,
+                execution_environment: ExecutionEnvironment::Live,
+                authorization_refs,
+                live_approval_ref: Some(approval_ref),
+            } = validated.action
+            else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                continue;
+            };
+
+            if record.kind != RunKind::Trading
+                || record.trading_profile != TradingProfile::Live
+                || record.generation != entry.generation
+                || record.desired_state != DesiredRunState::Running
+                || record.observed_state != RunState::Queued
+                || validated.spec_hash != record.spec_hash
+            {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::CommandRejected,
+                    run_id: entry.run_id.0.clone(),
+                    generation: entry.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected Live StartVenueRun failing generation/hash/state fence"
+                        .into(),
+                });
+                continue;
+            }
+
+            let Some(approval) = snapshot.approvals.get(&approval_ref.0).cloned() else {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::LiveRunApprovalRejected,
+                    run_id: record.run_id.0.clone(),
+                    generation: record.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: "rejected Live claim: approval record missing at claim time".into(),
+                });
+                continue;
+            };
+            if let Err(err) = approval.validate_for(
+                &record.run_id,
+                record.generation,
+                record.spec_hash,
+                &approval_ref,
+                now_ms,
+            ) {
+                entry.status = OutboxCommandStatus::Rejected;
+                entry.updated_at_unix_ms = now_ms;
+                dirty = true;
+                pending_audits.push(AuditEventDraft {
+                    timestamp_unix_ms: now_ms,
+                    kind: AuditEventKind::LiveRunApprovalRejected,
+                    run_id: record.run_id.0.clone(),
+                    generation: record.generation,
+                    spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                    command_id: Some(entry.command_id.clone()),
+                    from_state: Some(record.observed_state),
+                    to_state: Some(record.observed_state),
+                    detail: format!("rejected Live claim: {err}"),
+                });
+                continue;
+            }
+
+            let previous_state = record.observed_state;
+            record.observed_state =
+                previous_state
+                    .transition(RunState::Configuring)
+                    .map_err(|_| ControlError::InvalidStateTransition {
+                        run_id: record.run_id.0.clone(),
+                        from: previous_state,
+                        to: RunState::Configuring,
+                    })?;
+            record.updated_at_unix_ms = now_ms;
+            record.last_command_id = Some(entry.command_id.clone());
+            entry.status = OutboxCommandStatus::Acknowledged;
+            entry.updated_at_unix_ms = now_ms;
+            dirty = true;
+
+            pending_audits.push(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerCommandAcknowledged,
+                run_id: record.run_id.0.clone(),
+                generation: record.generation,
+                spec_hash_hex: Some(record.spec_hash_hex.clone()),
+                command_id: Some(entry.command_id.clone()),
+                from_state: Some(previous_state),
+                to_state: Some(RunState::Configuring),
+                detail: "live worker claimed approved StartVenueRun (live) command".into(),
+            });
+
+            claimed = Some(ClaimedLiveCommand {
+                command: ClaimedVenueCommand {
+                    command_id: validated.command_id,
+                    run_id: validated.run_id,
+                    generation: validated.generation,
+                    spec_hash: validated.spec_hash,
+                    spec,
+                    execution_environment: ExecutionEnvironment::Live,
+                    authorization_refs,
+                    live_approval_ref: Some(approval_ref),
+                },
+                approval,
             });
             break;
         }
@@ -4401,5 +5016,173 @@ mod tests {
         let recovered = control.get_run(&RunId("paper-lease".into())).unwrap();
         assert_eq!(recovered.observed_state, RunState::Running);
         assert!(!recovered.worker_lease_expired);
+    }
+
+    #[test]
+    fn live_approval_enforces_existence_ttl_spec_hash_binding_and_claim_isolation() {
+        let clock = Arc::new(FixedClock::new(50_000));
+        let control = LocalRunControl::new(
+            InMemoryRunStore::new(),
+            InMemoryAuditLog::new(),
+            clock.clone(),
+        );
+
+        let mut live_spec = sample_paper_spec("live-btc");
+        live_spec.trading_profile = TradingProfile::Live;
+        live_spec.data_clients[0].environment = DataEnvironment::Live;
+        live_spec.execution = ExecutionSpec {
+            id: ClientId("binance-live-exec".into()),
+            mode: mountainsea_core::ExecutionMode::Venue,
+            venue: Venue::Binance,
+            product: Product::UsdM,
+            account_binding: AccountBinding("live:btc-main".into()),
+            environment: Some(ExecutionEnvironment::Live),
+            credential_ref: Some(SecretRef("secret:binance:live:btc-main".into())),
+            oms_mode: Some(mountainsea_core::ExecutionOmsMode::Netting),
+            margin_mode: Some(mountainsea_core::ExecutionMarginMode::Cross),
+            default_leverage: Some(2),
+            use_ws_trading: Some(false),
+            reconciliation: Some(mountainsea_core::ReconciliationSpec::default()),
+            on_stop_policy: Some(mountainsea_core::StopExecutionPolicy::CancelOpenOrders),
+            live_approval_ref: Some(ApprovalRef("apr:live:btc:1".into())),
+        };
+        live_spec.risk_profile = "live-strict".into();
+        live_spec.risk_limits = Some(mountainsea_core::RiskLimitsSpec {
+            max_order_notional_usdt: Some("500.00".into()),
+            max_position_notional_usdt: Some("1000.00".into()),
+            max_daily_loss_usdt: Some("100.00".into()),
+            max_orders_per_minute: Some(10),
+            allowed_sides: None,
+        });
+        let spec_hash = canonical_spec_hash(&live_spec);
+
+        // 1. Missing approval -> LiveApprovalRequired (audited)
+        assert!(matches!(
+            control.submit_live_run(
+                StartRunCommand {
+                    idempotency_key: "live-sub-missing".into(),
+                    generation: 1,
+                    spec: live_spec.clone(),
+                },
+                vec![],
+            ),
+            Err(ControlError::LiveApprovalRequired { .. })
+        ));
+
+        // 2. Approve for exact (live-btc, gen=1, spec_hash) with 10s TTL.
+        let approved = control
+            .approve_live_run(ApproveLiveRunCommand {
+                approval_ref: "apr:live:btc:1".into(),
+                run_id: RunId("live-btc".into()),
+                generation: 1,
+                spec_hash,
+                approved_by: "ops-alice".into(),
+                ttl_ms: 10_000,
+                reason: "pre-checked live parameters".into(),
+            })
+            .unwrap();
+        assert_eq!(approved.expires_at_unix_ms, 60_000);
+
+        // 3. Modified spec_hash after approval -> ApprovalSpecMismatch!
+        let mut modified = live_spec.clone();
+        modified
+            .risk_limits
+            .as_mut()
+            .unwrap()
+            .max_order_notional_usdt = Some("999.00".into());
+        assert!(matches!(
+            control.submit_live_run(
+                StartRunCommand {
+                    idempotency_key: "live-sub-tampered".into(),
+                    generation: 1,
+                    spec: modified,
+                },
+                vec![],
+            ),
+            Err(ControlError::ApprovalSpecMismatch { .. })
+        ));
+
+        // 4. Exact spec succeeds, and Paper/Testnet claim paths CANNOT claim Live runs!
+        let submitted = control
+            .submit_live_run(
+                StartRunCommand {
+                    idempotency_key: "live-sub-ok".into(),
+                    generation: 1,
+                    spec: live_spec.clone(),
+                },
+                vec!["auth-live-1".into()],
+            )
+            .unwrap();
+        assert_eq!(submitted.record.trading_profile, TradingProfile::Live);
+        assert!(control.claim_paper_start(None).unwrap().is_none());
+        assert!(
+            control
+                .claim_venue_start(
+                    None,
+                    &[ExecutionEnvironment::Testnet, ExecutionEnvironment::Demo]
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            control.claim_venue_start(None, &[ExecutionEnvironment::Live]),
+            Err(ControlError::Rejected(_))
+        ));
+
+        // 5. Approval expires before claim -> claim_live_start refuses & audits rejection!
+        clock.advance_ms(11_000);
+        assert!(control.claim_live_start(None).unwrap().is_none());
+        let audits = control
+            .list_audit(&AuditQuery {
+                run_id: Some("live-btc".into()),
+                limit: None,
+            })
+            .unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|ev| ev.kind == AuditEventKind::LiveRunApproved)
+        );
+        assert!(
+            audits
+                .iter()
+                .any(|ev| ev.kind == AuditEventKind::LiveRunApprovalRejected)
+        );
+
+        // 6. Fresh approval on fresh run allows claim_live_start cleanly.
+        let mut live_spec2 = live_spec;
+        live_spec2.run_id = RunId("live-btc-2".into());
+        live_spec2.execution.live_approval_ref = Some(ApprovalRef("apr:live:btc:2".into()));
+        let spec_hash2 = canonical_spec_hash(&live_spec2);
+        control
+            .approve_live_run(ApproveLiveRunCommand {
+                approval_ref: "apr:live:btc:2".into(),
+                run_id: RunId("live-btc-2".into()),
+                generation: 1,
+                spec_hash: spec_hash2,
+                approved_by: "ops-alice".into(),
+                ttl_ms: 10_000,
+                reason: "fresh live launch".into(),
+            })
+            .unwrap();
+        control
+            .submit_live_run(
+                StartRunCommand {
+                    idempotency_key: "live-sub-ok-2".into(),
+                    generation: 1,
+                    spec: live_spec2,
+                },
+                vec!["auth-live-2".into()],
+            )
+            .unwrap();
+        let claimed = control
+            .claim_live_start(Some(&RunId("live-btc-2".into())))
+            .unwrap()
+            .expect("expected approved Live claim");
+        assert_eq!(
+            claimed.command.execution_environment,
+            ExecutionEnvironment::Live
+        );
+        assert_eq!(claimed.approval.approval_ref, "apr:live:btc:2");
     }
 }

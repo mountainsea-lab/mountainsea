@@ -18,6 +18,7 @@ pub use audit::{
     InMemoryAuditLog, JsonlAuditLog,
 };
 pub use http::{
+    ApiApproveLiveRunRequestV1, ApiClaimLiveStartRequestV1, ApiClaimLiveStartResponseV1,
     ApiClaimTradingStartRequestV1, ApiClaimTradingStartResponseV1, ApiClaimedTradingStartV1,
     ApiErrorResponseV1, ApiPaperOutcomeRequestV1, ApiRuntimeCommandAckRequestV1,
     ApiRuntimeControlRequestV1, ApiStopRunRequestV1, ApiSubmitBacktestRequestV1,
@@ -26,12 +27,12 @@ pub use http::{
 };
 pub use http_client::{ControlHttpClient, RemoteTelemetryView};
 pub use service::{
-    BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedRuntimeCommand,
-    ClaimedStopCommand, ClaimedVenueCommand, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock,
-    LocalRunControl, PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck,
-    RuntimeControlAccepted, RuntimeControlCommand, StopRunAccepted, StopRunCommand,
-    SubmitBacktestCommand, SubmitRunResult, SystemClock, WorkerHeartbeatCommand,
-    WorkerHeartbeatResult, WorkerStateProjection,
+    ApproveLiveRunCommand, BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedLiveCommand,
+    ClaimedPaperCommand, ClaimedRuntimeCommand, ClaimedStopCommand, ClaimedVenueCommand, Clock,
+    DEFAULT_COMMAND_TTL_MS, FixedClock, LocalRunControl, PaperOutcomeProjection,
+    PaperTelemetryProjection, RuntimeCommandAck, RuntimeControlAccepted, RuntimeControlCommand,
+    StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult, SystemClock,
+    WorkerHeartbeatCommand, WorkerHeartbeatResult, WorkerStateProjection,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
@@ -41,9 +42,9 @@ pub use store::{
     BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
     CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlStateSnapshot,
     DEFAULT_WORKER_LEASE_TTL_MS, DesiredRunState, IdempotencyEntry, IdempotencyOperation,
-    InMemoryRunStore, JsonFileRunStore, MAX_WORKER_LEASE_TTL_MS, MIN_WORKER_LEASE_TTL_MS,
-    OutboxCommandStatus, OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
-    WorkerLeaseV1,
+    InMemoryRunStore, JsonFileRunStore, MAX_LIVE_APPROVAL_TTL_MS, MAX_WORKER_LEASE_TTL_MS,
+    MIN_LIVE_APPROVAL_TTL_MS, MIN_WORKER_LEASE_TTL_MS, OutboxCommandStatus, OutboxPayload,
+    PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec, WorkerLeaseV1,
 };
 pub use telemetry::{
     ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord, ControlPositionSnapshot,
@@ -98,6 +99,12 @@ pub enum ControlError {
     },
     #[error("worker lease conflict for run {run_id}: active holder is {holder}")]
     WorkerLeaseConflict { run_id: String, holder: String },
+    #[error("live execution approval is required for run {run_id}")]
+    LiveApprovalRequired { run_id: String },
+    #[error("live execution approval has expired for run {run_id}")]
+    LiveApprovalExpired { run_id: String },
+    #[error("live execution approval does not match run/generation/spec_hash for {run_id}")]
+    ApprovalSpecMismatch { run_id: String },
     #[error("spec hash mismatch for run {run_id}")]
     SpecHashMismatch { run_id: String },
     #[error("invalid run state transition for {run_id}: {from:?} -> {to:?}")]

@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, AuditLog, AuditQuery, ClaimedPaperCommand,
-    ClaimedVenueCommand, Clock, ControlError, LocalRunControl, PaperOutcomeProjection,
-    PaperTelemetryProjection, RunStore, RuntimeCommandAck, RuntimeControlAction,
-    RuntimeControlCommand, StopRunCommand, SubmitBacktestCommand, TelemetryQuery,
-    WORKER_PROTOCOL_VERSION_V1, WorkerHeartbeatCommand, WorkerStateProjection, WorkerStopPolicyV1,
+    API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, ApproveLiveRunCommand, AuditLog, AuditQuery,
+    ClaimedLiveCommand, ClaimedPaperCommand, ClaimedVenueCommand, Clock, ControlError,
+    LocalRunControl, PaperOutcomeProjection, PaperTelemetryProjection, RunStore, RuntimeCommandAck,
+    RuntimeControlAction, RuntimeControlCommand, StopRunCommand, SubmitBacktestCommand,
+    TelemetryQuery, WORKER_PROTOCOL_VERSION_V1, WorkerHeartbeatCommand, WorkerStateProjection,
+    WorkerStopPolicyV1,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -127,6 +128,31 @@ pub struct ApiWorkerTelemetryRequestV1 {
 pub struct ApiPaperOutcomeRequestV1 {
     pub api_schema_version: u32,
     pub projection: PaperOutcomeProjection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiApproveLiveRunRequestV1 {
+    pub api_schema_version: u32,
+    pub approval_ref: String,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub approved_by: String,
+    pub ttl_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiClaimLiveStartRequestV1 {
+    pub api_schema_version: u32,
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClaimLiveStartResponseV1 {
+    pub claimed: Option<ClaimedLiveCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,7 +723,12 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         ("POST", ["v1", "runs", run_id, "runtime-commands", command_id, "ack"]) => {
             handle_ack_runtime_command(request, run_id, command_id, control)
         }
+        ("POST", ["v1", "runs", run_id, "approve"]) => {
+            handle_approve_live_run(request, run_id, control)
+        }
+        ("GET", ["v1", "approvals"]) => handle_list_approvals(request, control),
         ("POST", ["v1", "worker", "claim-start"]) => handle_claim_trading_start(request, control),
+        ("POST", ["v1", "worker", "claim-live-start"]) => handle_claim_live_start(request, control),
         ("GET", ["v1", "outbox"]) => handle_list_outbox(request, control),
         ("GET", ["v1", "audit"]) => handle_list_audit(request, control),
         (_, ["v1", "runs"])
@@ -711,13 +742,16 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         | (_, ["v1", "runs", _, "resume"])
         | (_, ["v1", "runs", _, "cancel-orders"])
         | (_, ["v1", "runs", _, "flatten"])
+        | (_, ["v1", "runs", _, "approve"])
         | (_, ["v1", "runs", _, "heartbeat"])
         | (_, ["v1", "runs", _, "state"])
         | (_, ["v1", "runs", _, "outcome", "paper"])
         | (_, ["v1", "runs", _, "poll-stop"])
         | (_, ["v1", "runs", _, "runtime-commands"])
         | (_, ["v1", "runs", _, "runtime-commands", _, "ack"])
+        | (_, ["v1", "approvals"])
         | (_, ["v1", "worker", "claim-start"])
+        | (_, ["v1", "worker", "claim-live-start"])
         | (_, ["v1", "outbox"])
         | (_, ["v1", "audit"]) => method_not_allowed(),
         _ => HttpResponse::error(404, "Not Found", "not_found", "route not found"),
@@ -1238,6 +1272,93 @@ fn handle_claim_trading_start<S: RunStore, A: AuditLog, C: Clock>(
     }
 }
 
+fn handle_approve_live_run<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiApproveLiveRunRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiApproveLiveRunRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.approve_live_run(ApproveLiveRunCommand {
+        approval_ref: payload.approval_ref,
+        run_id: RunId(run_id.to_owned()),
+        generation: payload.generation,
+        spec_hash: payload.spec_hash,
+        approved_by: payload.approved_by,
+        ttl_ms: payload.ttl_ms,
+        reason: payload.reason,
+    }) {
+        Ok(record) => HttpResponse::json(201, "Created", &json!(record)),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_list_approvals<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let run_id = request.query.get("run_id").map(|id| RunId(id.clone()));
+    match control.list_live_approvals(run_id.as_ref()) {
+        Ok(approvals) => HttpResponse::json(200, "OK", &json!({ "approvals": approvals })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_claim_live_start<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiClaimLiveStartRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiClaimLiveStartRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    let target = payload.run_id.map(RunId);
+    match control.claim_live_start(target.as_ref()) {
+        Ok(claimed) => {
+            HttpResponse::json(200, "OK", &json!(ApiClaimLiveStartResponseV1 { claimed }))
+        }
+        Err(error) => map_control_error(error),
+    }
+}
+
 fn handle_list_outbox<S: RunStore, A: AuditLog, C: Clock>(
     request: &HttpRequest,
     control: &LocalRunControl<S, A, C>,
@@ -1413,6 +1534,18 @@ fn map_control_error(error: ControlError) -> HttpResponse {
         }
         ControlError::WorkerLeaseConflict { .. } => {
             HttpResponse::error(409, "Conflict", "worker_lease_conflict", error.to_string())
+        }
+        ControlError::LiveApprovalRequired { .. } => HttpResponse::error(
+            403,
+            "Forbidden",
+            "live_approval_required",
+            error.to_string(),
+        ),
+        ControlError::LiveApprovalExpired { .. } => {
+            HttpResponse::error(403, "Forbidden", "live_approval_expired", error.to_string())
+        }
+        ControlError::ApprovalSpecMismatch { .. } => {
+            HttpResponse::error(409, "Conflict", "approval_spec_mismatch", error.to_string())
         }
         ControlError::SpecHashMismatch { .. } => {
             HttpResponse::error(409, "Conflict", "spec_hash_mismatch", error.to_string())

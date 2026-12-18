@@ -34,6 +34,8 @@ pub enum AuditEventKind {
     RuntimeControlFailed,
     WorkerLeaseAcquired,
     WorkerLeaseExpired,
+    LiveRunApproved,
+    LiveRunApprovalRejected,
     CommandRejected,
 }
 
@@ -58,6 +60,8 @@ impl AuditEventKind {
             Self::RuntimeControlFailed => "runtime_control_failed",
             Self::WorkerLeaseAcquired => "worker_lease_acquired",
             Self::WorkerLeaseExpired => "worker_lease_expired",
+            Self::LiveRunApproved => "live_run_approved",
+            Self::LiveRunApprovalRejected => "live_run_approval_rejected",
             Self::CommandRejected => "command_rejected",
         }
     }

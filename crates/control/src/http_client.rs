@@ -16,16 +16,18 @@ use mountainsea_core::{BacktestRunSpec, ExecutionEnvironment, RunId, RunSpec, Ru
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    API_SCHEMA_VERSION_V1, ApiClaimTradingStartRequestV1, ApiClaimTradingStartResponseV1,
+    API_SCHEMA_VERSION_V1, ApiApproveLiveRunRequestV1, ApiClaimLiveStartRequestV1,
+    ApiClaimLiveStartResponseV1, ApiClaimTradingStartRequestV1, ApiClaimTradingStartResponseV1,
     ApiClaimedTradingStartV1, ApiErrorResponseV1, ApiPaperOutcomeRequestV1,
     ApiRuntimeCommandAckRequestV1, ApiRuntimeControlRequestV1, ApiStopRunRequestV1,
     ApiSubmitBacktestRequestV1, ApiSubmitRunRequestV1, ApiWorkerHeartbeatRequestV1,
-    ApiWorkerStateRequestV1, ApiWorkerTelemetryRequestV1, AuditEventV1, AuditQuery,
-    ClaimedRuntimeCommand, ClaimedStopCommand, CommandOutboxEntry, ControlError, ControlFillRecord,
-    ControlOrderEventRecord, ControlTelemetrySummary, PaperOutcomeProjection,
-    PaperTelemetryProjection, RunRecord, RuntimeCommandAck, RuntimeControlAccepted,
-    RuntimeControlAction, StartRunAccepted, StopRunAccepted, SubmitRunResult, TelemetryQuery,
-    WorkerHeartbeatCommand, WorkerHeartbeatResult, WorkerStateProjection, WorkerStopPolicyV1,
+    ApiWorkerStateRequestV1, ApiWorkerTelemetryRequestV1, ApproveLiveRunCommand, AuditEventV1,
+    AuditQuery, ClaimedLiveCommand, ClaimedRuntimeCommand, ClaimedStopCommand, CommandOutboxEntry,
+    ControlError, ControlFillRecord, ControlOrderEventRecord, ControlTelemetrySummary,
+    LiveApprovalRecordV1, PaperOutcomeProjection, PaperTelemetryProjection, RunRecord,
+    RuntimeCommandAck, RuntimeControlAccepted, RuntimeControlAction, StartRunAccepted,
+    StopRunAccepted, SubmitRunResult, TelemetryQuery, WorkerHeartbeatCommand,
+    WorkerHeartbeatResult, WorkerStateProjection, WorkerStopPolicyV1,
 };
 
 const MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
@@ -111,6 +113,11 @@ struct OrdersListPayload {
 #[derive(Deserialize)]
 struct FillsListPayload {
     fills: Vec<ControlFillRecord>,
+}
+
+#[derive(Deserialize)]
+struct ApprovalsListPayload {
+    approvals: Vec<LiveApprovalRecordV1>,
 }
 
 #[derive(Deserialize)]
@@ -202,6 +209,34 @@ impl ControlHttpClient {
         idempotency_key: String,
         generation: u64,
     ) -> Result<SubmitRunResult, ControlError> {
+        let body = ApiSubmitRunRequestV1::from_run_spec(idempotency_key, generation, spec)?;
+        let resp: SubmitHttpPayload = self.request_json("POST", "/v1/runs", Some(&body))?;
+        let spec_hash = resp.record.spec_hash;
+        Ok(SubmitRunResult {
+            accepted: StartRunAccepted {
+                run_id: RunId(resp.run_id),
+                generation: resp.generation,
+            },
+            replayed: resp.replayed,
+            spec_hash,
+            spec_hash_hex: resp.spec_hash_hex,
+            command_id: resp.command_id,
+            record: resp.record,
+            outbox_entry: resp.outbox_entry,
+        })
+    }
+
+    pub fn submit_live_run(
+        &self,
+        spec: &RunSpec,
+        idempotency_key: String,
+        generation: u64,
+    ) -> Result<SubmitRunResult, ControlError> {
+        if spec.trading_profile != mountainsea_core::TradingProfile::Live {
+            return Err(ControlError::Rejected(
+                "submit_live_run requires trading_profile = live".into(),
+            ));
+        }
         let body = ApiSubmitRunRequestV1::from_run_spec(idempotency_key, generation, spec)?;
         let resp: SubmitHttpPayload = self.request_json("POST", "/v1/runs", Some(&body))?;
         let spec_hash = resp.record.spec_hash;
@@ -400,6 +435,54 @@ impl ControlHttpClient {
         let path = append_query("/v1/audit".to_owned(), &qs);
         let resp: AuditListPayload = self.request_json("GET", &path, None::<&()>)?;
         Ok(resp.events)
+    }
+
+    /// Operator remote operation: records an audited approval for an exact Live run spec.
+    pub fn approve_live_run(
+        &self,
+        command: ApproveLiveRunCommand,
+    ) -> Result<LiveApprovalRecordV1, ControlError> {
+        let path = format!(
+            "/v1/runs/{}/approve",
+            percent_encode_segment(&command.run_id.0)
+        );
+        let body = ApiApproveLiveRunRequestV1 {
+            api_schema_version: API_SCHEMA_VERSION_V1,
+            approval_ref: command.approval_ref,
+            generation: command.generation,
+            spec_hash: command.spec_hash,
+            approved_by: command.approved_by,
+            ttl_ms: command.ttl_ms,
+            reason: command.reason,
+        };
+        self.request_json("POST", &path, Some(&body))
+    }
+
+    pub fn list_live_approvals(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<Vec<LiveApprovalRecordV1>, ControlError> {
+        let mut qs = Vec::new();
+        if let Some(id) = run_id {
+            qs.push(format!("run_id={}", percent_encode_segment(&id.0)));
+        }
+        let path = append_query("/v1/approvals".to_owned(), &qs);
+        let resp: ApprovalsListPayload = self.request_json("GET", &path, None::<&()>)?;
+        Ok(resp.approvals)
+    }
+
+    /// Worker remote operation: claims an approved Live start command with its approval record.
+    pub fn claim_live_start(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<Option<ClaimedLiveCommand>, ControlError> {
+        let body = ApiClaimLiveStartRequestV1 {
+            api_schema_version: API_SCHEMA_VERSION_V1,
+            run_id: run_id.map(|id| id.0.clone()),
+        };
+        let resp: ApiClaimLiveStartResponseV1 =
+            self.request_json("POST", "/v1/worker/claim-live-start", Some(&body))?;
+        Ok(resp.claimed)
     }
 
     /// Worker remote operation: atomically claims a Sandbox or simulated-venue start command.
@@ -819,6 +902,15 @@ fn decode_http_error(status: u16, body: &[u8]) -> ControlError {
             "worker_lease_conflict" => ControlError::WorkerLeaseConflict {
                 run_id: String::new(),
                 holder: parsed.message,
+            },
+            "live_approval_required" => ControlError::LiveApprovalRequired {
+                run_id: parsed.message,
+            },
+            "live_approval_expired" => ControlError::LiveApprovalExpired {
+                run_id: parsed.message,
+            },
+            "approval_spec_mismatch" => ControlError::ApprovalSpecMismatch {
+                run_id: parsed.message,
             },
             "spec_hash_mismatch" => ControlError::SpecHashMismatch {
                 run_id: parsed.message,
