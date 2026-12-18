@@ -6,6 +6,8 @@ use mountainsea_core::TradingProfile;
 mod backtest;
 mod builders;
 mod capabilities;
+#[cfg(feature = "parquet-catalog")]
+mod catalog;
 #[cfg(feature = "paper-live-node")]
 mod node;
 #[cfg(feature = "paper-live-node")]
@@ -37,6 +39,11 @@ pub use builders::{
     from_nautilus_bar_specification, to_nautilus_bar_specification, to_nautilus_bar_type,
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
+#[cfg(feature = "parquet-catalog")]
+pub use catalog::{
+    CatalogError, CatalogImportRequest, import_csv_to_parquet_catalog, inspect_parquet_catalog,
+    run_backtest_from_parquet_catalog,
+};
 #[cfg(feature = "paper-live-node")]
 pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
 #[cfg(feature = "paper-live-node")]

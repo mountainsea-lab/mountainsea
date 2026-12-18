@@ -1,0 +1,71 @@
+# Example offline streaming Parquet Catalog backtest (`BacktestNode`) using the native
+# Nautilus custom strategy (`native.bar-ema@1.0.0`).
+#
+# Compatible with canonical Nautilus Rust `ParquetDataCatalog` (`rust_canonical_only`) directories,
+# including catalogs produced by `mountainsea-cli catalog import` OR captured live by the external
+# `catalog_capture` project (e.g., `path = "file:///path/to/catalog_capture/data/binance-perp-bars"`).
+#
+# Quick offline workflow:
+#   1. Import sample bar CSV into a local Parquet catalog:
+#        mountainsea-cli catalog import \
+#          --from-spec examples/binance-usdm-btc-backtest-native-bar.toml \
+#          --catalog examples/data/sample-parquet-catalog
+#   2. Inspect manifest, BLAKE3 checksums, active `.parquet.part` files, and capture windows:
+#        mountainsea-cli catalog inspect examples/data/sample-parquet-catalog
+#   3. Run streaming chunked backtest (requires `--features parquet-catalog`):
+#        mountainsea-backtest-worker run-backtest examples/binance-usdm-btc-backtest-parquet.toml
+#
+# To replay multi-instrument or multi-family catalogs from `catalog_capture`, add e.g.:
+#   data_types = ["quote_tick", "bar", "funding_rate"]
+#   extra_instruments = ["ETHUSDT-PERP.BINANCE"]
+# For L2 order book replay (`order_book_deltas`), set `venue.book_type = "l2_mbp"` and include
+# `"order_book_delta"` in `data.data_types`.
+
+schema_version = 1
+run_id = "example-btc-backtest-parquet"
+trading_profile = "backtest"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[strategy.parameters]
+fast_period = 5
+slow_period = 15
+trade_size = "0.010"
+reduce_only_exit = true
+close_on_stop = false
+
+[venue]
+venue = "binance"
+product = "usd_m"
+oms_type = "netting"
+account_type = "margin"
+book_type = "l1_mbp"
+starting_balance = "10000.00"
+base_currency = "USDT"
+maker_fee_bps = "2"
+taker_fee_bps = "5"
+
+[instrument]
+id = "BTCUSDT-PERP.BINANCE"
+raw_symbol = "BTCUSDT"
+base_currency = "BTC"
+quote_currency = "USDT"
+settlement_currency = "USDT"
+price_precision = 2
+size_precision = 3
+price_increment = "0.10"
+size_increment = "0.001"
+margin_init = "0.05"
+margin_maint = "0.025"
+
+[data]
+format = "parquet_catalog"
+path = "file://./data/sample-parquet-catalog"
+data_types = ["bar"]
+bar_interval = "1m"
+chunk_size = 20
+
+[risk]
+profile = "backtest-default"

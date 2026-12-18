@@ -13,6 +13,7 @@ workspace = true
 default = []
 binance-usdm-data = ["mountainsea-nautilus/binance-usdm-data"]
 backtest-engine = ["mountainsea-nautilus/backtest-engine"]
+parquet-catalog = ["backtest-engine", "mountainsea-nautilus/parquet-catalog", "mountainsea-backtest/parquet-catalog"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }

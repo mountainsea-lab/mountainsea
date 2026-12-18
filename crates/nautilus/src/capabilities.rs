@@ -6,6 +6,7 @@ pub enum Capability {
     BinanceUsdmPublicData,
     SandboxExecution,
     BacktestEngine,
+    ParquetCatalog,
     /// Reserved for explicit reporting that the product does not expose this builder.
     BinanceVenueExecution,
 }
@@ -83,6 +84,20 @@ pub fn compiled_capabilities() -> CapabilitySet {
             data_environment: None,
             execution_mode: None,
             required_feature: Some("backtest-engine"),
+        });
+        entries
+    };
+
+    #[cfg(feature = "parquet-catalog")]
+    let entries = {
+        let mut entries = entries;
+        entries.push(CapabilityInfo {
+            capability: Capability::ParquetCatalog,
+            venue: Some(Venue::Binance),
+            product: Some(Product::UsdM),
+            data_environment: None,
+            execution_mode: None,
+            required_feature: Some("parquet-catalog"),
         });
         entries
     };

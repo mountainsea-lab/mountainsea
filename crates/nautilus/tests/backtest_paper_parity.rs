@@ -108,6 +108,9 @@ fn parity_spec() -> BacktestRunSpec {
             format: BacktestDataFormat::QuoteCsv,
             path: "in-memory".into(),
             bar_interval: None,
+            data_types: Vec::new(),
+            chunk_size: None,
+            extra_instruments: Vec::new(),
         },
         start_ts_ns: None,
         end_ts_ns: None,
@@ -490,6 +493,9 @@ async fn shared_ema_cross_bar_strategy_matches_between_backtest_engine_and_paper
         format: BacktestDataFormat::BarCsv,
         path: "in-memory-bars".into(),
         bar_interval: Some(BarInterval::Minute1),
+        data_types: Vec::new(),
+        chunk_size: None,
+        extra_instruments: Vec::new(),
     };
 
     let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");
@@ -716,6 +722,9 @@ async fn native_bar_ema_strategy_matches_between_backtest_engine_and_paper_sandb
         format: BacktestDataFormat::BarCsv,
         path: "in-memory-native-bars".into(),
         bar_interval: Some(BarInterval::Minute1),
+        data_types: Vec::new(),
+        chunk_size: None,
+        extra_instruments: Vec::new(),
     };
 
     let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");
@@ -1006,6 +1015,9 @@ fn platform_risk_guard_blocks_oversized_and_disallowed_side_orders_in_native_bac
         format: BacktestDataFormat::BarCsv,
         path: "in-memory-risk-bars".into(),
         bar_interval: Some(BarInterval::Minute1),
+        data_types: Vec::new(),
+        chunk_size: None,
+        extra_instruments: Vec::new(),
     };
 
     let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");
@@ -1080,6 +1092,9 @@ async fn paper_sandbox_runtime_control_pause_cancel_flatten_resume_and_stop() {
         format: BacktestDataFormat::BarCsv,
         path: "in-memory-runtime-control".into(),
         bar_interval: Some(BarInterval::Minute1),
+        data_types: Vec::new(),
+        chunk_size: None,
+        extra_instruments: Vec::new(),
     };
 
     let instrument_id = NautilusInstrumentId::from("BTCUSDT-PERP.BINANCE");

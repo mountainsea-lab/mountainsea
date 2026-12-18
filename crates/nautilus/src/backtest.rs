@@ -467,6 +467,19 @@ pub fn run_backtest_from_spec(
             let bars = load_bars_csv(&dataset_path, bar_type)?;
             run_backtest_with_bars(spec, bars)
         }
+        BacktestDataFormat::ParquetCatalog => {
+            #[cfg(feature = "parquet-catalog")]
+            {
+                crate::catalog::run_backtest_from_parquet_catalog(spec, base_dir)
+            }
+            #[cfg(not(feature = "parquet-catalog"))]
+            {
+                let _ = dataset_path;
+                Err(BacktestEngineError::InvalidSpec(
+                    "parquet_catalog requires compiling with the `parquet-catalog` feature".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -511,26 +524,6 @@ fn run_backtest_engine_data(
     data: Vec<Data>,
 ) -> Result<BacktestExecutionOutput, BacktestEngineError> {
     let spec_hash = canonical_backtest_spec_hash(spec);
-    let native_mode = is_native_strategy(&spec.strategy.key, &spec.strategy.version);
-    let signal_strategy = if native_mode {
-        validate_native_strategy_parameters(
-            &spec.strategy.key,
-            &spec.strategy.version,
-            &spec.strategy_parameters,
-        )
-        .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?;
-        None
-    } else {
-        Some(
-            static_signal_strategy(
-                &spec.strategy.key,
-                &spec.strategy.version,
-                &spec.strategy_parameters,
-            )
-            .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?,
-        )
-    };
-
     let instrument = build_backtest_instrument(&spec.instrument)?;
     let instrument_id = InstrumentId::from_str(&spec.instrument.id.0).map_err(|_| {
         BacktestEngineError::InvalidInstrument {
@@ -558,16 +551,63 @@ fn run_backtest_engine_data(
         .add_instrument(&instrument)
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
+    let (metrics, risk_guard) =
+        attach_backtest_strategy(&mut guard.0, spec, vec![instrument_id], subscriptions)?;
+
+    guard
+        .0
+        .add_data(data, None, true, true)
+        .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+
+    let start = spec.start_ts_ns.map(UnixNanos::from);
+    let end = spec.end_ts_ns.map(UnixNanos::from);
+    guard
+        .0
+        .run(start, end, Some(spec.run_id.0.clone()), false)
+        .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+
+    extract_backtest_output(&guard.0, spec, spec_hash, &metrics, &risk_guard)
+}
+
+pub(crate) fn attach_backtest_strategy(
+    engine: &mut BacktestEngine,
+    spec: &BacktestRunSpec,
+    instruments: Vec<InstrumentId>,
+    subscriptions: Vec<DataSubscription>,
+) -> Result<(Arc<SharedStrategyMetrics>, SharedRiskGuard), BacktestEngineError> {
+    let native_mode = is_native_strategy(&spec.strategy.key, &spec.strategy.version);
+    let signal_strategy = if native_mode {
+        validate_native_strategy_parameters(
+            &spec.strategy.key,
+            &spec.strategy.version,
+            &spec.strategy_parameters,
+        )
+        .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?;
+        None
+    } else {
+        Some(
+            static_signal_strategy(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                &spec.strategy_parameters,
+            )
+            .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?,
+        )
+    };
+
     let metrics = Arc::new(SharedStrategyMetrics::default());
     let risk_limits =
         PlatformRiskLimits::from_profile(&spec.risk_profile, spec.risk_limits.as_ref())
             .map_err(BacktestEngineError::InvalidSpec)?;
     let risk_guard = SharedRiskGuard::new(risk_limits);
+
     if native_mode {
         let mut bar_types = Vec::new();
-        for subscription in &subscriptions {
-            if let DataSubscription::Bars(interval) = subscription {
-                bar_types.push(to_nautilus_bar_type(instrument_id, *interval));
+        for &instrument_id in &instruments {
+            for subscription in &subscriptions {
+                if let DataSubscription::Bars(interval) = subscription {
+                    bar_types.push(to_nautilus_bar_type(instrument_id, *interval));
+                }
             }
         }
         let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
@@ -576,26 +616,25 @@ fn run_backtest_engine_data(
         // and the hard Risk Guard interceptor are armed before the native strategy starts.
         let observer = MountainSeaRuntimeObserver::new(
             native_strategy_id,
-            vec![instrument_id],
+            instruments.clone(),
             subscriptions.clone(),
             None,
             Arc::clone(&metrics),
         )
         .with_risk_guard(risk_guard.clone());
-        guard
-            .0
+        engine
             .add_strategy(observer)
             .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
         let ctx = NativeStrategyLaunchContext {
             strategy_id: native_strategy_id,
             client_id: None,
-            instruments: vec![instrument_id],
+            instruments,
             subscriptions,
             bar_types,
             parameters: spec.strategy_parameters.clone(),
         };
-        let mut registrar = BacktestEngineStrategyRegistrar(&mut guard.0);
+        let mut registrar = BacktestEngineStrategyRegistrar(engine);
         let registered = register_native_strategy(
             &spec.strategy.key,
             &spec.strategy.version,
@@ -611,37 +650,32 @@ fn run_backtest_engine_data(
     } else if let Some(signal_strategy) = signal_strategy {
         let strategy = NautilusSharedStrategy::new_multi(
             StrategyId::from("BACKTEST-001"),
-            vec![instrument_id],
+            instruments,
             subscriptions,
             None,
             signal_strategy,
             Arc::clone(&metrics),
         )
         .with_risk_guard(risk_guard.clone());
-        guard
-            .0
+        engine
             .add_strategy(strategy)
             .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
     }
 
-    guard
-        .0
-        .add_data(data, None, true, true)
-        .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+    Ok((metrics, risk_guard))
+}
 
-    let start = spec.start_ts_ns.map(UnixNanos::from);
-    let end = spec.end_ts_ns.map(UnixNanos::from);
-    guard
-        .0
-        .run(start, end, Some(spec.run_id.0.clone()), false)
-        .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
-
-    let result = guard
-        .0
+pub(crate) fn extract_backtest_output(
+    engine: &BacktestEngine,
+    spec: &BacktestRunSpec,
+    spec_hash: SpecHash,
+    metrics: &SharedStrategyMetrics,
+    risk_guard: &SharedRiskGuard,
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    let result = engine
         .try_get_result()
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
-    let canonical = guard
-        .0
+    let canonical = engine
         .get_canonical_result()
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
     let canonical_result_digest = canonical
@@ -699,6 +733,7 @@ fn build_venue_config(spec: &BacktestRunSpec) -> Result<SimulatedVenueConfig, Ba
     };
     let book_type = match spec.venue.book_type {
         BacktestBookType::L1Mbp => BookType::L1_MBP,
+        BacktestBookType::L2Mbp => BookType::L2_MBP,
     };
     let currency = Currency::from_str(&spec.venue.base_currency).map_err(|_| {
         BacktestEngineError::InvalidVenueConfig {
@@ -801,6 +836,9 @@ mod tests {
                 format: BacktestDataFormat::QuoteCsv,
                 path: "synthetic.csv".into(),
                 bar_interval: None,
+                data_types: Vec::new(),
+                chunk_size: None,
+                extra_instruments: Vec::new(),
             },
             start_ts_ns: None,
             end_ts_ns: None,
@@ -953,6 +991,9 @@ mod tests {
             format: BacktestDataFormat::BarCsv,
             path: "synthetic-bars.csv".into(),
             bar_interval: Some(mountainsea_core::BarInterval::Minute1),
+            data_types: Vec::new(),
+            chunk_size: None,
+            extra_instruments: Vec::new(),
         };
 
         let base_ts: u64 = 1_735_689_600_000_000_000;
@@ -1048,6 +1089,9 @@ mod tests {
             format: BacktestDataFormat::BarCsv,
             path: "synthetic-bars.csv".into(),
             bar_interval: Some(mountainsea_core::BarInterval::Minute1),
+            data_types: Vec::new(),
+            chunk_size: None,
+            extra_instruments: Vec::new(),
         };
 
         let first = run_backtest_with_bars(&standard_spec, bars.clone()).unwrap();
@@ -1103,6 +1147,9 @@ mod tests {
             format: BacktestDataFormat::QuoteCsv,
             path: "synthetic-quotes.csv".into(),
             bar_interval: None,
+            data_types: Vec::new(),
+            chunk_size: None,
+            extra_instruments: Vec::new(),
         };
         assert!(matches!(
             run_backtest_with_quotes(&quote_spec, synthetic_quotes(id)),

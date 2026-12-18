@@ -228,3 +228,82 @@ fn backtest_worker_run_control_job_records_failed_state_when_dataset_missing() {
     assert_eq!(record.observed_state, RunState::Failed);
     assert!(record.failure_reason.is_some());
 }
+
+#[cfg(feature = "parquet-catalog")]
+#[test]
+fn backtest_worker_run_control_job_executes_parquet_catalog_with_csv_parity() {
+    use mountainsea_backtest::{CatalogImportRequest, import_csv_to_parquet_catalog};
+    use mountainsea_control::{LocalRunControl, SubmitBacktestCommand};
+    use mountainsea_core::{
+        BacktestDataFormat, BacktestDataSourceSpec, CatalogDataFamily, RunId, RunState,
+        config::parse_backtest_run_file_safe,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_mountainsea-backtest-worker");
+    let csv_spec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("binance-usdm-btc-backtest-native-bar.toml");
+    let csv_report = execute_backtest_file(&csv_spec_path).unwrap();
+
+    let csv_spec_text = std::fs::read_to_string(&csv_spec_path).unwrap();
+    let mut pq_spec = parse_backtest_run_file_safe(&csv_spec_text).unwrap();
+    let csv_data_path = csv_spec_path.parent().unwrap().join(&pq_spec.data.path);
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog_dir = dir.path().join("worker-parquet-catalog");
+    import_csv_to_parquet_catalog(&CatalogImportRequest {
+        source_csv: csv_data_path,
+        catalog_dir: catalog_dir.clone(),
+        format: BacktestDataFormat::BarCsv,
+        instrument: pq_spec.instrument.clone(),
+        bar_interval: pq_spec.data.bar_interval,
+        dataset_id: Some("worker-parity-bars".into()),
+    })
+    .unwrap();
+
+    pq_spec.data = BacktestDataSourceSpec {
+        format: BacktestDataFormat::ParquetCatalog,
+        path: catalog_dir.to_string_lossy().into_owned(),
+        bar_interval: pq_spec.data.bar_interval,
+        data_types: vec![CatalogDataFamily::Bar],
+        chunk_size: Some(20),
+        extra_instruments: Vec::new(),
+    };
+
+    let state_dir = dir.path().join("control-state");
+    let control = LocalRunControl::in_state_dir(&state_dir);
+    control
+        .submit_backtest_run(SubmitBacktestCommand {
+            idempotency_key: "worker-parquet-bt-1".into(),
+            generation: 0,
+            spec: pq_spec,
+            data_base_dir: Some(dir.path().display().to_string()),
+        })
+        .unwrap();
+
+    let run = Command::new(bin)
+        .args(["run-control-job", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "parquet run-control-job failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let record = control
+        .get_run(&RunId("example-btc-backtest-native-bar".into()))
+        .unwrap();
+    assert_eq!(record.observed_state, RunState::Stopped);
+    let outcome = record.backtest_outcome.unwrap();
+    assert_eq!(outcome.bars_processed, csv_report.bars_processed);
+    assert_eq!(outcome.total_orders, csv_report.total_orders);
+    assert_eq!(outcome.fills_observed, csv_report.fills_observed);
+    assert_eq!(
+        outcome.canonical_result_digest,
+        csv_report.canonical_result_digest
+    );
+}

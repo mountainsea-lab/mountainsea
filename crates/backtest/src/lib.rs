@@ -462,6 +462,10 @@ mod engine_runner {
 
 #[cfg(feature = "backtest-engine")]
 pub use engine_runner::{execute_backtest_file, execute_backtest_spec};
+#[cfg(feature = "parquet-catalog")]
+pub use mountainsea_nautilus::{
+    CatalogError, CatalogImportRequest, import_csv_to_parquet_catalog, inspect_parquet_catalog,
+};
 
 #[cfg(feature = "backtest-engine")]
 const fn venue_label(venue: Venue) -> &'static str {

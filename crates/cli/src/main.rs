@@ -1,17 +1,18 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use mountainsea_cli::{
-    CliError, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text, format_fills_text,
-    format_orders_text, format_outbox_text, format_run_list_text, format_run_record_text,
-    format_runtime_control_result_text, format_stop_result_text, format_submit_result_text,
-    format_telemetry_text, get_run_status, list_control_audit, list_control_fills,
-    list_control_orders, list_control_outbox, list_control_runs, record_backtest_report_file,
-    record_worker_state_transition, render_report_summary_file, request_runtime_control,
-    request_stop_run, submit_backtest_run_file, submit_paper_run_file, validate_backtest_file,
-    validate_file,
+    CliError, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text,
+    format_dataset_manifest_text, format_fills_text, format_orders_text, format_outbox_text,
+    format_run_list_text, format_run_record_text, format_runtime_control_result_text,
+    format_stop_result_text, format_submit_result_text, format_telemetry_text, get_run_status,
+    import_catalog_from_csv, import_catalog_from_spec_file, inspect_catalog_path,
+    list_control_audit, list_control_fills, list_control_orders, list_control_outbox,
+    list_control_runs, record_backtest_report_file, record_worker_state_transition,
+    render_report_summary_file, request_runtime_control, request_stop_run,
+    submit_backtest_run_file, submit_paper_run_file, validate_backtest_file, validate_file,
 };
 use mountainsea_control::{RuntimeControlAction, WorkerStopPolicyV1};
-use mountainsea_core::RunState;
+use mountainsea_core::{BacktestDataFormat, BarInterval, RunState};
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -59,6 +60,7 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
             let (_diff, markdown) = diff_report_files(baseline.as_ref(), candidate.as_ref())?;
             Ok(markdown)
         }
+        [command, rest @ ..] if command == "catalog" => run_catalog(rest),
         [command, rest @ ..] if command == "control" => run_control(rest),
         [command] if command == "--help" || command == "-h" => Ok(main_help().into()),
         _ => Err(CliError::InvalidArguments),
@@ -66,7 +68,166 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
 }
 
 fn main_help() -> &'static str {
-    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli control <submit-paper|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, and local control-plane state management."
+    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli catalog <import|inspect> ...\n  mountainsea-cli control <submit-paper|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, Parquet catalog management, and local control-plane state management."
+}
+
+fn catalog_help() -> &'static str {
+    "Usage:\n  mountainsea-cli catalog import --from-spec <csv-backtest-spec.toml> --catalog <catalog-dir> [--dataset-id <id>] [--manifest <manifest.json>] [--json]\n  mountainsea-cli catalog import --csv <path.csv> --format <quote_csv|bar_csv> --instrument <ID> --catalog <catalog-dir> [--bar-interval <1m|...>] [--price-precision <n>] [--size-precision <n>] [--price-increment <dec>] [--size-increment <dec>] [--dataset-id <id>] [--manifest <manifest.json>] [--json]\n  mountainsea-cli catalog inspect <catalog-path-or-file-uri> [--dataset-id <id>] [--manifest <manifest.json>] [--json]"
+}
+
+fn run_catalog(args: &[String]) -> Result<String, CliError> {
+    let Some((subcommand, rest)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    match subcommand.as_str() {
+        "--help" | "-h" => Ok(catalog_help().into()),
+        "import" => run_catalog_import(rest),
+        "inspect" => run_catalog_inspect(rest),
+        _ => Err(CliError::InvalidArguments),
+    }
+}
+
+fn run_catalog_import(args: &[String]) -> Result<String, CliError> {
+    let mut from_spec: Option<PathBuf> = None;
+    let mut source_csv: Option<PathBuf> = None;
+    let mut catalog_dir: Option<PathBuf> = None;
+    let mut format: Option<BacktestDataFormat> = None;
+    let mut instrument_id: Option<String> = None;
+    let mut bar_interval: Option<BarInterval> = None;
+    let mut price_precision: u8 = 2;
+    let mut size_precision: u8 = 3;
+    let mut price_increment = "0.10".to_owned();
+    let mut size_increment = "0.001".to_owned();
+    let mut dataset_id: Option<String> = None;
+    let mut manifest_out: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from-spec" => {
+                from_spec = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--csv" => {
+                source_csv = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--catalog" => {
+                catalog_dir = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--format" => {
+                format = Some(match next_flag_value(args, &mut i)? {
+                    "quote_csv" => BacktestDataFormat::QuoteCsv,
+                    "bar_csv" => BacktestDataFormat::BarCsv,
+                    _ => return Err(CliError::InvalidArguments),
+                });
+            }
+            "--instrument" => {
+                instrument_id = Some(next_flag_value(args, &mut i)?.to_owned());
+            }
+            "--bar-interval" => {
+                let raw = next_flag_value(args, &mut i)?;
+                bar_interval =
+                    Some(BarInterval::parse_label(raw).ok_or(CliError::InvalidArguments)?);
+            }
+            "--price-precision" => {
+                price_precision = next_flag_value(args, &mut i)?
+                    .parse::<u8>()
+                    .map_err(|_| CliError::InvalidArguments)?;
+            }
+            "--size-precision" => {
+                size_precision = next_flag_value(args, &mut i)?
+                    .parse::<u8>()
+                    .map_err(|_| CliError::InvalidArguments)?;
+            }
+            "--price-increment" => {
+                price_increment = next_flag_value(args, &mut i)?.to_owned();
+            }
+            "--size-increment" => {
+                size_increment = next_flag_value(args, &mut i)?.to_owned();
+            }
+            "--dataset-id" => {
+                dataset_id = Some(next_flag_value(args, &mut i)?.to_owned());
+            }
+            "--manifest" => {
+                manifest_out = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let catalog_dir = catalog_dir.ok_or(CliError::InvalidArguments)?;
+    let manifest = if let Some(spec_path) = from_spec {
+        if source_csv.is_some() || format.is_some() || instrument_id.is_some() {
+            return Err(CliError::InvalidArguments);
+        }
+        import_catalog_from_spec_file(
+            &spec_path,
+            &catalog_dir,
+            dataset_id.as_deref(),
+            manifest_out.as_deref(),
+        )?
+    } else {
+        let source_csv = source_csv.ok_or(CliError::InvalidArguments)?;
+        let format = format.ok_or(CliError::InvalidArguments)?;
+        let instrument_id = instrument_id.ok_or(CliError::InvalidArguments)?;
+        import_catalog_from_csv(
+            &source_csv,
+            &catalog_dir,
+            format,
+            &instrument_id,
+            bar_interval,
+            price_precision,
+            size_precision,
+            &price_increment,
+            &size_increment,
+            dataset_id.as_deref(),
+            manifest_out.as_deref(),
+        )?
+    };
+
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&manifest))
+    } else {
+        Ok(format_dataset_manifest_text(&manifest))
+    }
+}
+
+fn run_catalog_inspect(args: &[String]) -> Result<String, CliError> {
+    let Some((catalog_spec, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut dataset_id: Option<String> = None;
+    let mut manifest_out: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--dataset-id" => {
+                dataset_id = Some(next_flag_value(flags, &mut i)?.to_owned());
+            }
+            "--manifest" => {
+                manifest_out = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--json" => {
+                as_json = true;
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+
+    let manifest =
+        inspect_catalog_path(catalog_spec, dataset_id.as_deref(), manifest_out.as_deref())?;
+    if as_json {
+        render_json_result(serde_json::to_string_pretty(&manifest))
+    } else {
+        Ok(format_dataset_manifest_text(&manifest))
+    }
 }
 
 fn control_help() -> &'static str {

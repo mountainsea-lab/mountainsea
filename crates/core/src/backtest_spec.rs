@@ -24,6 +24,7 @@ pub enum BacktestAccountType {
 #[serde(rename_all = "snake_case")]
 pub enum BacktestBookType {
     L1Mbp,
+    L2Mbp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -31,6 +32,50 @@ pub enum BacktestBookType {
 pub enum BacktestDataFormat {
     QuoteCsv,
     BarCsv,
+    ParquetCatalog,
+}
+
+/// Built-in market-data families queryable from a Nautilus Rust `ParquetDataCatalog`
+/// (`rust_canonical_only` layout, directly compatible with `catalog_capture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogDataFamily {
+    QuoteTick,
+    TradeTick,
+    Bar,
+    OrderBookDelta,
+    MarkPrice,
+    IndexPrice,
+    FundingRate,
+}
+
+impl CatalogDataFamily {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QuoteTick => "quote_tick",
+            Self::TradeTick => "trade_tick",
+            Self::Bar => "bar",
+            Self::OrderBookDelta => "order_book_delta",
+            Self::MarkPrice => "mark_price",
+            Self::IndexPrice => "index_price",
+            Self::FundingRate => "funding_rate",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "quote_tick" | "quotes" => Some(Self::QuoteTick),
+            "trade_tick" | "trades" => Some(Self::TradeTick),
+            "bar" | "bars" => Some(Self::Bar),
+            "order_book_delta" | "order_book_deltas" => Some(Self::OrderBookDelta),
+            "mark_price" | "mark_prices" => Some(Self::MarkPrice),
+            "index_price" | "index_prices" => Some(Self::IndexPrice),
+            "funding_rate" | "funding_rates" | "funding_rate_update" => Some(Self::FundingRate),
+            _ => None,
+        }
+    }
 }
 
 /// Deterministic simulated venue configuration for offline backtests.
@@ -75,6 +120,16 @@ pub struct BacktestDataSourceSpec {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bar_interval: Option<BarInterval>,
+    /// Market-data families to stream from a `parquet_catalog` (empty for CSV formats).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_types: Vec<CatalogDataFamily>,
+    /// Optional streaming chunk size (`1..=1_000_000`) for `BacktestNode` chunked replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<usize>,
+    /// Optional additional canonical instrument IDs to load from a `parquet_catalog` alongside
+    /// `spec.instrument.id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_instruments: Vec<InstrumentId>,
 }
 
 /// Versioned, serializable offline backtest intent. Never contains credentials or Nautilus types.

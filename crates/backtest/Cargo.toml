@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = []
 backtest-engine = ["dep:mountainsea-nautilus", "mountainsea-nautilus/backtest-engine"]
+parquet-catalog = ["backtest-engine", "mountainsea-nautilus/parquet-catalog"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }

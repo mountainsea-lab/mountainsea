@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -5,9 +7,11 @@ use sha2::{Digest, Sha256};
 use crate::{
     BacktestAccountType, BacktestBookType, BacktestDataFormat, BacktestDataSourceSpec,
     BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, BarInterval,
-    InstrumentId, Product, RiskLimitsSpec, RunId, RunKind, SpecHash, StrategyRef, TradingProfile,
-    Venue,
+    CatalogDataFamily, InstrumentId, Product, RiskLimitsSpec, RunId, RunKind, SpecHash,
+    StrategyRef, TradingProfile, Venue, is_canonical_binance_usdm_instrument,
 };
+
+const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
 
 use super::{ConfigError, input::validate_risk_limits, migration::canonicalize_json_value};
 
@@ -79,6 +83,10 @@ pub struct BacktestDataFileV1 {
     pub format: String,
     pub path: String,
     pub bar_interval: Option<String>,
+    pub data_type: Option<String>,
+    pub data_types: Option<Vec<String>>,
+    pub chunk_size: Option<usize>,
+    pub extra_instruments: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,11 +171,13 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
     };
     let book_type = match input.venue.book_type.as_str() {
         "l1_mbp" => BacktestBookType::L1Mbp,
+        "l2_mbp" => BacktestBookType::L2Mbp,
         value => return Err(invalid("venue.book_type", value)),
     };
     let format = match input.data.format.as_str() {
         "quote_csv" => BacktestDataFormat::QuoteCsv,
         "bar_csv" => BacktestDataFormat::BarCsv,
+        "parquet_catalog" => BacktestDataFormat::ParquetCatalog,
         value => return Err(invalid("data.format", value)),
     };
     let bar_interval = match input.data.bar_interval.as_deref() {
@@ -176,6 +186,37 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
         }
         None => None,
     };
+    let data_types = match (input.data.data_type, input.data.data_types) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "data.data_types".to_owned(),
+                reason: "specify either data.data_type or data.data_types, not both".to_owned(),
+            });
+        }
+        (Some(single), None) => {
+            let parsed = CatalogDataFamily::parse_label(&single)
+                .ok_or_else(|| invalid("data.data_type", &single))?;
+            vec![parsed]
+        }
+        (None, Some(list)) => {
+            let mut parsed = Vec::with_capacity(list.len());
+            for item in list {
+                parsed.push(
+                    CatalogDataFamily::parse_label(&item)
+                        .ok_or_else(|| invalid("data.data_types", &item))?,
+                );
+            }
+            parsed
+        }
+        (None, None) => Vec::new(),
+    };
+    let extra_instruments = input
+        .data
+        .extra_instruments
+        .unwrap_or_default()
+        .into_iter()
+        .map(InstrumentId)
+        .collect();
     let (start_ts_ns, end_ts_ns) = match input.window {
         Some(window) => (window.start_ts_ns, window.end_ts_ns),
         None => (None, None),
@@ -219,6 +260,9 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
             format,
             path: input.data.path,
             bar_interval,
+            data_types,
+            chunk_size: input.data.chunk_size,
+            extra_instruments,
         },
         start_ts_ns,
         end_ts_ns,
@@ -309,19 +353,127 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
     require_non_empty(&spec.data.path, "data.path")?;
     match spec.data.format {
         BacktestDataFormat::QuoteCsv => {
+            if spec.venue.book_type != BacktestBookType::L1Mbp {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "venue.book_type".to_owned(),
+                    reason: "l2_mbp requires parquet_catalog with order_book_delta data".to_owned(),
+                });
+            }
             if spec.data.bar_interval.is_some() {
                 return Err(ConfigError::UnsupportedProfileCombination {
                     path: "data.bar_interval".to_owned(),
-                    reason: "bar_interval is only valid when data.format is bar_csv".to_owned(),
+                    reason:
+                        "bar_interval is only valid for bar_csv or parquet_catalog with bar data"
+                            .to_owned(),
+                });
+            }
+            if !spec.data.data_types.is_empty()
+                || spec.data.chunk_size.is_some()
+                || !spec.data.extra_instruments.is_empty()
+            {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data".to_owned(),
+                    reason:
+                        "data_types, chunk_size, and extra_instruments require format=parquet_catalog"
+                            .to_owned(),
                 });
             }
         }
         BacktestDataFormat::BarCsv => {
+            if spec.venue.book_type != BacktestBookType::L1Mbp {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "venue.book_type".to_owned(),
+                    reason: "l2_mbp requires parquet_catalog with order_book_delta data".to_owned(),
+                });
+            }
             if spec.data.bar_interval.is_none() {
                 return Err(ConfigError::UnsupportedProfileCombination {
                     path: "data.bar_interval".to_owned(),
                     reason: "data.bar_interval is required when data.format is bar_csv".to_owned(),
                 });
+            }
+            if !spec.data.data_types.is_empty()
+                || spec.data.chunk_size.is_some()
+                || !spec.data.extra_instruments.is_empty()
+            {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data".to_owned(),
+                    reason:
+                        "data_types, chunk_size, and extra_instruments require format=parquet_catalog"
+                            .to_owned(),
+                });
+            }
+        }
+        BacktestDataFormat::ParquetCatalog => {
+            validate_local_catalog_path(&spec.data.path)?;
+            if spec.data.data_types.is_empty() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.data_types".to_owned(),
+                    reason: "parquet_catalog requires at least one entry in data.data_types"
+                        .to_owned(),
+                });
+            }
+            let mut seen_types = BTreeSet::new();
+            for data_type in &spec.data.data_types {
+                if !seen_types.insert(*data_type) {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "data.data_types".to_owned(),
+                        reason: "duplicate entry in data.data_types".to_owned(),
+                    });
+                }
+            }
+            let has_bars = seen_types.contains(&CatalogDataFamily::Bar);
+            if has_bars && spec.data.bar_interval.is_none() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.bar_interval".to_owned(),
+                    reason: "data.bar_interval is required when parquet_catalog includes bar data"
+                        .to_owned(),
+                });
+            }
+            if !has_bars && spec.data.bar_interval.is_some() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.bar_interval".to_owned(),
+                    reason: "data.bar_interval is only valid when data.data_types includes bar"
+                        .to_owned(),
+                });
+            }
+            if spec.venue.book_type == BacktestBookType::L2Mbp
+                && !seen_types.contains(&CatalogDataFamily::OrderBookDelta)
+            {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "venue.book_type".to_owned(),
+                    reason: "venue.book_type=l2_mbp requires order_book_delta in data.data_types"
+                        .to_owned(),
+                });
+            }
+            if let Some(chunk_size) = spec.data.chunk_size
+                && !(1..=MAX_BACKTEST_CHUNK_SIZE).contains(&chunk_size)
+            {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.chunk_size".to_owned(),
+                    reason: format!("chunk_size must be in range 1..={MAX_BACKTEST_CHUNK_SIZE}"),
+                });
+            }
+            let mut seen_instruments = BTreeSet::new();
+            seen_instruments.insert(spec.instrument.id.0.as_str());
+            for extra in &spec.data.extra_instruments {
+                require_non_empty(&extra.0, "data.extra_instruments")?;
+                if !is_canonical_binance_usdm_instrument(&extra.0) {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "data.extra_instruments".to_owned(),
+                        reason:
+                            "extra_instruments entries must be canonical <BASE>USDT-PERP.BINANCE IDs"
+                                .to_owned(),
+                    });
+                }
+                if !seen_instruments.insert(extra.0.as_str()) {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "data.extra_instruments".to_owned(),
+                        reason:
+                            "duplicate instrument ID across instrument.id and extra_instruments"
+                                .to_owned(),
+                    });
+                }
             }
         }
     }
@@ -348,6 +500,26 @@ pub fn canonical_backtest_spec_hash(spec: &BacktestRunSpec) -> SpecHash {
     let mut hash = [0_u8; 32];
     hash.copy_from_slice(&digest);
     SpecHash(hash)
+}
+
+fn validate_local_catalog_path(path: &str) -> Result<(), ConfigError> {
+    let trimmed = path.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("file") {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "data.path".to_owned(),
+                reason: "offline parquet_catalog supports local paths or file:// URIs only"
+                    .to_owned(),
+            });
+        }
+        if rest.trim().is_empty() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "data.path".to_owned(),
+                reason: "file:// catalog URI must include a non-empty path".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn require_non_empty(value: &str, path: &str) -> Result<(), ConfigError> {
@@ -589,5 +761,64 @@ profile = "backtest-default"
 
         let second_bar = bar_toml.replace("bar_interval = \"1m\"", "bar_interval = \"1s\"");
         assert!(parse_backtest_run_file_safe(&second_bar).is_err());
+    }
+
+    #[test]
+    fn parses_parquet_catalog_spec_with_multi_families_chunk_size_l2_and_file_uri() {
+        let parquet_toml = BACKTEST_TOML.replace(
+            "format = \"quote_csv\"\npath = \"data/btcusdt-perp-sample-quotes.csv\"",
+            "format = \"parquet_catalog\"\npath = \"file://./data/binance-perp-bars\"\ndata_types = [\"quote_tick\", \"bar\", \"funding_rate\"]\nbar_interval = \"1m\"\nchunk_size = 50\nextra_instruments = [\"ETHUSDT-PERP.BINANCE\"]",
+        );
+        let parsed = parse_backtest_run_file_safe(&parquet_toml).unwrap();
+        assert_eq!(parsed.data.format, BacktestDataFormat::ParquetCatalog);
+        assert_eq!(
+            parsed.data.data_types,
+            vec![
+                CatalogDataFamily::QuoteTick,
+                CatalogDataFamily::Bar,
+                CatalogDataFamily::FundingRate,
+            ]
+        );
+        assert_eq!(parsed.data.bar_interval, Some(BarInterval::Minute1));
+        assert_eq!(parsed.data.chunk_size, Some(50));
+        assert_eq!(
+            parsed.data.extra_instruments,
+            vec![InstrumentId("ETHUSDT-PERP.BINANCE".into())]
+        );
+
+        // Changing chunk_size changes canonical spec_hash
+        let different_chunk = parquet_toml.replace("chunk_size = 50", "chunk_size = 100");
+        let parsed_chunk = parse_backtest_run_file_safe(&different_chunk).unwrap();
+        assert_ne!(
+            canonical_backtest_spec_hash(&parsed),
+            canonical_backtest_spec_hash(&parsed_chunk)
+        );
+
+        // L2_MBP requires order_book_delta
+        let l2_without_deltas =
+            parquet_toml.replace("book_type = \"l1_mbp\"", "book_type = \"l2_mbp\"");
+        assert!(parse_backtest_run_file_safe(&l2_without_deltas).is_err());
+
+        let l2_with_deltas = l2_without_deltas.replace(
+            "data_types = [\"quote_tick\", \"bar\", \"funding_rate\"]",
+            "data_types = [\"order_book_delta\", \"bar\"]",
+        );
+        let parsed_l2 = parse_backtest_run_file_safe(&l2_with_deltas).unwrap();
+        assert_eq!(parsed_l2.venue.book_type, BacktestBookType::L2Mbp);
+
+        // Remote schemes rejected for offline backtests
+        let remote_uri = parquet_toml.replace("file://./data/binance-perp-bars", "s3://bucket/cat");
+        assert!(parse_backtest_run_file_safe(&remote_uri).is_err());
+
+        // Zero chunk_size rejected
+        let zero_chunk = parquet_toml.replace("chunk_size = 50", "chunk_size = 0");
+        assert!(parse_backtest_run_file_safe(&zero_chunk).is_err());
+
+        // Missing data_types rejected
+        let missing_types = parquet_toml.replace(
+            "data_types = [\"quote_tick\", \"bar\", \"funding_rate\"]\n",
+            "",
+        );
+        assert!(parse_backtest_run_file_safe(&missing_types).is_err());
     }
 }

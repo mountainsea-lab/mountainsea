@@ -8,7 +8,7 @@ use mountainsea_backtest::{
 };
 use mountainsea_control::ControlError;
 use mountainsea_core::{
-    DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunSpec, Venue,
+    BacktestDataFormat, DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunSpec, Venue,
     config::{
         ConfigError, canonical_backtest_spec_hash, parse_backtest_run_file_safe,
         parse_local_run_file_safe, validate_static,
@@ -17,7 +17,12 @@ use mountainsea_core::{
 use mountainsea_nautilus::{Capability, CapabilitySet, compiled_capabilities};
 use thiserror::Error;
 
+pub mod catalog;
 pub mod control;
+pub use catalog::{
+    format_dataset_manifest_text, import_catalog_from_csv, import_catalog_from_spec_file,
+    inspect_catalog_path,
+};
 pub use control::{
     DEFAULT_CONTROL_STATE_DIR, format_audit_text, format_fills_text, format_orders_text,
     format_outbox_text, format_run_list_text, format_run_record_text,
@@ -76,10 +81,12 @@ pub enum CliError {
     UnsupportedConfiguration,
     #[error("invalid backtest report artifact: {reason}")]
     InvalidReport { reason: String },
+    #[error("catalog error: {0}")]
+    Catalog(String),
     #[error("control plane error: {0}")]
     Control(#[from] ControlError),
     #[error(
-        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|diff-reports|control> ..."
+        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|diff-reports|catalog|control> ..."
     )]
     InvalidArguments,
 }
@@ -148,6 +155,14 @@ pub fn validate_backtest_text(text: &str) -> Result<BacktestValidationReport, Cl
         return Err(CliError::FeatureUnavailable {
             capability: "Offline Backtest engine",
             required_feature: "backtest-engine",
+        });
+    }
+    if spec.data.format == BacktestDataFormat::ParquetCatalog
+        && !capabilities.contains(Capability::ParquetCatalog)
+    {
+        return Err(CliError::FeatureUnavailable {
+            capability: "Parquet Catalog streaming backtest",
+            required_feature: "parquet-catalog",
         });
     }
     let capability_names = capability_labels(&capabilities);
@@ -275,6 +290,7 @@ fn capability_labels(capabilities: &CapabilitySet) -> Vec<&'static str> {
             Capability::BinanceUsdmPublicData => "binance-usdm-public-data",
             Capability::SandboxExecution => "sandbox-execution",
             Capability::BacktestEngine => "backtest-engine",
+            Capability::ParquetCatalog => "parquet-catalog",
             Capability::BinanceVenueExecution => "binance-venue-execution",
         })
         .collect()

@@ -14,15 +14,19 @@ mountainsea-core = { path = "../core" }
 mountainsea-strategy = { path = "../strategy", optional = true }
 anyhow = { workspace = true }
 async-trait = { version = "0.1", optional = true }
+blake3 = { workspace = true, optional = true }
 log = { version = "0.4", optional = true }
+parquet = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["sync", "time", "macros", "signal"], optional = true }
+ustr = { workspace = true, optional = true }
 nautilus-common.workspace = true
 nautilus-core = { workspace = true, optional = true }
 nautilus-model.workspace = true
 nautilus-sandbox.workspace = true
 nautilus-live = { workspace = true, default-features = false, optional = true }
 nautilus-backtest = { workspace = true, default-features = false, optional = true }
+nautilus-persistence = { workspace = true, default-features = false, optional = true }
 nautilus-portfolio = { workspace = true, optional = true }
 nautilus-trading = { workspace = true, optional = true }
 nautilus-execution.workspace = true
@@ -37,8 +41,10 @@ default = []
 binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
 paper-live-node = ["dep:async-trait", "dep:nautilus-core", "dep:nautilus-live", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]
 backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:log"]
+parquet-catalog = ["backtest-engine", "nautilus-backtest/streaming", "dep:nautilus-persistence", "dep:blake3", "dep:parquet", "dep:ustr"]
 
 [dev-dependencies]
+tempfile = "3"
 nautilus-model = { workspace = true, features = ["test-support"] }
 nautilus-sandbox.workspace = true
 nautilus-binance = { workspace = true }

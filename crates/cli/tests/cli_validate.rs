@@ -264,3 +264,33 @@ fn report_summary_and_diff_reports_commands_work_offline_without_engine_features
     assert!(diff_stdout.contains("Identical Reproducibility: `false`"));
     assert!(diff_stdout.contains("orders=+2"));
 }
+
+#[cfg(not(feature = "parquet-catalog"))]
+#[test]
+fn catalog_commands_and_parquet_spec_validation_report_required_parquet_catalog_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_toml = VALID_BACKTEST_TOML.replace(
+        "format = \"quote_csv\"\npath = \"does-not-need-to-exist-for-static-validate.csv\"",
+        "format = \"parquet_catalog\"\npath = \"file://./data/binance-perp-bars\"\ndata_types = [\"quote_tick\", \"bar\"]\nbar_interval = \"1m\"\nchunk_size = 50",
+    );
+    let spec_path = dir.path().join("parquet-bt.toml");
+    fs::write(&spec_path, parquet_toml).unwrap();
+
+    let inspect = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .args(["catalog", "inspect", "./some-catalog"])
+        .output()
+        .unwrap();
+    assert!(!inspect.status.success());
+    assert!(String::from_utf8_lossy(&inspect.stderr).contains("parquet-catalog"));
+
+    #[cfg(feature = "backtest-engine")]
+    {
+        let validate = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+            .arg("validate-backtest")
+            .arg(&spec_path)
+            .output()
+            .unwrap();
+        assert!(!validate.status.success());
+        assert!(String::from_utf8_lossy(&validate.stderr).contains("parquet-catalog"));
+    }
+}

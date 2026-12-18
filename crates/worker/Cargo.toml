@@ -19,6 +19,7 @@ paper-live-node = [
   "mountainsea-trading/paper-live-node",
 ]
 backtest-engine = ["dep:mountainsea-control", "mountainsea-backtest/backtest-engine"]
+parquet-catalog = ["backtest-engine", "mountainsea-backtest/parquet-catalog"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
