@@ -1,6 +1,6 @@
 # M4 开发任务规划：策略、数据与风控产品化
 
-> 状态：M4.1、M4.2、M4.3 已完成并验证通过（M4.3 落地零改上游的 MessageBus 统一硬风控拦截器 `PlatformRiskGuard`、原生/共享策略统一运行期控制命令 `Pause`/`Resume`/`CancelOpenOrders`/`FlattenPositions` 及 HTTP/CLI/Worker 全链路闭环）；下一步待推进 M4.4。
+> 状态：M4.1、M4.2、M4.3、M4.4 已完成并验证通过（M4.4 落地 opt-in `parquet-catalog` 特性、`BacktestNode` 流式分块回测、原生只读对接 `catalog_capture` 与 `cli catalog import/inspect`）；下一步待推进 M4.5。
 > 创建日期：2026-12-17
 > 架构依据：[trading-platform-architecture.md](trading-platform-architecture.md)
 > 硬红线（全程不可破坏）：
@@ -132,30 +132,36 @@ flowchart LR
 
 ---
 
-### M4.4：Parquet Catalog 与 `BacktestNode` 流式大数据回测
+### M4.4：Parquet Catalog 与 `BacktestNode` 流式大数据回测（原生对接 `catalog_capture`）
 
-**目标**：支持大规模历史 Tick/Bar 数据的分块流式回测与数据资产管理，同时严格隔离 DataFusion/Parquet 编译依赖边界。
+**目标**：支持大规模历史 Tick/Bar/深度数据的分块流式回测与数据资产管理，原生只读消费外部采集项目 `catalog_capture` 产出的 Nautilus Rust `ParquetDataCatalog`（`rust_canonical_only`），同时严格隔离 DataFusion/Parquet 编译依赖边界。
 
-**前置架构约束（已核验上游 `../nautilus_trader` v0.70.0）**：
-- `nautilus-backtest` 的 `streaming` 特性依赖 `nautilus-persistence`（默认特性为空，**零 Python / 零 `pyo3`**），提供 `ParquetDataCatalog` + `BacktestNode` + `BacktestRunConfig` + `chunk_size`；
+**前置架构约束（已核验上游 `../nautilus_trader` v0.70.0 与 `../catalog_capture`）**：
+- `nautilus-backtest` 的 `streaming` 特性依赖 `nautilus-persistence`（默认特性为空，**零 Python / 零 `pyo3`**），提供 `ParquetDataCatalog` + `BacktestNode` + `BacktestRunConfig` + `BacktestDataConfig` + `chunk_size`；
+- `catalog_capture` 与本仓库完全对齐 `nautilus-persistence 0.70.0` / `arrow 60.2.0` / `parquet 60.2.0` / `datafusion 56.0.0` 及官方 `rust_canonical_only` 目录布局（`{root}/data/{type}/{instrument_id}/{start}_{end}.parquet`）；两项目**不建立 Rust 代码依赖**，仅通过只读 Catalog 目录契约松耦合对接；
 - 为避免拖慢核心包和污染交易 Worker，采用**独立 opt-in Cargo 特性 `parquet-catalog`**（仅在 `mountainsea-nautilus` / `mountainsea-backtest` / `mountainsea-worker` / `mountainsea-cli` 按需开启，`mountainsea-core`/`control`/`strategy` 与 `mountainsea-trading-worker` 零引入）。
 
 **涉及包与改动点**：
-- Workspace `Cargo.toml` 及下游 `Cargo.toml`：新增 `nautilus-persistence`（`default-features = false`）与 `parquet-catalog` 特性转发；
-- `crates/core`
-  - 扩展 `BacktestDataSpec`：支持 `format = "parquet_catalog"`、`catalog_path`、`data_type`（`quote_tick` / `bar`）、`chunk_size` 与时间窗（`start_ts_ns` / `end_ts_ns`）；
-  - 定义 `DatasetManifestV1`（数据集 ID、标的、时间范围、行数、文件列表与 BLAKE3 内容校验和）。
-- `crates/nautilus`
-  - 在 `#[cfg(feature = "parquet-catalog")]` 下封装 `BacktestNode` + `ParquetDataCatalog` 流式执行器，复用同一 `NautilusSharedStrategy` 与 `BacktestExecutionOutput` 结构；
-  - 提供离线导入工具函数：将 `quote_csv` / `bar_csv` 写入本地 `ParquetDataCatalog` 并输出 `manifest.json`。
-- `crates/cli` / `crates/worker`
-  - `mountainsea-cli` 新增 `catalog import` / `catalog inspect` 离线子命令；
-  - `mountainsea-backtest-worker` 根据 `BacktestDataSpec.format` 自动路由 `BacktestEngine`（CSV）或 `BacktestNode`（Parquet 分块回放）。
+- Workspace `Cargo.toml` 及下游 `Cargo.toml`：新增 `nautilus-persistence`（`default-features = false`）与 `parquet-catalog` 特性转发（在 `mountainsea-nautilus` 启用 `nautilus-backtest/streaming`、`nautilus-persistence`、`parquet`，零 `pyo3`/`python`）；
+- `crates/core`（零 Nautilus）
+  - 扩展 `BacktestDataFormat`：新增 `ParquetCatalog`（`format = "parquet_catalog"`）；
+  - 扩展 `BacktestDataSourceSpec`：支持 `data_types` 多数据族联合回放（`quote_tick` / `trade_tick` / `bar` / `order_book_delta` / `mark_price` / `index_price` / `funding_rate`）、`chunk_size`（可选分块大小，默认流式分块或全量）、`book_type`（`l1_mbp` / `l2_mbp`），路径同时兼容本地相对/绝对路径与 `file://...` URI，且纳入规范化 `spec_hash`；
+  - 定义 `DatasetManifestV1`（`schema_version`、Catalog 路径、标的/数据族/文件列表、时间范围、总字节数、BLAKE3 内容校验和、未封片 `*.parquet.part` 活跃文件提示，以及 `catalog_capture` `native_frames_v1` 连续采集窗口与缺口检测摘要）。
+- `crates/nautilus`（`#[cfg(feature = "parquet-catalog")]`）
+  - 新增 `catalog.rs`：
+    - 封装 `BacktestNode` + `ParquetDataCatalog` 流式执行器，直接加载 Catalog 内真实采集的 `InstrumentAny`（合约精度/保证金元数据零漂移），并在 `node.build()` 后向引擎挂载统一的原生自定义策略 / `NautilusSharedStrategy`、`MountainSeaRuntimeObserver` 与 `PlatformRiskGuard`，产出与 CSV 路径一致的 `BacktestExecutionOutput`；
+    - 离线导入工具 `import_csv_to_parquet_catalog`：将 `quote_csv` / `bar_csv` 及标准 `CryptoPerpetual` 合约写入 `ParquetDataCatalog`（`rust_canonical_only` 布局）并输出 `DatasetManifestV1`；
+    - 只读盘点工具 `inspect_parquet_catalog`：扫描 `{root}/data/` 下已封片 `*.parquet`、计算 BLAKE3 校验和、安全忽略但汇报未封片 `*.parquet.part` 活跃切片，并解析 `catalog_capture` Arrow Schema Metadata（`capture_contract = "native_frames_v1"`、`capture_window_id`、`capture_segment_index`、`capture_initialization_rows`）汇报连续窗口与段序缺口。
+- `crates/backtest` / `crates/control` / `crates/worker` / `crates/cli`
+  - `mountainsea-backtest` 与 `mountainsea-backtest-worker`：根据 `BacktestDataFormat` 自动路由 `BacktestEngine`（`quote_csv` / `bar_csv`）或 `BacktestNode`（`parquet_catalog`，若未启用 `parquet-catalog` 特性则返回明确提示）；
+  - `mountainsea-cli`：新增 `catalog import` / `catalog inspect` 离线子命令，支持 JSON/文本输出及可选 `--manifest <path>` 导出；
+  - 新增示例配置 `examples/binance-usdm-btc-backtest-parquet.toml`（含对接 `catalog_capture` 产出目录的注释说明）。
 
 **验收标准**：
-- [ ] 依赖隔离检查：`cargo tree --workspace --all-features` 零 `pyo3`/`python`，`mountainsea-worker --features paper-live-node` 零 `nautilus-persistence`/`datafusion`；
-- [ ] **CSV vs Parquet 等价性测试**：同份历史数据集经 `quote_csv`（`BacktestEngine`）与 `parquet_catalog`（`BacktestNode`，`chunk_size = 50`）跑出**完全一致的成交记录与统计指标**；
-- [ ] `cli catalog import -> control submit-backtest -> backtest-worker run-control-job` 端到端离线闭环通过。
+- [x] 依赖隔离检查：`cargo tree -p mountainsea-core -p mountainsea-control -p mountainsea-strategy` 零 Nautilus；`cargo tree --workspace --all-features` 零 `pyo3`/`python`；`mountainsea-worker --no-default-features --features paper-live-node` 零 `nautilus-persistence`/`datafusion`/`parquet`；`mountainsea-worker --no-default-features --features backtest-engine` 零 `nautilus-persistence`/`datafusion`；`mountainsea-worker --no-default-features --features parquet-catalog` 零 `nautilus-live`/`nautilus-binance`/`mountainsea-trading`/`python`；
+- [x] **CSV vs Parquet 等价性测试**：`catalog::tests` 与 `backtest_worker` 集成测试覆盖 Quote（`trend.ema-cross@1.0.0`，`chunk_size = 50`）与原生 Bar（`native.bar-ema@1.0.0`，`chunk_size = 20`），验证 `BacktestEngine`（CSV）与 `BacktestNode`（Parquet 分块）产出**完全一致的成交记录、`canonical_result_digest` 与统计指标**，且 `PlatformRiskGuard`（单笔名义额与 `LongOnly`）同口径生效；
+- [x] **`catalog_capture` 布局与并发采集兼容测试**：构造带 `rust_canonical_only` 路径、`file://` URI、双标的（`BTCUSDT-PERP` + `ETHUSDT-PERP`）与多数据族（`quotes` + `bars` + `crypto_perpetual`）、活跃未封片 `*.parquet.part`、忽略 `metadata/` 及 `native_frames_v1` Arrow metadata（含连续窗口与段序缺口 `missing=[1]`）的仿真 Catalog，验证 `inspect_parquet_catalog` 与多标的流式 `BacktestNode` 全部通过；
+- [x] `cli catalog import -> cli catalog inspect -> control submit-backtest -> backtest-worker run-control-job` 端到端离线闭环及全特性矩阵严格 `clippy -D warnings` 全部零告警通过。
 
 ---
 
@@ -194,7 +200,7 @@ flowchart LR
 | **M4.1** | 多标的 + Bar K 线数据管线（Backtest/Paper 双端） | MVP v1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.2** | 原生 Nautilus 自定义策略模块（`strategies/`）+ 平台观测宿主底座 + 模板策略 | M4.1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.3** | 平台级硬风控护栏 + `Pause`/`Resume`/`Cancel`/`Flatten` 运行期命令 | M4.2 | ✅ 已完成（本地离线 + 代理实网验证通过） |
-| **M4.4** | `parquet-catalog` 特性 + `BacktestNode` 分块回测 + `cli catalog` | M4.1 | ⏳ 待启动 |
+| **M4.4** | `parquet-catalog` 特性 + `BacktestNode` 分块回测 + `catalog_capture` 原生对接 + `cli catalog` | M4.1 | ✅ 已完成（离线等价性、兼容与隔离全通过） |
 | **M4.5** | 完整绩效指标 + 滑点/延迟参数 + 独立 SVG HTML 报告 + 增强 `diff-reports` | M4.2、M4.4 | ⏳ 待启动 |
 
 ---

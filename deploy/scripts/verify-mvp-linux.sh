@@ -32,9 +32,14 @@ if cargo tree --workspace --all-features -e features --offline \
   echo "ERROR: unexpected Python/pyo3 dependency in workspace" >&2
   exit 1
 fi
-if cargo tree -p mountainsea-worker --features backtest-engine -e features --offline \
-  | grep -Eq 'pyo3|python|nautilus-live|nautilus-binance|mountainsea-trading'; then
-  echo "ERROR: backtest-worker leaked trading/live/Python dependencies" >&2
+if cargo tree -p mountainsea-worker --no-default-features --features backtest-engine -e features --offline \
+  | grep -Eq 'pyo3|python|nautilus-live|nautilus-binance|mountainsea-trading|nautilus-persistence|datafusion'; then
+  echo "ERROR: backtest-worker leaked trading/live/persistence/Python dependencies" >&2
+  exit 1
+fi
+if cargo tree -p mountainsea-worker --no-default-features --features paper-live-node -e features --offline \
+  | grep -Eq 'pyo3|python|nautilus-persistence|datafusion|parquet'; then
+  echo "ERROR: trading-worker leaked persistence/datafusion/Python dependencies" >&2
   exit 1
 fi
 echo "DEPENDENCY_ISOLATION_OK"
