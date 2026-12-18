@@ -9,16 +9,24 @@ use mountainsea_control::{ControlHttpConfig, ControlHttpServer, LocalRunControl}
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageBackend {
+    Json,
+    Sqlite,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
     state_dir: PathBuf,
     bind: String,
+    storage: StorageBackend,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static str> {
     let mut args = args.into_iter();
     let mut state_dir: Option<PathBuf> = None;
     let mut bind = DEFAULT_BIND_ADDR.to_owned();
+    let mut storage = StorageBackend::Json;
 
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -41,6 +49,16 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static
                 }
                 bind = addr;
             }
+            Some("--storage") => {
+                let Some(kind) = args.next() else {
+                    return Err("missing backend after --storage (json|sqlite)");
+                };
+                storage = match kind.to_str() {
+                    Some("json") => StorageBackend::Json,
+                    Some("sqlite") => StorageBackend::Sqlite,
+                    _ => return Err("invalid --storage backend (expected json or sqlite)"),
+                };
+            }
             Some("--help") | Some("-h") => {
                 return Err("help");
             }
@@ -51,7 +69,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static
     let Some(state_dir) = state_dir else {
         return Err("missing required --state-dir");
     };
-    Ok(Args { state_dir, bind })
+    Ok(Args {
+        state_dir,
+        bind,
+        storage,
+    })
 }
 
 fn main() {
@@ -65,7 +87,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let parsed = parse_args(args).map_err(|_| {
-        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>]\nOptional env: MOUNTAINSEA_CONTROL_API_TOKEN (enables Bearer auth on /v1/*)"
+        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>] [--storage <json|sqlite>]\nOptional env: MOUNTAINSEA_CONTROL_API_TOKEN (enables Bearer auth on /v1/*)"
     })?;
 
     let bearer_token = env::var("MOUNTAINSEA_CONTROL_API_TOKEN")
@@ -77,24 +99,52 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "unauthenticated"
     };
 
-    let control = Arc::new(LocalRunControl::in_state_dir(&parsed.state_dir));
-    let server =
-        ControlHttpServer::bind(&parsed.bind, control, ControlHttpConfig { bearer_token })?;
-    eprintln!(
-        "mountainsea-control-api listening on http://{} state_dir={} auth={}",
-        server.local_addr(),
-        parsed.state_dir.display(),
-        auth_label
-    );
-
     let shutdown = AtomicBool::new(false);
-    server.serve_until(&shutdown);
+    match parsed.storage {
+        StorageBackend::Json => {
+            let control = Arc::new(LocalRunControl::in_state_dir(&parsed.state_dir));
+            let server =
+                ControlHttpServer::bind(&parsed.bind, control, ControlHttpConfig { bearer_token })?;
+            eprintln!(
+                "mountainsea-control-api listening on http://{} state_dir={} storage=json auth={}",
+                server.local_addr(),
+                parsed.state_dir.display(),
+                auth_label
+            );
+            server.serve_until(&shutdown);
+        }
+        StorageBackend::Sqlite => {
+            #[cfg(feature = "sqlite")]
+            {
+                let control = Arc::new(LocalRunControl::in_sqlite_dir(&parsed.state_dir)?);
+                let server = ControlHttpServer::bind(
+                    &parsed.bind,
+                    control,
+                    ControlHttpConfig { bearer_token },
+                )?;
+                eprintln!(
+                    "mountainsea-control-api listening on http://{} state_dir={} storage=sqlite auth={}",
+                    server.local_addr(),
+                    parsed.state_dir.display(),
+                    auth_label
+                );
+                server.serve_until(&shutdown);
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                return Err(
+                    "sqlite storage backend is not compiled into this binary; rebuild with --features sqlite"
+                        .into(),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, DEFAULT_BIND_ADDR, parse_args};
+    use super::{Args, DEFAULT_BIND_ADDR, StorageBackend, parse_args};
     use std::{ffi::OsString, path::PathBuf};
 
     fn args(values: &[&str]) -> Vec<OsString> {
@@ -108,13 +158,22 @@ mod tests {
             Ok(Args {
                 state_dir: PathBuf::from("control-state"),
                 bind: DEFAULT_BIND_ADDR.into(),
+                storage: StorageBackend::Json,
             })
         );
         assert_eq!(
-            parse_args(args(&["--state-dir", "state", "--bind", "127.0.0.1:9090"])),
+            parse_args(args(&[
+                "--state-dir",
+                "state",
+                "--bind",
+                "127.0.0.1:9090",
+                "--storage",
+                "sqlite",
+            ])),
             Ok(Args {
                 state_dir: PathBuf::from("state"),
                 bind: "127.0.0.1:9090".into(),
+                storage: StorageBackend::Sqlite,
             })
         );
     }

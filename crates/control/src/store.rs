@@ -24,6 +24,9 @@ use crate::{
 
 pub const CONTROL_STATE_SCHEMA_VERSION_V1: u32 = 1;
 pub const BACKTEST_PROTOCOL_VERSION_V1: u32 = 1;
+pub const DEFAULT_WORKER_LEASE_TTL_MS: u64 = 15_000;
+pub const MIN_WORKER_LEASE_TTL_MS: u64 = 1_000;
+pub const MAX_WORKER_LEASE_TTL_MS: u64 = 300_000;
 
 const MAX_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -164,6 +167,30 @@ pub struct PaperOutcomeRecord {
     pub recorded_at_unix_ms: u64,
 }
 
+/// Exclusive worker heartbeat lease fencing a single active worker instance per run generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerLeaseV1 {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub worker_instance_id: String,
+    pub acquired_at_unix_ms: u64,
+    pub heartbeat_at_unix_ms: u64,
+    pub lease_ttl_ms: u64,
+}
+
+impl WorkerLeaseV1 {
+    #[must_use]
+    pub const fn expires_at_unix_ms(&self) -> u64 {
+        self.heartbeat_at_unix_ms.saturating_add(self.lease_ttl_ms)
+    }
+
+    #[must_use]
+    pub const fn is_expired_at(&self, now_unix_ms: u64) -> bool {
+        now_unix_ms > self.expires_at_unix_ms()
+    }
+}
+
 /// Durable control-plane projection of a single run across its current generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,6 +215,10 @@ pub struct RunRecord {
     pub paper_outcome: Option<PaperOutcomeRecord>,
     #[serde(default)]
     pub telemetry: Option<ControlTelemetrySummary>,
+    #[serde(default)]
+    pub worker_lease: Option<WorkerLeaseV1>,
+    #[serde(default)]
+    pub worker_lease_expired: bool,
 }
 
 /// Root durable snapshot for local control-plane state.

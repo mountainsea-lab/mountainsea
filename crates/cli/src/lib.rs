@@ -25,13 +25,17 @@ pub use catalog::{
     inspect_catalog_path,
 };
 pub use control::{
-    DEFAULT_CONTROL_STATE_DIR, format_audit_text, format_fills_text, format_orders_text,
-    format_outbox_text, format_run_list_text, format_run_record_text,
+    ControlTarget, DEFAULT_CONTROL_STATE_DIR, format_audit_text, format_fills_text,
+    format_orders_text, format_outbox_text, format_run_list_text, format_run_record_text,
     format_runtime_control_result_text, format_stop_result_text, format_submit_result_text,
-    format_telemetry_text, get_run_status, list_control_audit, list_control_fills,
-    list_control_orders, list_control_outbox, list_control_runs, record_backtest_report_file,
-    record_worker_state_transition, request_runtime_control, request_stop_run,
-    submit_backtest_run_file, submit_paper_run_file,
+    format_telemetry_text, get_run_status, get_run_status_with_target, list_control_audit,
+    list_control_audit_with_target, list_control_fills, list_control_fills_with_target,
+    list_control_orders, list_control_orders_with_target, list_control_outbox,
+    list_control_outbox_with_target, list_control_runs, list_control_runs_with_target,
+    record_backtest_report_file, record_worker_state_transition, record_worker_state_with_target,
+    request_runtime_control, request_runtime_control_with_target, request_stop_run,
+    request_stop_run_with_target, submit_backtest_run_file, submit_backtest_run_with_target,
+    submit_paper_run_file, submit_paper_run_with_target,
 };
 
 pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;

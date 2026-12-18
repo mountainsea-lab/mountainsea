@@ -636,3 +636,276 @@ fn cli_control_runtime_commands_pause_cancel_flatten_resume_enforce_fencing_and_
     assert!(outbox_stdout.contains("action=paper:flatten"));
     assert!(outbox_stdout.contains("action=paper:resume"));
 }
+
+#[test]
+fn cli_control_remote_api_url_full_lifecycle_with_bearer_token_and_worker_lease() {
+    use mountainsea_control::{
+        ApiClaimedTradingStartV1, ControlHttpClient, ControlHttpConfig, ControlHttpServer,
+        FixedClock, InMemoryAuditLog, InMemoryRunStore, LocalRunControl, OrderEventInput,
+        PaperTelemetryProjection, RuntimeCommandAck, RuntimeControlAction, WorkerHeartbeatCommand,
+        WorkerStateProjection,
+    };
+    use mountainsea_core::{RunId, RunState};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let spec_path = dir.path().join("paper.toml");
+    fs::write(&spec_path, PAPER_SPEC_TOML).unwrap();
+
+    let clock = Arc::new(FixedClock::new(500_000));
+    let control = Arc::new(
+        LocalRunControl::new(
+            InMemoryRunStore::new(),
+            InMemoryAuditLog::new(),
+            Arc::clone(&clock),
+        )
+        .with_command_ttl_ms(60_000),
+    );
+    let token = "CLI_REMOTE_BEARER_TOKEN_SENTINEL";
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        Arc::clone(&control),
+        ControlHttpConfig {
+            bearer_token: Some(token.into()),
+        },
+    )
+    .unwrap();
+    let api_url = format!("http://{}", server.local_addr());
+    let handle = server.spawn();
+
+    // Missing token fails cleanly without echoing secrets.
+    let unauth = cli()
+        .args(["control", "list", "--api-url", &api_url])
+        .env_remove("MOUNTAINSEA_CONTROL_API_TOKEN")
+        .output()
+        .unwrap();
+    assert!(!unauth.status.success());
+
+    // Passing both --state-dir and --api-url is rejected as ambiguous.
+    let ambiguous = cli()
+        .args([
+            "control",
+            "list",
+            "--state-dir",
+            "local-dir",
+            "--api-url",
+            &api_url,
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(!ambiguous.status.success());
+
+    // Submit via remote CLI --api-url.
+    let submit = cli()
+        .args(["control", "submit-paper"])
+        .arg(&spec_path)
+        .args([
+            "--idempotency-key",
+            "remote-cli-submit-1",
+            "--api-url",
+            &api_url,
+            "--json",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(
+        submit.status.success(),
+        "remote submit failed: {}",
+        String::from_utf8_lossy(&submit.stderr)
+    );
+    let submit_json: serde_json::Value = serde_json::from_slice(&submit.stdout).unwrap();
+    assert_eq!(submit_json["run_id"], "paper-control-cli");
+    assert_eq!(submit_json["generation"], 1);
+
+    // Remote worker claims command via HTTP, transitions to Running, and acquires exclusive lease.
+    let worker_client = ControlHttpClient::new(&api_url, Some(token.into())).unwrap();
+    let claimed = worker_client
+        .claim_trading_start(Some(&RunId("paper-control-cli".into())), &[])
+        .unwrap()
+        .expect("expected claimed Sandbox start");
+    let ApiClaimedTradingStartV1::Sandbox(cmd) = claimed else {
+        panic!("expected Sandbox claim");
+    };
+    for next_state in [RunState::Starting, RunState::Ready, RunState::Running] {
+        worker_client
+            .record_worker_state(WorkerStateProjection {
+                run_id: RunId("paper-control-cli".into()),
+                generation: 1,
+                spec_hash: cmd.spec_hash,
+                next_state,
+                detail: None,
+                failure_reason: None,
+            })
+            .unwrap();
+    }
+    worker_client
+        .record_worker_heartbeat(WorkerHeartbeatCommand {
+            run_id: RunId("paper-control-cli".into()),
+            generation: 1,
+            spec_hash: cmd.spec_hash,
+            worker_instance_id: "remote-worker-alpha".into(),
+            lease_ttl_ms: Some(5_000),
+            telemetry: Some(PaperTelemetryProjection {
+                run_id: RunId("paper-control-cli".into()),
+                generation: 1,
+                spec_hash: cmd.spec_hash,
+                quotes_received: 7,
+                trades_received: 3,
+                bars_received: 1,
+                orders_submitted: 1,
+                orders_accepted: 1,
+                orders_rejected: 0,
+                orders_canceled: 0,
+                fills_observed: 0,
+                last_quote_bid: Some("50000.00".into()),
+                last_quote_ask: Some("50000.50".into()),
+                last_trade_price: None,
+                last_bar_close: None,
+                last_market_data_ts_ns: Some(1_000_000_000),
+                account: None,
+                positions: vec![],
+                strategy_paused: false,
+                risk_kill_switch_tripped: false,
+                risk_denials: 0,
+                new_orders: vec![OrderEventInput {
+                    client_order_id: "O-REMOTE-1".into(),
+                    venue_order_id: None,
+                    instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                    status: "ACCEPTED".into(),
+                    side: Some("BUY".into()),
+                    quantity: Some("0.002".into()),
+                    price: Some("50000.00".into()),
+                    reason: None,
+                    ts_event_ns: 1_000_000_000,
+                }],
+                new_fills: vec![],
+            }),
+        })
+        .unwrap();
+
+    // Remote CLI status shows active worker lease and telemetry/orders cleanly.
+    let status = cli()
+        .args([
+            "control",
+            "status",
+            "paper-control-cli",
+            "--api-url",
+            &api_url,
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(status_out.contains("observed_state: running"));
+    assert!(status_out.contains("worker_lease: holder=remote-worker-alpha"));
+    assert!(status_out.contains("expired=false"));
+
+    let orders = cli()
+        .args([
+            "control",
+            "orders",
+            "paper-control-cli",
+            "--api-url",
+            &api_url,
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(orders.status.success());
+    assert!(String::from_utf8_lossy(&orders.stdout).contains("O-REMOTE-1"));
+
+    // Remote CLI issues pause; worker polls & acks over HTTP.
+    let pause = cli()
+        .args([
+            "control",
+            "pause",
+            "paper-control-cli",
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "remote-cli-pause-1",
+            "--api-url",
+            &api_url,
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(pause.status.success());
+    let polled = worker_client
+        .poll_runtime_commands(&RunId("paper-control-cli".into()), 1)
+        .unwrap();
+    assert_eq!(polled.len(), 1);
+    worker_client
+        .acknowledge_runtime_command(RuntimeCommandAck {
+            command_id: polled[0].command_id.clone(),
+            run_id: RunId("paper-control-cli".into()),
+            generation: 1,
+            spec_hash: cmd.spec_hash,
+            action: RuntimeControlAction::PauseStrategy,
+            succeeded: true,
+            detail: "paused over HTTP".into(),
+        })
+        .unwrap();
+
+    // Advance clock past 5s lease TTL -> remote CLI status observes Degraded + worker_lease_expired.
+    clock.advance_ms(6_000);
+    let degraded = cli()
+        .args([
+            "control",
+            "status",
+            "paper-control-cli",
+            "--api-url",
+            &api_url,
+            "--json",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(degraded.status.success());
+    let degraded_json: serde_json::Value = serde_json::from_slice(&degraded.stdout).unwrap();
+    assert_eq!(degraded_json["observed_state"], "degraded");
+    assert_eq!(degraded_json["worker_lease_expired"], true);
+
+    // Remote CLI issues stop and inspects audit log cleanly.
+    let stop = cli()
+        .args([
+            "control",
+            "stop",
+            "paper-control-cli",
+            "--generation",
+            "1",
+            "--idempotency-key",
+            "remote-cli-stop-1",
+            "--api-url",
+            &api_url,
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(stop.status.success());
+
+    let audit = cli()
+        .args([
+            "control",
+            "audit",
+            "--run-id",
+            "paper-control-cli",
+            "--api-url",
+            &api_url,
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(audit.status.success());
+    let audit_out = String::from_utf8_lossy(&audit.stdout);
+    assert!(audit_out.contains("worker_lease_acquired"));
+    assert!(audit_out.contains("worker_lease_expired"));
+    assert!(audit_out.contains("runtime_control_executed"));
+    assert!(audit_out.contains("stop_requested"));
+    assert!(!audit_out.contains(token));
+
+    handle.shutdown();
+}

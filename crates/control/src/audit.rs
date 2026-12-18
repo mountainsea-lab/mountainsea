@@ -32,6 +32,8 @@ pub enum AuditEventKind {
     RuntimeControlReplayed,
     RuntimeControlExecuted,
     RuntimeControlFailed,
+    WorkerLeaseAcquired,
+    WorkerLeaseExpired,
     CommandRejected,
 }
 
@@ -54,6 +56,8 @@ impl AuditEventKind {
             Self::RuntimeControlReplayed => "runtime_control_replayed",
             Self::RuntimeControlExecuted => "runtime_control_executed",
             Self::RuntimeControlFailed => "runtime_control_failed",
+            Self::WorkerLeaseAcquired => "worker_lease_acquired",
+            Self::WorkerLeaseExpired => "worker_lease_expired",
             Self::CommandRejected => "command_rejected",
         }
     }

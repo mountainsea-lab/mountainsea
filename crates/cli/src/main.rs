@@ -1,15 +1,17 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{env, path::PathBuf, process::ExitCode};
 
 use mountainsea_cli::{
-    CliError, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text,
+    CliError, ControlTarget, DEFAULT_CONTROL_STATE_DIR, diff_report_files, format_audit_text,
     format_dataset_manifest_text, format_fills_text, format_orders_text, format_outbox_text,
     format_run_list_text, format_run_record_text, format_runtime_control_result_text,
-    format_stop_result_text, format_submit_result_text, format_telemetry_text, get_run_status,
-    import_catalog_from_csv, import_catalog_from_spec_file, inspect_catalog_path,
-    list_control_audit, list_control_fills, list_control_orders, list_control_outbox,
-    list_control_runs, record_backtest_report_file, record_worker_state_transition,
-    render_report_html_file, render_report_summary_file, request_runtime_control, request_stop_run,
-    submit_backtest_run_file, submit_paper_run_file, validate_backtest_file, validate_file,
+    format_stop_result_text, format_submit_result_text, format_telemetry_text,
+    get_run_status_with_target, import_catalog_from_csv, import_catalog_from_spec_file,
+    inspect_catalog_path, list_control_audit_with_target, list_control_fills_with_target,
+    list_control_orders_with_target, list_control_outbox_with_target,
+    list_control_runs_with_target, record_backtest_report_file, record_worker_state_with_target,
+    render_report_html_file, render_report_summary_file, request_runtime_control_with_target,
+    request_stop_run_with_target, submit_backtest_run_with_target, submit_paper_run_with_target,
+    validate_backtest_file, validate_file,
 };
 use mountainsea_control::{RuntimeControlAction, WorkerStopPolicyV1};
 use mountainsea_core::{BacktestDataFormat, BarInterval, RunState};
@@ -255,7 +257,13 @@ fn run_catalog_inspect(args: &[String]) -> Result<String, CliError> {
 }
 
 fn control_help() -> &'static str {
-    "Usage:\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control pause <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control resume <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control cancel-orders <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control flatten <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control telemetry <run-id> [--state-dir <dir>] [--json]\n  mountainsea-cli control orders <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control fills <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir>] [--json]\n  mountainsea-cli control list [--state-dir <dir>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir>] [--json]"
+    "Usage (local --state-dir <dir> OR remote --api-url <http://host:port>, optional env MOUNTAINSEA_CONTROL_API_TOKEN):\n  mountainsea-cli control submit-paper <paper-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control submit-backtest <backtest-spec.toml> --idempotency-key <key> [--generation <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control stop <run-id> --generation <n> --idempotency-key <key> [--policy graceful|immediate] [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control pause <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control resume <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control cancel-orders <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control flatten <run-id> --generation <n> --idempotency-key <key> [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control record-state <run-id> --generation <n> --state <state> [--spec-hash <hex>] [--reason <text>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control record-backtest-report <report.json> --generation <n> [--fills-csv <path>] [--state-dir <dir>] [--json]\n  mountainsea-cli control status <run-id> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control telemetry <run-id> [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control orders <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control fills <run-id> [--generation <n>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control list [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control outbox [--run-id <run-id>] [--all] [--state-dir <dir> | --api-url <url>] [--json]\n  mountainsea-cli control audit [--run-id <run-id>] [--limit <n>] [--state-dir <dir> | --api-url <url>] [--json]"
+}
+
+fn control_api_token_from_env() -> Option<String> {
+    env::var("MOUNTAINSEA_CONTROL_API_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn run_control(args: &[String]) -> Result<String, CliError> {
@@ -288,7 +296,8 @@ fn run_submit(args: &[String], is_backtest: bool) -> Result<String, CliError> {
     let Some((spec_path, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut idempotency_key: Option<String> = None;
     let mut generation: u64 = 0;
     let mut as_json = false;
@@ -297,7 +306,10 @@ fn run_submit(args: &[String], is_backtest: bool) -> Result<String, CliError> {
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--idempotency-key" => {
                 idempotency_key = Some(next_flag_value(flags, &mut i)?.to_owned());
@@ -316,10 +328,11 @@ fn run_submit(args: &[String], is_backtest: bool) -> Result<String, CliError> {
     }
 
     let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
     let result = if is_backtest {
-        submit_backtest_run_file(&state_dir, spec_path.as_ref(), idempotency_key, generation)?
+        submit_backtest_run_with_target(&target, spec_path.as_ref(), idempotency_key, generation)?
     } else {
-        submit_paper_run_file(&state_dir, spec_path.as_ref(), idempotency_key, generation)?
+        submit_paper_run_with_target(&target, spec_path.as_ref(), idempotency_key, generation)?
     };
     if as_json {
         render_json_result(serde_json::to_string_pretty(&serde_json::json!({
@@ -340,7 +353,8 @@ fn run_stop(args: &[String]) -> Result<String, CliError> {
     let Some((run_id, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut idempotency_key: Option<String> = None;
     let mut generation: Option<u64> = None;
     let mut stop_policy = WorkerStopPolicyV1::Graceful;
@@ -351,7 +365,10 @@ fn run_stop(args: &[String]) -> Result<String, CliError> {
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--idempotency-key" => {
                 idempotency_key = Some(next_flag_value(flags, &mut i)?.to_owned());
@@ -383,8 +400,9 @@ fn run_stop(args: &[String]) -> Result<String, CliError> {
 
     let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
     let expected_generation = generation.ok_or(CliError::InvalidArguments)?;
-    let accepted = request_stop_run(
-        &state_dir,
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let accepted = request_stop_run_with_target(
+        &target,
         run_id,
         expected_generation,
         idempotency_key,
@@ -408,7 +426,8 @@ fn run_runtime_control(args: &[String], action: RuntimeControlAction) -> Result<
     let Some((run_id, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut idempotency_key: Option<String> = None;
     let mut generation: Option<u64> = None;
     let mut reason: Option<String> = None;
@@ -418,7 +437,10 @@ fn run_runtime_control(args: &[String], action: RuntimeControlAction) -> Result<
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--idempotency-key" => {
                 idempotency_key = Some(next_flag_value(flags, &mut i)?.to_owned());
@@ -443,8 +465,9 @@ fn run_runtime_control(args: &[String], action: RuntimeControlAction) -> Result<
 
     let idempotency_key = idempotency_key.ok_or(CliError::InvalidArguments)?;
     let expected_generation = generation.ok_or(CliError::InvalidArguments)?;
-    let accepted = request_runtime_control(
-        &state_dir,
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let accepted = request_runtime_control_with_target(
+        &target,
         run_id,
         expected_generation,
         idempotency_key,
@@ -469,7 +492,8 @@ fn run_record_state(args: &[String]) -> Result<String, CliError> {
     let Some((run_id, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut generation: Option<u64> = None;
     let mut state: Option<RunState> = None;
     let mut spec_hash: Option<String> = None;
@@ -480,7 +504,10 @@ fn run_record_state(args: &[String]) -> Result<String, CliError> {
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--generation" => {
                 generation = Some(
@@ -509,8 +536,9 @@ fn run_record_state(args: &[String]) -> Result<String, CliError> {
 
     let generation = generation.ok_or(CliError::InvalidArguments)?;
     let next_state = state.ok_or(CliError::InvalidArguments)?;
-    let record = record_worker_state_transition(
-        &state_dir,
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let record = record_worker_state_with_target(
+        &target,
         run_id,
         generation,
         next_state,
@@ -575,13 +603,17 @@ fn run_status(args: &[String]) -> Result<String, CliError> {
     let Some((run_id, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut as_json = false;
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--json" => {
                 as_json = true;
@@ -590,7 +622,8 @@ fn run_status(args: &[String]) -> Result<String, CliError> {
         }
         i += 1;
     }
-    let record = get_run_status(&state_dir, run_id)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let record = get_run_status_with_target(&target, run_id)?;
     if as_json {
         render_json_result(serde_json::to_string_pretty(&record))
     } else {
@@ -599,13 +632,17 @@ fn run_status(args: &[String]) -> Result<String, CliError> {
 }
 
 fn run_list(args: &[String]) -> Result<String, CliError> {
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(args, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(args, &mut i)?.to_owned());
             }
             "--json" => {
                 as_json = true;
@@ -614,7 +651,8 @@ fn run_list(args: &[String]) -> Result<String, CliError> {
         }
         i += 1;
     }
-    let runs = list_control_runs(&state_dir)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let runs = list_control_runs_with_target(&target)?;
     if as_json {
         render_json_result(serde_json::to_string_pretty(&runs))
     } else {
@@ -623,7 +661,8 @@ fn run_list(args: &[String]) -> Result<String, CliError> {
 }
 
 fn run_outbox(args: &[String]) -> Result<String, CliError> {
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut run_id: Option<String> = None;
     let mut pending_only = true;
     let mut as_json = false;
@@ -631,7 +670,10 @@ fn run_outbox(args: &[String]) -> Result<String, CliError> {
     while i < args.len() {
         match args[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(args, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(args, &mut i)?.to_owned());
             }
             "--run-id" => {
                 run_id = Some(next_flag_value(args, &mut i)?.to_owned());
@@ -646,7 +688,8 @@ fn run_outbox(args: &[String]) -> Result<String, CliError> {
         }
         i += 1;
     }
-    let entries = list_control_outbox(&state_dir, run_id.as_deref(), pending_only)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let entries = list_control_outbox_with_target(&target, run_id.as_deref(), pending_only)?;
     if as_json {
         render_json_result(serde_json::to_string_pretty(&entries))
     } else {
@@ -655,7 +698,8 @@ fn run_outbox(args: &[String]) -> Result<String, CliError> {
 }
 
 fn run_audit(args: &[String]) -> Result<String, CliError> {
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut run_id: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut as_json = false;
@@ -663,7 +707,10 @@ fn run_audit(args: &[String]) -> Result<String, CliError> {
     while i < args.len() {
         match args[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(args, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(args, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(args, &mut i)?.to_owned());
             }
             "--run-id" => {
                 run_id = Some(next_flag_value(args, &mut i)?.to_owned());
@@ -682,7 +729,8 @@ fn run_audit(args: &[String]) -> Result<String, CliError> {
         }
         i += 1;
     }
-    let events = list_control_audit(&state_dir, run_id.as_deref(), limit)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let events = list_control_audit_with_target(&target, run_id.as_deref(), limit)?;
     if as_json {
         render_json_result(serde_json::to_string_pretty(&events))
     } else {
@@ -694,13 +742,17 @@ fn run_telemetry(args: &[String]) -> Result<String, CliError> {
     let Some((run_id, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut as_json = false;
     let mut i = 0;
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--json" => {
                 as_json = true;
@@ -709,7 +761,8 @@ fn run_telemetry(args: &[String]) -> Result<String, CliError> {
         }
         i += 1;
     }
-    let record = get_run_status(&state_dir, run_id)?;
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
+    let record = get_run_status_with_target(&target, run_id)?;
     if as_json {
         render_json_result(serde_json::to_string_pretty(&serde_json::json!({
             "run_id": record.run_id.0,
@@ -724,7 +777,7 @@ fn run_telemetry(args: &[String]) -> Result<String, CliError> {
 
 struct TelemetryListArgs {
     run_id: String,
-    state_dir: PathBuf,
+    target: ControlTarget,
     generation: Option<u64>,
     limit: Option<usize>,
     as_json: bool,
@@ -732,8 +785,8 @@ struct TelemetryListArgs {
 
 fn run_orders(args: &[String]) -> Result<String, CliError> {
     let parsed = parse_telemetry_list_args(args)?;
-    let orders = list_control_orders(
-        &parsed.state_dir,
+    let orders = list_control_orders_with_target(
+        &parsed.target,
         &parsed.run_id,
         parsed.generation,
         parsed.limit,
@@ -747,8 +800,8 @@ fn run_orders(args: &[String]) -> Result<String, CliError> {
 
 fn run_fills(args: &[String]) -> Result<String, CliError> {
     let parsed = parse_telemetry_list_args(args)?;
-    let fills = list_control_fills(
-        &parsed.state_dir,
+    let fills = list_control_fills_with_target(
+        &parsed.target,
         &parsed.run_id,
         parsed.generation,
         parsed.limit,
@@ -764,7 +817,8 @@ fn parse_telemetry_list_args(args: &[String]) -> Result<TelemetryListArgs, CliEr
     let Some((run_id, flags)) = args.split_first() else {
         return Err(CliError::InvalidArguments);
     };
-    let mut state_dir = PathBuf::from(DEFAULT_CONTROL_STATE_DIR);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut api_url: Option<String> = None;
     let mut generation: Option<u64> = None;
     let mut limit: Option<usize> = None;
     let mut as_json = false;
@@ -772,7 +826,10 @@ fn parse_telemetry_list_args(args: &[String]) -> Result<TelemetryListArgs, CliEr
     while i < flags.len() {
         match flags[i].as_str() {
             "--state-dir" => {
-                state_dir = PathBuf::from(next_flag_value(flags, &mut i)?);
+                state_dir = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            "--api-url" => {
+                api_url = Some(next_flag_value(flags, &mut i)?.to_owned());
             }
             "--generation" => {
                 generation = Some(
@@ -795,9 +852,10 @@ fn parse_telemetry_list_args(args: &[String]) -> Result<TelemetryListArgs, CliEr
         }
         i += 1;
     }
+    let target = ControlTarget::resolve(state_dir, api_url, control_api_token_from_env())?;
     Ok(TelemetryListArgs {
         run_id: run_id.clone(),
-        state_dir,
+        target,
         generation,
         limit,
         as_json,

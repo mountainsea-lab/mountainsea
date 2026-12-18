@@ -83,14 +83,17 @@ impl RunState {
         let valid = matches!(
             (self, to),
             (Queued, Configuring | StopRequested | Failed)
-                | (Configuring, Starting | StopRequested | Failed)
+                | (Configuring, Starting | Degraded | StopRequested | Failed)
                 | (
                     Starting,
                     Ready | Running | Degraded | StopRequested | Failed
                 )
-                | (Ready, Running | StopRequested | Failed)
+                | (Ready, Running | Degraded | StopRequested | Failed)
                 | (Running, Degraded | StopRequested | Failed)
-                | (Degraded, Running | StopRequested | Failed)
+                | (
+                    Degraded,
+                    Starting | Ready | Running | StopRequested | Failed
+                )
                 | (StopRequested, Draining | Failed)
                 | (Draining, Stopped | Failed)
         );

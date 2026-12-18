@@ -171,3 +171,115 @@ fn trading_worker_control_run_handles_empty_outbox_and_fails_authenticated_spec_
     let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
     assert!(!audit_raw.contains(sentinel));
 }
+
+#[test]
+fn trading_worker_control_run_remote_api_url_handles_empty_outbox_and_lease_fenced_failure() {
+    use mountainsea_control::{
+        AuditQuery, ControlHttpConfig, ControlHttpServer, LocalRunControl, StartRunCommand,
+    };
+    use mountainsea_core::{RunState, SecretRef};
+    use std::{process::Command, sync::Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("remote-control-state");
+    let control = Arc::new(LocalRunControl::in_state_dir(&state_dir));
+    let token = "WORKER_REMOTE_BEARER_TOKEN_SENTINEL";
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        Arc::clone(&control),
+        ControlHttpConfig {
+            bearer_token: Some(token.into()),
+        },
+    )
+    .unwrap();
+    let api_url = format!("http://{}", server.local_addr());
+    let handle = server.spawn();
+
+    let bin = env!("CARGO_BIN_EXE_mountainsea-trading-worker");
+
+    // Empty remote outbox exits cleanly (status 0) without starting Nautilus or touching network exchanges.
+    let empty = Command::new(bin)
+        .args([
+            "control-run",
+            "--api-url",
+            &api_url,
+            "--worker-id",
+            "remote-worker-1",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(
+        empty.status.success(),
+        "remote empty control-run failed: {}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("no pending Paper start command"));
+
+    // Submit an authenticated-stream spec: worker claims over HTTP, acquires exclusive lease,
+    // fails preparation safely without echoing secrets, and projects Failed state back over HTTP.
+    let sentinel = "REMOTE_WORKER_CREDENTIAL_SENTINEL";
+    let mut auth_spec = public_paper_spec();
+    auth_spec.run_id = RunId("paper-remote-auth-rejected".into());
+    auth_spec.data_clients[0].market_data_profile = MarketDataProfile::AuthenticatedStream;
+    auth_spec.data_clients[0].credential_ref = Some(SecretRef(sentinel.into()));
+
+    control
+        .submit_paper_run(
+            StartRunCommand {
+                idempotency_key: "paper-remote-auth-fail-1".into(),
+                generation: 1,
+                spec: auth_spec,
+            },
+            vec![],
+        )
+        .unwrap();
+
+    let failed = Command::new(bin)
+        .args([
+            "control-run",
+            "--api-url",
+            &api_url,
+            "--worker-id",
+            "remote-worker-1",
+            "--lease-ttl-ms",
+            "5000",
+        ])
+        .env("MOUNTAINSEA_CONTROL_API_TOKEN", token)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!stderr.contains(sentinel));
+    assert!(!stderr.contains(token));
+
+    let record = control
+        .get_run(&RunId("paper-remote-auth-rejected".into()))
+        .unwrap();
+    assert_eq!(record.observed_state, RunState::Failed);
+    assert!(record.failure_reason.is_some());
+    assert_eq!(
+        record
+            .worker_lease
+            .as_ref()
+            .map(|lease| lease.worker_instance_id.as_str()),
+        Some("remote-worker-1")
+    );
+
+    let audits = control
+        .list_audit(&AuditQuery {
+            run_id: Some("paper-remote-auth-rejected".into()),
+            limit: None,
+        })
+        .unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|ev| ev.kind == mountainsea_control::AuditEventKind::WorkerLeaseAcquired)
+    );
+    let audit_raw = std::fs::read_to_string(state_dir.join("audit.jsonl")).unwrap();
+    assert!(!audit_raw.contains(sentinel));
+    assert!(!audit_raw.contains(token));
+
+    handle.shutdown();
+}

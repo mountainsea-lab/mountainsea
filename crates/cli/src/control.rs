@@ -1,14 +1,17 @@
-//! Local control-plane CLI facade backed by `mountainsea-control`.
+//! Control-plane CLI facade supporting both local `--state-dir` and remote `--api-url` modes.
 
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 use mountainsea_backtest::{BacktestOrchestrationError, BacktestReportV1, validate_backtest_spec};
 use mountainsea_control::{
     AuditEventV1, AuditQuery, BacktestOutcomeProjection, CommandOutboxEntry, ControlFillRecord,
-    ControlOrderEventRecord, LocalRunControl, OutboxPayload, RunRecord, RuntimeControlAccepted,
-    RuntimeControlAction, RuntimeControlCommand, StartRunCommand, StopRunAccepted, StopRunCommand,
-    SubmitBacktestCommand, SubmitRunResult, TelemetryQuery, WorkerCommandV1, WorkerStateProjection,
-    WorkerStopPolicyV1,
+    ControlHttpClient, ControlOrderEventRecord, LocalRunControl, OutboxPayload, RunRecord,
+    RuntimeControlAccepted, RuntimeControlAction, RuntimeControlCommand, StartRunCommand,
+    StopRunAccepted, StopRunCommand, SubmitBacktestCommand, SubmitRunResult, TelemetryQuery,
+    WorkerCommandV1, WorkerStateProjection, WorkerStopPolicyV1,
 };
 use mountainsea_core::{
     RunId, RunState, SpecHash,
@@ -21,6 +24,58 @@ use crate::{
 
 pub const DEFAULT_CONTROL_STATE_DIR: &str = ".mountainsea/control";
 
+/// Target backend for `mountainsea-cli control` operations.
+#[derive(Clone, Debug)]
+pub enum ControlTarget {
+    LocalStateDir(PathBuf),
+    RemoteApi(ControlHttpClient),
+}
+
+impl ControlTarget {
+    /// Resolves either an explicit local `--state-dir` or remote `--api-url` (never both).
+    pub fn resolve(
+        state_dir: Option<PathBuf>,
+        api_url: Option<String>,
+        bearer_token: Option<String>,
+    ) -> Result<Self, CliError> {
+        match (state_dir, api_url) {
+            (Some(_), Some(_)) => Err(CliError::InvalidArguments),
+            (None, Some(url)) => Ok(Self::RemoteApi(ControlHttpClient::new(&url, bearer_token)?)),
+            (Some(dir), None) => Ok(Self::LocalStateDir(dir)),
+            (None, None) => Ok(Self::LocalStateDir(PathBuf::from(
+                DEFAULT_CONTROL_STATE_DIR,
+            ))),
+        }
+    }
+}
+
+/// Submits a local Paper/Venue TOML spec to either a local state directory or remote control API.
+pub fn submit_paper_run_with_target(
+    target: &ControlTarget,
+    spec_path: &Path,
+    idempotency_key: String,
+    generation: u64,
+) -> Result<SubmitRunResult, CliError> {
+    let text = read_bounded_utf8_file(spec_path, MAX_CONFIG_BYTES)?;
+    let spec = parse_local_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            Ok(control.submit_paper_run(
+                StartRunCommand {
+                    idempotency_key,
+                    generation,
+                    spec,
+                },
+                Vec::new(),
+            )?)
+        }
+        ControlTarget::RemoteApi(client) => {
+            Ok(client.submit_paper_run(&spec, idempotency_key, generation)?)
+        }
+    }
+}
+
 /// Submits a local Paper TOML spec to the persisted local control plane.
 pub fn submit_paper_run_file(
     state_dir: &Path,
@@ -28,23 +83,17 @@ pub fn submit_paper_run_file(
     idempotency_key: String,
     generation: u64,
 ) -> Result<SubmitRunResult, CliError> {
-    let text = read_bounded_utf8_file(spec_path, MAX_CONFIG_BYTES)?;
-    let spec = parse_local_run_file_safe(&text).map_err(|error| map_parse_error(&text, error))?;
-    let control = LocalRunControl::in_state_dir(state_dir);
-    let result = control.submit_paper_run(
-        StartRunCommand {
-            idempotency_key,
-            generation,
-            spec,
-        },
-        Vec::new(),
-    )?;
-    Ok(result)
+    submit_paper_run_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        spec_path,
+        idempotency_key,
+        generation,
+    )
 }
 
-/// Submits an offline Backtest TOML spec to the persisted local control plane.
-pub fn submit_backtest_run_file(
-    state_dir: &Path,
+/// Submits an offline Backtest TOML spec to either a local state directory or remote control API.
+pub fn submit_backtest_run_with_target(
+    target: &ControlTarget,
     spec_path: &Path,
     idempotency_key: String,
     generation: u64,
@@ -63,14 +112,66 @@ pub fn submit_backtest_run_file(
                 .display()
                 .to_string()
         });
-    let control = LocalRunControl::in_state_dir(state_dir);
-    let result = control.submit_backtest_run(SubmitBacktestCommand {
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            Ok(control.submit_backtest_run(SubmitBacktestCommand {
+                idempotency_key,
+                generation,
+                spec,
+                data_base_dir,
+            })?)
+        }
+        ControlTarget::RemoteApi(client) => {
+            Ok(client.submit_backtest_run(spec, idempotency_key, generation, data_base_dir)?)
+        }
+    }
+}
+
+/// Submits an offline Backtest TOML spec to the persisted local control plane.
+pub fn submit_backtest_run_file(
+    state_dir: &Path,
+    spec_path: &Path,
+    idempotency_key: String,
+    generation: u64,
+) -> Result<SubmitRunResult, CliError> {
+    submit_backtest_run_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        spec_path,
         idempotency_key,
         generation,
-        spec,
-        data_base_dir,
-    })?;
-    Ok(result)
+    )
+}
+
+/// Requests a fenced stop on an active run via local state directory or remote control API.
+pub fn request_stop_run_with_target(
+    target: &ControlTarget,
+    run_id: &str,
+    expected_generation: u64,
+    idempotency_key: String,
+    stop_policy: WorkerStopPolicyV1,
+    reason: Option<String>,
+) -> Result<StopRunAccepted, CliError> {
+    let run_id = RunId(run_id.to_owned());
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            Ok(control.request_stop(StopRunCommand {
+                idempotency_key,
+                run_id,
+                expected_generation,
+                stop_policy,
+                reason,
+            })?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.request_stop(
+            &run_id,
+            expected_generation,
+            idempotency_key,
+            stop_policy,
+            reason,
+        )?),
+    }
 }
 
 /// Requests a fenced stop on an active run.
@@ -82,14 +183,45 @@ pub fn request_stop_run(
     stop_policy: WorkerStopPolicyV1,
     reason: Option<String>,
 ) -> Result<StopRunAccepted, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    Ok(control.request_stop(StopRunCommand {
-        idempotency_key,
-        run_id: RunId(run_id.to_owned()),
+    request_stop_run_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
         expected_generation,
+        idempotency_key,
         stop_policy,
         reason,
-    })?)
+    )
+}
+
+/// Issues a fenced runtime control command via local state directory or remote control API.
+pub fn request_runtime_control_with_target(
+    target: &ControlTarget,
+    run_id: &str,
+    expected_generation: u64,
+    idempotency_key: String,
+    action: RuntimeControlAction,
+    reason: Option<String>,
+) -> Result<RuntimeControlAccepted, CliError> {
+    let run_id = RunId(run_id.to_owned());
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            Ok(control.issue_runtime_control(RuntimeControlCommand {
+                idempotency_key,
+                run_id,
+                expected_generation,
+                action,
+                reason,
+            })?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.issue_runtime_control(
+            &run_id,
+            expected_generation,
+            idempotency_key,
+            action,
+            reason,
+        )?),
+    }
 }
 
 /// Issues a fenced runtime control command (`pause` / `resume` / `cancel-orders` / `flatten`)
@@ -102,14 +234,49 @@ pub fn request_runtime_control(
     action: RuntimeControlAction,
     reason: Option<String>,
 ) -> Result<RuntimeControlAccepted, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    Ok(control.issue_runtime_control(RuntimeControlCommand {
-        idempotency_key,
-        run_id: RunId(run_id.to_owned()),
+    request_runtime_control_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
         expected_generation,
+        idempotency_key,
         action,
         reason,
-    })?)
+    )
+}
+
+/// Projects a worker lifecycle transition via local state directory or remote control API.
+pub fn record_worker_state_with_target(
+    target: &ControlTarget,
+    run_id: &str,
+    generation: u64,
+    next_state: RunState,
+    explicit_spec_hash: Option<&str>,
+    reason: Option<String>,
+) -> Result<RunRecord, CliError> {
+    let run_id_key = RunId(run_id.to_owned());
+    let spec_hash = match explicit_spec_hash {
+        Some(hex) => SpecHash::from_hex(hex).ok_or(CliError::InvalidArguments)?,
+        None => get_run_status_with_target(target, run_id)?.spec_hash,
+    };
+    let failure_reason = if next_state == RunState::Failed {
+        reason.clone()
+    } else {
+        None
+    };
+    let update = WorkerStateProjection {
+        run_id: run_id_key,
+        generation,
+        spec_hash,
+        next_state,
+        detail: reason,
+        failure_reason,
+    };
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir).record_worker_state(update)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.record_worker_state(update)?),
+    }
 }
 
 /// Projects a worker lifecycle transition onto a persisted run.
@@ -121,25 +288,14 @@ pub fn record_worker_state_transition(
     explicit_spec_hash: Option<&str>,
     reason: Option<String>,
 ) -> Result<RunRecord, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    let run_id = RunId(run_id.to_owned());
-    let spec_hash = match explicit_spec_hash {
-        Some(hex) => SpecHash::from_hex(hex).ok_or(CliError::InvalidArguments)?,
-        None => control.get_run(&run_id)?.spec_hash,
-    };
-    let failure_reason = if next_state == RunState::Failed {
-        reason.clone()
-    } else {
-        None
-    };
-    Ok(control.record_worker_state(WorkerStateProjection {
+    record_worker_state_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
         run_id,
         generation,
-        spec_hash,
         next_state,
-        detail: reason,
-        failure_reason,
-    })?)
+        explicit_spec_hash,
+        reason,
+    )
 }
 
 /// Reads a versioned `BacktestReportV1` JSON artifact and projects its outcome into the control plane.
@@ -172,14 +328,52 @@ pub fn record_backtest_report_file(
     })?)
 }
 
+pub fn get_run_status_with_target(
+    target: &ControlTarget,
+    run_id: &str,
+) -> Result<RunRecord, CliError> {
+    let run_id = RunId(run_id.to_owned());
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir).get_run(&run_id)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.get_run(&run_id)?),
+    }
+}
+
 pub fn get_run_status(state_dir: &Path, run_id: &str) -> Result<RunRecord, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    Ok(control.get_run(&RunId(run_id.to_owned()))?)
+    get_run_status_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
+    )
+}
+
+pub fn list_control_runs_with_target(target: &ControlTarget) -> Result<Vec<RunRecord>, CliError> {
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir).list_runs()?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.list_runs()?),
+    }
 }
 
 pub fn list_control_runs(state_dir: &Path) -> Result<Vec<RunRecord>, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    Ok(control.list_runs()?)
+    list_control_runs_with_target(&ControlTarget::LocalStateDir(state_dir.to_path_buf()))
+}
+
+pub fn list_control_outbox_with_target(
+    target: &ControlTarget,
+    run_id: Option<&str>,
+    pending_only: bool,
+) -> Result<Vec<CommandOutboxEntry>, CliError> {
+    let filter = run_id.map(|id| RunId(id.to_owned()));
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir)
+                .list_outbox(filter.as_ref(), pending_only)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.list_outbox(filter.as_ref(), pending_only)?),
+    }
 }
 
 pub fn list_control_outbox(
@@ -187,9 +381,28 @@ pub fn list_control_outbox(
     run_id: Option<&str>,
     pending_only: bool,
 ) -> Result<Vec<CommandOutboxEntry>, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    let filter = run_id.map(|id| RunId(id.to_owned()));
-    Ok(control.list_outbox(filter.as_ref(), pending_only)?)
+    list_control_outbox_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
+        pending_only,
+    )
+}
+
+pub fn list_control_audit_with_target(
+    target: &ControlTarget,
+    run_id: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<AuditEventV1>, CliError> {
+    let query = AuditQuery {
+        run_id: run_id.map(str::to_owned),
+        limit,
+    };
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            Ok(LocalRunControl::in_state_dir(state_dir).list_audit(&query)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.list_audit(&query)?),
+    }
 }
 
 pub fn list_control_audit(
@@ -197,11 +410,32 @@ pub fn list_control_audit(
     run_id: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Vec<AuditEventV1>, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    Ok(control.list_audit(&AuditQuery {
-        run_id: run_id.map(str::to_owned),
+    list_control_audit_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
         limit,
-    })?)
+    )
+}
+
+pub fn list_control_orders_with_target(
+    target: &ControlTarget,
+    run_id: &str,
+    generation: Option<u64>,
+    limit: Option<usize>,
+) -> Result<Vec<ControlOrderEventRecord>, CliError> {
+    let query = TelemetryQuery {
+        run_id: Some(run_id.to_owned()),
+        generation,
+        limit,
+    };
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            let _ = control.get_run(&RunId(run_id.to_owned()))?;
+            Ok(control.list_orders(&query)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.list_orders(&query)?),
+    }
 }
 
 pub fn list_control_orders(
@@ -210,13 +444,33 @@ pub fn list_control_orders(
     generation: Option<u64>,
     limit: Option<usize>,
 ) -> Result<Vec<ControlOrderEventRecord>, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    let _ = control.get_run(&RunId(run_id.to_owned()))?;
-    Ok(control.list_orders(&TelemetryQuery {
+    list_control_orders_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
+        generation,
+        limit,
+    )
+}
+
+pub fn list_control_fills_with_target(
+    target: &ControlTarget,
+    run_id: &str,
+    generation: Option<u64>,
+    limit: Option<usize>,
+) -> Result<Vec<ControlFillRecord>, CliError> {
+    let query = TelemetryQuery {
         run_id: Some(run_id.to_owned()),
         generation,
         limit,
-    })?)
+    };
+    match target {
+        ControlTarget::LocalStateDir(state_dir) => {
+            let control = LocalRunControl::in_state_dir(state_dir);
+            let _ = control.get_run(&RunId(run_id.to_owned()))?;
+            Ok(control.list_fills(&query)?)
+        }
+        ControlTarget::RemoteApi(client) => Ok(client.list_fills(&query)?),
+    }
 }
 
 pub fn list_control_fills(
@@ -225,13 +479,12 @@ pub fn list_control_fills(
     generation: Option<u64>,
     limit: Option<usize>,
 ) -> Result<Vec<ControlFillRecord>, CliError> {
-    let control = LocalRunControl::in_state_dir(state_dir);
-    let _ = control.get_run(&RunId(run_id.to_owned()))?;
-    Ok(control.list_fills(&TelemetryQuery {
-        run_id: Some(run_id.to_owned()),
+    list_control_fills_with_target(
+        &ControlTarget::LocalStateDir(state_dir.to_path_buf()),
+        run_id,
         generation,
         limit,
-    })?)
+    )
 }
 
 #[must_use]
@@ -292,6 +545,18 @@ pub fn format_run_record_text(record: &RunRecord) -> String {
     let _ = writeln!(out, "desired_state: {}", record.desired_state.as_str());
     let _ = writeln!(out, "observed_state: {}", record.observed_state.as_str());
     let _ = writeln!(out, "spec_hash: {}", record.spec_hash_hex);
+    if let Some(ref lease) = record.worker_lease {
+        let _ = writeln!(
+            out,
+            "worker_lease: holder={} ttl_ms={} heartbeat_ms={} expired={}",
+            lease.worker_instance_id,
+            lease.lease_ttl_ms,
+            lease.heartbeat_at_unix_ms,
+            record.worker_lease_expired
+        );
+    } else if record.worker_lease_expired {
+        let _ = writeln!(out, "worker_lease_expired: true");
+    }
     if let Some(ref command_id) = record.last_command_id {
         let _ = writeln!(out, "last_command_id: {command_id}");
     }

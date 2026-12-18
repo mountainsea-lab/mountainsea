@@ -43,6 +43,8 @@ pub enum WireMappingError {
 pub struct ApiSubmitRunRequestV1 {
     pub api_schema_version: u32,
     pub idempotency_key: String,
+    #[serde(default)]
+    pub generation: u64,
     pub requested_run: ApiRunInputV1,
 }
 
@@ -385,6 +387,29 @@ pub enum ValidatedWorkerAction {
 }
 
 impl ApiSubmitRunRequestV1 {
+    /// Converts a statically validated domain [`RunSpec`] into a v1 API submission payload.
+    pub fn from_run_spec(
+        idempotency_key: String,
+        generation: u64,
+        spec: &RunSpec,
+    ) -> Result<Self, WireMappingError> {
+        let worker_spec = WorkerRunSpecV1::from_run_spec(spec)?;
+        Ok(Self {
+            api_schema_version: API_SCHEMA_VERSION_V1,
+            idempotency_key: require_non_empty(idempotency_key, "idempotency_key")?,
+            generation,
+            requested_run: ApiRunInputV1 {
+                run_id: require_non_empty(spec.run_id.0.clone(), "requested_run.run_id")?,
+                trading_profile: worker_spec.trading_profile,
+                strategy: worker_spec.strategy,
+                data_clients: worker_spec.data_clients,
+                execution: worker_spec.execution,
+                risk_profile: worker_spec.risk_profile,
+                risk_limits: worker_spec.risk_limits,
+            },
+        })
+    }
+
     /// Explicitly validates the v1 API submission payload and maps it into a domain [`RunSpec`].
     pub fn into_validated_submission(self) -> Result<ValidatedApiSubmission, WireMappingError> {
         map_api_submit_request_v1(self)
@@ -928,6 +953,7 @@ mod tests {
         ApiSubmitRunRequestV1 {
             api_schema_version: API_SCHEMA_VERSION_V1,
             idempotency_key: "idem-paper-btc-1".into(),
+            generation: 0,
             requested_run: ApiRunInputV1 {
                 run_id: "paper-btc-1".into(),
                 trading_profile: TradingProfile::Paper,

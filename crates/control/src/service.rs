@@ -18,6 +18,7 @@ use mountainsea_core::{
         validate_static,
     },
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ControlError, RunControl, StartRunAccepted, StartRunCommand,
@@ -27,9 +28,10 @@ use crate::{
     },
     store::{
         BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
-        CommandOutboxEntry, ControlStateSnapshot, DesiredRunState, IdempotencyEntry,
-        IdempotencyOperation, InMemoryRunStore, JsonFileRunStore, OutboxCommandStatus,
-        OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
+        CommandOutboxEntry, ControlStateSnapshot, DEFAULT_WORKER_LEASE_TTL_MS, DesiredRunState,
+        IdempotencyEntry, IdempotencyOperation, InMemoryRunStore, JsonFileRunStore,
+        MAX_WORKER_LEASE_TTL_MS, MIN_WORKER_LEASE_TTL_MS, OutboxCommandStatus, OutboxPayload,
+        PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec, WorkerLeaseV1,
     },
     telemetry::{
         ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord,
@@ -90,6 +92,12 @@ impl Clock for FixedClock {
     }
 }
 
+impl<C: Clock> Clock for Arc<C> {
+    fn now_unix_ms(&self) -> u64 {
+        self.as_ref().now_unix_ms()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitBacktestCommand {
     pub idempotency_key: String,
@@ -98,7 +106,7 @@ pub struct SubmitBacktestCommand {
     pub data_base_dir: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedPaperCommand {
     pub command_id: String,
     pub idempotency_key: String,
@@ -111,7 +119,7 @@ pub struct ClaimedPaperCommand {
     pub record: RunRecord,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedBacktestJob {
     pub command_id: String,
     pub idempotency_key: String,
@@ -124,7 +132,7 @@ pub struct ClaimedBacktestJob {
     pub record: RunRecord,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedStopCommand {
     pub command_id: Option<String>,
     pub run_id: RunId,
@@ -132,7 +140,7 @@ pub struct ClaimedStopCommand {
     pub stop_policy: WorkerStopPolicyV1,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitRunResult {
     pub accepted: StartRunAccepted,
     pub replayed: bool,
@@ -152,7 +160,7 @@ pub struct StopRunCommand {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StopRunAccepted {
     pub run_id: RunId,
     pub generation: u64,
@@ -170,7 +178,7 @@ pub struct RuntimeControlCommand {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeControlAccepted {
     pub run_id: RunId,
     pub generation: u64,
@@ -180,7 +188,7 @@ pub struct RuntimeControlAccepted {
     pub record: RunRecord,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedRuntimeCommand {
     pub command_id: String,
     pub run_id: RunId,
@@ -190,7 +198,7 @@ pub struct ClaimedRuntimeCommand {
 }
 
 /// Fenced venue-execution start command claimed by a trading worker from the outbox.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedVenueCommand {
     pub command_id: String,
     pub run_id: RunId,
@@ -202,7 +210,7 @@ pub struct ClaimedVenueCommand {
     pub live_approval_ref: Option<ApprovalRef>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCommandAck {
     pub command_id: String,
     pub run_id: RunId,
@@ -213,7 +221,7 @@ pub struct RuntimeCommandAck {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerStateProjection {
     pub run_id: RunId,
     pub generation: u64,
@@ -223,7 +231,7 @@ pub struct WorkerStateProjection {
     pub failure_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BacktestOutcomeProjection {
     pub run_id: RunId,
     pub generation: u64,
@@ -237,7 +245,7 @@ pub struct BacktestOutcomeProjection {
     pub fills_observed: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperOutcomeProjection {
     pub run_id: RunId,
     pub generation: u64,
@@ -251,7 +259,7 @@ pub struct PaperOutcomeProjection {
 }
 
 /// Fenced worker runtime telemetry delta (latest counters/account/positions + new order/fill events).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperTelemetryProjection {
     pub run_id: RunId,
     pub generation: u64,
@@ -276,6 +284,30 @@ pub struct PaperTelemetryProjection {
     pub risk_denials: u64,
     pub new_orders: Vec<OrderEventInput>,
     pub new_fills: Vec<FillEventInput>,
+}
+
+/// Fenced worker lease acquisition / heartbeat renewal request (optionally bundling telemetry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHeartbeatCommand {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub worker_instance_id: String,
+    #[serde(default)]
+    pub lease_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub telemetry: Option<PaperTelemetryProjection>,
+}
+
+/// Control-plane acknowledgement returned after a fenced worker heartbeat / lease renewal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHeartbeatResult {
+    pub run_id: RunId,
+    pub generation: u64,
+    pub lease: WorkerLeaseV1,
+    pub observed_state: RunState,
+    pub stop_requested: bool,
+    pub pending_runtime_commands: usize,
 }
 
 /// Local control-plane orchestrator coordinating durable run records, idempotency,
@@ -310,6 +342,16 @@ impl LocalRunControl<JsonFileRunStore, JsonlAuditLog, SystemClock> {
             SystemClock,
         )
         .with_telemetry_store(Arc::new(JsonlTelemetryStore::in_state_dir(dir)))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl LocalRunControl<crate::SqliteRunStore, crate::SqliteAuditLog, SystemClock> {
+    /// Opens or initializes `<state_dir>/control.sqlite3` in WAL mode with embedded SQL migrations.
+    pub fn in_sqlite_dir(state_dir: impl AsRef<Path>) -> Result<Self, ControlError> {
+        let db = crate::SqliteControlDatabase::in_state_dir(state_dir)?;
+        Ok(Self::new(db.run_store(), db.audit_log(), SystemClock)
+            .with_telemetry_store(Arc::new(db.telemetry_store())))
     }
 }
 
@@ -348,14 +390,20 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         &self.audit
     }
 
+    #[must_use]
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
     /// Validates an API v1 submission request and persists/dispatches it idempotently.
     pub fn submit_api_request_v1(
         &self,
         request: ApiSubmitRunRequestV1,
         authorization_refs: Vec<String>,
     ) -> Result<SubmitRunResult, ControlError> {
+        let generation = request.generation;
         let validated = map_api_submit_request_v1(request)?;
-        self.submit_paper_run(validated.into_start_command(0), authorization_refs)
+        self.submit_paper_run(validated.into_start_command(generation), authorization_refs)
     }
 
     /// Persists a Paper run submission, assigns or checks generation fencing,
@@ -532,6 +580,8 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             backtest_outcome: None,
             paper_outcome: None,
             telemetry: None,
+            worker_lease: None,
+            worker_lease_expired: false,
         };
 
         snapshot
@@ -740,6 +790,8 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             backtest_outcome: None,
             paper_outcome: None,
             telemetry: None,
+            worker_lease: None,
+            worker_lease_expired: false,
         };
 
         snapshot
@@ -1462,6 +1514,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         updated.updated_at_unix_ms = now_ms;
         if next_state == RunState::Stopped || next_state == RunState::Failed {
             updated.desired_state = DesiredRunState::Stopped;
+            updated.worker_lease_expired = false;
         }
         if next_state == RunState::Failed
             && let Some(reason) = update.failure_reason.as_deref()
@@ -1714,6 +1767,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         updated.desired_state = DesiredRunState::Stopped;
         updated.observed_state = final_state;
         updated.updated_at_unix_ms = now_ms;
+        updated.worker_lease_expired = false;
         updated.failure_reason.clone_from(&sanitized_failure);
         updated.paper_outcome = Some(PaperOutcomeRecord {
             final_state,
@@ -2566,9 +2620,299 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
         Ok(cloned)
     }
 
+    /// Acquires or renews an exclusive worker heartbeat lease for `(run_id, generation)`,
+    /// rejecting stale generations, mismatched `spec_hash`, terminal runs, or concurrent active
+    /// leases held by another worker instance.
+    pub fn record_worker_heartbeat(
+        &self,
+        command: WorkerHeartbeatCommand,
+    ) -> Result<WorkerHeartbeatResult, ControlError> {
+        let worker_instance_id = command.worker_instance_id.trim().to_owned();
+        if worker_instance_id.is_empty()
+            || worker_instance_id.len() > 128
+            || worker_instance_id
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(ControlError::Rejected(
+                "worker_instance_id must be 1..=128 printable non-whitespace characters".into(),
+            ));
+        }
+        let lease_ttl_ms = command.lease_ttl_ms.unwrap_or(DEFAULT_WORKER_LEASE_TTL_MS);
+        if !(MIN_WORKER_LEASE_TTL_MS..=MAX_WORKER_LEASE_TTL_MS).contains(&lease_ttl_ms) {
+            return Err(ControlError::Rejected(format!(
+                "lease_ttl_ms must be within {MIN_WORKER_LEASE_TTL_MS}..={MAX_WORKER_LEASE_TTL_MS}"
+            )));
+        }
+
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+
+        let Some(existing) = snapshot.runs.get(&command.run_id.0).cloned() else {
+            return Err(ControlError::RunNotFound {
+                run_id: command.run_id.0,
+            });
+        };
+        if command.generation != existing.generation {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                command.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "stale generation on worker heartbeat",
+            )?;
+            return Err(ControlError::StaleGeneration {
+                run_id: existing.run_id.0,
+                expected: existing.generation,
+                got: command.generation,
+            });
+        }
+        if command.spec_hash != existing.spec_hash {
+            self.append_rejection(
+                now_ms,
+                &existing.run_id.0,
+                command.generation,
+                Some(&existing.spec_hash_hex),
+                None,
+                "spec hash mismatch on worker heartbeat",
+            )?;
+            return Err(ControlError::SpecHashMismatch {
+                run_id: existing.run_id.0,
+            });
+        }
+        if existing.observed_state.is_terminal() {
+            return Err(ControlError::InvalidStateTransition {
+                run_id: existing.run_id.0,
+                from: existing.observed_state,
+                to: existing.observed_state,
+            });
+        }
+
+        let mut acquired_new_lease = false;
+        let acquired_at_unix_ms = match existing.worker_lease.as_ref() {
+            Some(current)
+                if current.generation == existing.generation
+                    && current.worker_instance_id == worker_instance_id =>
+            {
+                current.acquired_at_unix_ms
+            }
+            Some(current)
+                if current.generation == existing.generation && !current.is_expired_at(now_ms) =>
+            {
+                let holder = current.worker_instance_id.clone();
+                self.append_rejection(
+                    now_ms,
+                    &existing.run_id.0,
+                    command.generation,
+                    Some(&existing.spec_hash_hex),
+                    None,
+                    &format!("worker lease conflict: active holder is {holder}"),
+                )?;
+                return Err(ControlError::WorkerLeaseConflict {
+                    run_id: existing.run_id.0,
+                    holder,
+                });
+            }
+            _ => {
+                acquired_new_lease = true;
+                now_ms
+            }
+        };
+
+        let lease = WorkerLeaseV1 {
+            run_id: existing.run_id.clone(),
+            generation: existing.generation,
+            worker_instance_id: worker_instance_id.clone(),
+            acquired_at_unix_ms,
+            heartbeat_at_unix_ms: now_ms,
+            lease_ttl_ms,
+        };
+
+        let mut updated = existing;
+        let previous_state = updated.observed_state;
+        let recovered_from_degraded = updated.observed_state == RunState::Degraded
+            && updated.worker_lease_expired
+            && updated.desired_state == DesiredRunState::Running;
+        if recovered_from_degraded {
+            updated.observed_state = RunState::Running;
+        }
+        updated.worker_lease = Some(lease.clone());
+        updated.worker_lease_expired = false;
+        updated.updated_at_unix_ms = now_ms;
+
+        let mut new_fill_count = 0usize;
+        let mut total_fills_observed = 0u64;
+        if let Some(telemetry) = command.telemetry {
+            if telemetry.run_id != updated.run_id
+                || telemetry.generation != updated.generation
+                || telemetry.spec_hash != updated.spec_hash
+            {
+                return Err(ControlError::SpecHashMismatch {
+                    run_id: updated.run_id.0,
+                });
+            }
+            new_fill_count = telemetry.new_fills.len();
+            total_fills_observed = telemetry.fills_observed;
+            for order in telemetry.new_orders {
+                self.telemetry.append_order(
+                    now_ms,
+                    &updated.run_id.0,
+                    updated.generation,
+                    &updated.spec_hash_hex,
+                    order,
+                )?;
+            }
+            for fill in telemetry.new_fills {
+                self.telemetry.append_fill(
+                    now_ms,
+                    &updated.run_id.0,
+                    updated.generation,
+                    &updated.spec_hash_hex,
+                    fill,
+                )?;
+            }
+            updated.telemetry = Some(ControlTelemetrySummary {
+                quotes_received: telemetry.quotes_received,
+                trades_received: telemetry.trades_received,
+                bars_received: telemetry.bars_received,
+                orders_submitted: telemetry.orders_submitted,
+                orders_accepted: telemetry.orders_accepted,
+                orders_rejected: telemetry.orders_rejected,
+                orders_canceled: telemetry.orders_canceled,
+                fills_observed: telemetry.fills_observed,
+                last_quote_bid: telemetry.last_quote_bid,
+                last_quote_ask: telemetry.last_quote_ask,
+                last_trade_price: telemetry.last_trade_price,
+                last_bar_close: telemetry.last_bar_close,
+                last_market_data_ts_ns: telemetry.last_market_data_ts_ns,
+                account: telemetry.account,
+                positions: telemetry.positions,
+                strategy_paused: telemetry.strategy_paused,
+                risk_kill_switch_tripped: telemetry.risk_kill_switch_tripped,
+                risk_denials: telemetry.risk_denials,
+                updated_at_unix_ms: now_ms,
+            });
+        }
+
+        let stop_requested = updated.desired_state == DesiredRunState::Stopped
+            || matches!(
+                updated.observed_state,
+                RunState::StopRequested | RunState::Draining
+            );
+        let pending_runtime_commands = snapshot
+            .outbox
+            .iter()
+            .filter(|entry| {
+                entry.run_id == updated.run_id
+                    && entry.generation == updated.generation
+                    && entry.status == OutboxCommandStatus::Pending
+                    && matches!(
+                        &entry.payload,
+                        OutboxPayload::PaperWorker(envelope)
+                            if envelope.expires_at_unix_ms > now_ms
+                                && matches!(
+                                    envelope.command,
+                                    WorkerCommandV1::PauseStrategy
+                                        | WorkerCommandV1::ResumeStrategy
+                                        | WorkerCommandV1::CancelOpenOrders
+                                        | WorkerCommandV1::FlattenPositions
+                                )
+                    )
+            })
+            .count();
+
+        let observed_state = updated.observed_state;
+        snapshot
+            .runs
+            .insert(updated.run_id.0.clone(), updated.clone());
+        self.store.save_snapshot(&snapshot)?;
+
+        if acquired_new_lease {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::WorkerLeaseAcquired,
+                run_id: updated.run_id.0.clone(),
+                generation: updated.generation,
+                spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+                command_id: updated.last_command_id.clone(),
+                from_state: Some(previous_state),
+                to_state: Some(observed_state),
+                detail: format!(
+                    "worker lease acquired by {worker_instance_id} (ttl_ms={lease_ttl_ms})"
+                ),
+            })?;
+        }
+        if recovered_from_degraded {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::RunStateTransitioned,
+                run_id: updated.run_id.0.clone(),
+                generation: updated.generation,
+                spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+                command_id: updated.last_command_id.clone(),
+                from_state: Some(previous_state),
+                to_state: Some(observed_state),
+                detail: format!(
+                    "worker lease renewed by {worker_instance_id}; recovered degraded -> running"
+                ),
+            })?;
+        }
+        if new_fill_count > 0 {
+            self.audit.append(AuditEventDraft {
+                timestamp_unix_ms: now_ms,
+                kind: AuditEventKind::PaperFillsRecorded,
+                run_id: updated.run_id.0.clone(),
+                generation: updated.generation,
+                spec_hash_hex: Some(updated.spec_hash_hex.clone()),
+                command_id: updated.last_command_id.clone(),
+                from_state: Some(observed_state),
+                to_state: Some(observed_state),
+                detail: format!(
+                    "recorded {new_fill_count} Paper fill(s) (total_fills={total_fills_observed})"
+                ),
+            })?;
+        }
+
+        Ok(WorkerHeartbeatResult {
+            run_id: updated.run_id,
+            generation: updated.generation,
+            lease,
+            observed_state,
+            stop_requested,
+            pending_runtime_commands,
+        })
+    }
+
+    /// Evaluates active runs whose worker heartbeat lease has expired, transitioning them to
+    /// [`RunState::Degraded`] with `worker_lease_expired = true` and recording an audit event.
+    pub fn reconcile_expired_leases(&self) -> Result<Vec<RunId>, ControlError> {
+        let _guard = self.lock()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+        let (expired_ids, pending_audits) = expire_leases_in_snapshot(&mut snapshot, now_ms);
+        if !expired_ids.is_empty() {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
+        Ok(expired_ids)
+    }
+
     pub fn get_run(&self, run_id: &RunId) -> Result<RunRecord, ControlError> {
         let _guard = self.lock()?;
-        let snapshot = self.store.load_snapshot()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+        if let Some(record) = snapshot.runs.get_mut(&run_id.0)
+            && let Some(audit) = expire_lease_on_record(record, now_ms)
+        {
+            let cloned = record.clone();
+            self.store.save_snapshot(&snapshot)?;
+            self.audit.append(audit)?;
+            return Ok(cloned);
+        }
         snapshot
             .runs
             .get(&run_id.0)
@@ -2580,7 +2924,15 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
 
     pub fn list_runs(&self) -> Result<Vec<RunRecord>, ControlError> {
         let _guard = self.lock()?;
-        let snapshot = self.store.load_snapshot()?;
+        let mut snapshot = self.store.load_snapshot()?;
+        let now_ms = self.clock.now_unix_ms();
+        let (expired_ids, pending_audits) = expire_leases_in_snapshot(&mut snapshot, now_ms);
+        if !expired_ids.is_empty() {
+            self.store.save_snapshot(&snapshot)?;
+            for draft in pending_audits {
+                self.audit.append(draft)?;
+            }
+        }
         Ok(snapshot.runs.into_values().collect())
     }
 
@@ -2846,6 +3198,55 @@ fn resolve_new_generation(
             }
         }
     }
+}
+
+fn expire_leases_in_snapshot(
+    snapshot: &mut ControlStateSnapshot,
+    now_ms: u64,
+) -> (Vec<RunId>, Vec<AuditEventDraft>) {
+    let mut expired_ids = Vec::new();
+    let mut audits = Vec::new();
+    for record in snapshot.runs.values_mut() {
+        if let Some(audit) = expire_lease_on_record(record, now_ms) {
+            expired_ids.push(record.run_id.clone());
+            audits.push(audit);
+        }
+    }
+    (expired_ids, audits)
+}
+
+fn expire_lease_on_record(record: &mut RunRecord, now_ms: u64) -> Option<AuditEventDraft> {
+    if record.observed_state.is_terminal() || record.worker_lease_expired {
+        return None;
+    }
+    let lease = record.worker_lease.as_ref()?;
+    if lease.generation != record.generation || !lease.is_expired_at(now_ms) {
+        return None;
+    }
+    let holder = lease.worker_instance_id.clone();
+    let previous_state = record.observed_state;
+    let next_state = if matches!(
+        previous_state,
+        RunState::Configuring | RunState::Starting | RunState::Ready | RunState::Running
+    ) {
+        RunState::Degraded
+    } else {
+        previous_state
+    };
+    record.observed_state = next_state;
+    record.worker_lease_expired = true;
+    record.updated_at_unix_ms = now_ms;
+    Some(AuditEventDraft {
+        timestamp_unix_ms: now_ms,
+        kind: AuditEventKind::WorkerLeaseExpired,
+        run_id: record.run_id.0.clone(),
+        generation: record.generation,
+        spec_hash_hex: Some(record.spec_hash_hex.clone()),
+        command_id: record.last_command_id.clone(),
+        from_state: Some(previous_state),
+        to_state: Some(next_state),
+        detail: format!("worker lease expired for holder {holder}; run marked degraded"),
+    })
 }
 
 fn advance_to_stopped(current: RunState, run_id: &str) -> Result<RunState, ControlError> {
@@ -3426,6 +3827,7 @@ mod tests {
         let request = ApiSubmitRunRequestV1 {
             api_schema_version: API_SCHEMA_VERSION_V1,
             idempotency_key: "idem-api-v1".into(),
+            generation: 0,
             requested_run: ApiRunInputV1 {
                 run_id: "paper-api-1".into(),
                 trading_profile: TradingProfile::Paper,
@@ -3865,5 +4267,139 @@ mod tests {
                 .observed_state,
             RunState::Configuring
         );
+    }
+
+    #[test]
+    fn worker_lease_enforces_exclusivity_expiry_degradation_fencing_and_takeover() {
+        let clock = Arc::new(FixedClock::new(10_000));
+        let control = LocalRunControl::new(
+            InMemoryRunStore::new(),
+            InMemoryAuditLog::new(),
+            clock.clone(),
+        );
+        let submitted = control
+            .submit_paper_run(
+                StartRunCommand {
+                    idempotency_key: "lease-start-1".into(),
+                    generation: 1,
+                    spec: sample_paper_spec("paper-lease"),
+                },
+                vec![],
+            )
+            .unwrap();
+        let _ = control
+            .claim_paper_start(Some(&RunId("paper-lease".into())))
+            .unwrap()
+            .unwrap();
+        for next_state in [RunState::Starting, RunState::Ready, RunState::Running] {
+            control
+                .record_worker_state(WorkerStateProjection {
+                    run_id: RunId("paper-lease".into()),
+                    generation: 1,
+                    spec_hash: submitted.spec_hash,
+                    next_state,
+                    detail: None,
+                    failure_reason: None,
+                })
+                .unwrap();
+        }
+
+        // Worker A acquires lease with 5s TTL.
+        let hb1 = control
+            .record_worker_heartbeat(WorkerHeartbeatCommand {
+                run_id: RunId("paper-lease".into()),
+                generation: 1,
+                spec_hash: submitted.spec_hash,
+                worker_instance_id: "worker-a".into(),
+                lease_ttl_ms: Some(5_000),
+                telemetry: None,
+            })
+            .unwrap();
+        assert_eq!(hb1.lease.worker_instance_id, "worker-a");
+        assert_eq!(hb1.lease.acquired_at_unix_ms, 10_000);
+        assert_eq!(hb1.lease.expires_at_unix_ms(), 15_000);
+        assert_eq!(hb1.observed_state, RunState::Running);
+
+        // Worker B cannot hijack an active unexpired lease.
+        clock.advance_ms(2_000);
+        assert!(matches!(
+            control.record_worker_heartbeat(WorkerHeartbeatCommand {
+                run_id: RunId("paper-lease".into()),
+                generation: 1,
+                spec_hash: submitted.spec_hash,
+                worker_instance_id: "worker-b".into(),
+                lease_ttl_ms: Some(5_000),
+                telemetry: None,
+            }),
+            Err(ControlError::WorkerLeaseConflict { holder, .. }) if holder == "worker-a"
+        ));
+
+        // Stale generation heartbeat is rejected with StaleGeneration.
+        assert!(matches!(
+            control.record_worker_heartbeat(WorkerHeartbeatCommand {
+                run_id: RunId("paper-lease".into()),
+                generation: 2,
+                spec_hash: submitted.spec_hash,
+                worker_instance_id: "worker-a".into(),
+                lease_ttl_ms: Some(5_000),
+                telemetry: None,
+            }),
+            Err(ControlError::StaleGeneration {
+                expected: 1,
+                got: 2,
+                ..
+            })
+        ));
+
+        // Worker A renews cleanly (preserves acquired_at, extends expiry, no duplicate audit).
+        let hb2 = control
+            .record_worker_heartbeat(WorkerHeartbeatCommand {
+                run_id: RunId("paper-lease".into()),
+                generation: 1,
+                spec_hash: submitted.spec_hash,
+                worker_instance_id: "worker-a".into(),
+                lease_ttl_ms: Some(5_000),
+                telemetry: None,
+            })
+            .unwrap();
+        assert_eq!(hb2.lease.acquired_at_unix_ms, 10_000);
+        assert_eq!(hb2.lease.heartbeat_at_unix_ms, 12_000);
+        assert_eq!(hb2.lease.expires_at_unix_ms(), 17_000);
+
+        // Advance past expiry (17_000): get_run automatically marks run Degraded + expired.
+        clock.advance_ms(6_000);
+        let degraded = control.get_run(&RunId("paper-lease".into())).unwrap();
+        assert_eq!(degraded.observed_state, RunState::Degraded);
+        assert!(degraded.worker_lease_expired);
+        // Repeated read is idempotent and does not duplicate WorkerLeaseExpired audit events.
+        let _ = control.get_run(&RunId("paper-lease".into())).unwrap();
+        let expired_audits = control
+            .list_audit(&AuditQuery {
+                run_id: Some("paper-lease".into()),
+                limit: None,
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.kind == AuditEventKind::WorkerLeaseExpired)
+            .count();
+        assert_eq!(expired_audits, 1);
+
+        // Once expired, Worker B can cleanly take over and recover Degraded -> Running.
+        let takeover = control
+            .record_worker_heartbeat(WorkerHeartbeatCommand {
+                run_id: RunId("paper-lease".into()),
+                generation: 1,
+                spec_hash: submitted.spec_hash,
+                worker_instance_id: "worker-b".into(),
+                lease_ttl_ms: Some(5_000),
+                telemetry: None,
+            })
+            .unwrap();
+        assert_eq!(takeover.lease.worker_instance_id, "worker-b");
+        assert_eq!(takeover.lease.acquired_at_unix_ms, 18_000);
+        assert_eq!(takeover.observed_state, RunState::Running);
+        let recovered = control.get_run(&RunId("paper-lease".into())).unwrap();
+        assert_eq!(recovered.observed_state, RunState::Running);
+        assert!(!recovered.worker_lease_expired);
     }
 }

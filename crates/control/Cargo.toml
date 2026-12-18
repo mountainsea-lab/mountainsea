@@ -9,8 +9,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 mountainsea-core = { path = "../core" }
+rusqlite = { version = "0.34", features = ["bundled"], optional = true }
 serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true

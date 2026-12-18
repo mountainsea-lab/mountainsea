@@ -2,13 +2,17 @@ use std::{
     env,
     ffi::OsString,
     path::PathBuf,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use mountainsea_control::{
-    ControlAccountSnapshot, ControlError, ControlPositionSnapshot, FillEventInput, LocalRunControl,
-    OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck,
-    RuntimeControlAction, WorkerStateProjection,
+    ApiClaimedTradingStartV1, ClaimedRuntimeCommand, ClaimedStopCommand, ControlAccountSnapshot,
+    ControlError, ControlHttpClient, ControlPositionSnapshot, DEFAULT_WORKER_LEASE_TTL_MS,
+    FillEventInput, LocalRunControl, MAX_WORKER_LEASE_TTL_MS, MIN_WORKER_LEASE_TTL_MS,
+    OrderEventInput, PaperOutcomeProjection, PaperTelemetryProjection, RunRecord,
+    RuntimeCommandAck, RuntimeControlAction, WorkerHeartbeatCommand, WorkerHeartbeatResult,
+    WorkerStateProjection,
 };
 use mountainsea_core::{ExecutionEnvironment, RunId, RunState};
 use mountainsea_worker::secrets::{
@@ -20,6 +24,12 @@ const DEFAULT_POLL_MS: u64 = 250;
 const DEFAULT_SECRET_LEASE_TTL_SECS: u64 = 300;
 
 #[derive(Debug, PartialEq, Eq)]
+enum ControlEndpoint {
+    StateDir(PathBuf),
+    ApiUrl(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     ValidatePaper(PathBuf),
     PaperRun(PathBuf),
@@ -28,10 +38,12 @@ enum Command {
         secrets_file: Option<PathBuf>,
     },
     ControlRun {
-        state_dir: PathBuf,
+        endpoint: ControlEndpoint,
         run_id: Option<String>,
         poll_ms: u64,
         secrets_file: Option<PathBuf>,
+        worker_id: Option<String>,
+        lease_ttl_ms: u64,
     },
 }
 
@@ -85,9 +97,12 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
         }
         Some("control-run") => {
             let mut state_dir: Option<PathBuf> = None;
+            let mut api_url: Option<String> = None;
             let mut run_id: Option<String> = None;
             let mut poll_ms = DEFAULT_POLL_MS;
             let mut secrets_file: Option<PathBuf> = None;
+            let mut worker_id: Option<String> = None;
+            let mut lease_ttl_ms = DEFAULT_WORKER_LEASE_TTL_MS;
             while let Some(flag) = args.next() {
                 match flag.to_str() {
                     Some("--state-dir") => {
@@ -98,6 +113,19 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                             return Err("missing path after --state-dir");
                         };
                         state_dir = Some(PathBuf::from(dir));
+                    }
+                    Some("--api-url") => {
+                        if api_url.is_some() {
+                            return Err("duplicate --api-url argument");
+                        }
+                        let Some(url) = args.next() else {
+                            return Err("missing URL after --api-url");
+                        };
+                        let url = url.into_string().map_err(|_| "non-utf8 --api-url")?;
+                        if url.trim().is_empty() {
+                            return Err("empty --api-url");
+                        }
+                        api_url = Some(url);
                     }
                     Some("--run-id") => {
                         if run_id.is_some() {
@@ -132,17 +160,54 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                         };
                         secrets_file = Some(PathBuf::from(file));
                     }
+                    Some("--worker-id") => {
+                        if worker_id.is_some() {
+                            return Err("duplicate --worker-id argument");
+                        }
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --worker-id");
+                        };
+                        let value = value.into_string().map_err(|_| "non-utf8 --worker-id")?;
+                        if value.trim().is_empty()
+                            || value
+                                .chars()
+                                .any(|ch| ch.is_control() || ch.is_whitespace())
+                        {
+                            return Err("invalid --worker-id");
+                        }
+                        worker_id = Some(value);
+                    }
+                    Some("--lease-ttl-ms") => {
+                        let Some(value) = args.next() else {
+                            return Err("missing value after --lease-ttl-ms");
+                        };
+                        let parsed = value
+                            .to_str()
+                            .and_then(|raw| raw.parse::<u64>().ok())
+                            .filter(|ms| {
+                                (MIN_WORKER_LEASE_TTL_MS..=MAX_WORKER_LEASE_TTL_MS).contains(ms)
+                            })
+                            .ok_or("invalid --lease-ttl-ms (expected 1000..=300000)")?;
+                        lease_ttl_ms = parsed;
+                    }
                     _ => return Err("unexpected argument"),
                 }
             }
-            let Some(state_dir) = state_dir else {
-                return Err("missing required --state-dir");
+            let endpoint = match (state_dir, api_url) {
+                (Some(_), Some(_)) => {
+                    return Err("--state-dir and --api-url are mutually exclusive");
+                }
+                (Some(dir), None) => ControlEndpoint::StateDir(dir),
+                (None, Some(url)) => ControlEndpoint::ApiUrl(url),
+                (None, None) => return Err("missing required --state-dir or --api-url"),
             };
             Ok(Command::ControlRun {
-                state_dir,
+                endpoint,
                 run_id,
                 poll_ms,
                 secrets_file,
+                worker_id,
+                lease_ttl_ms,
             })
         }
         _ => Err("unknown command"),
@@ -160,7 +225,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let command = parse_args(args).map_err(|_| {
-        "usage:\n  mountainsea-trading-worker validate-paper <run-spec.toml>\n  mountainsea-trading-worker paper-run <run-spec.toml>\n  mountainsea-trading-worker venue-paper-run <run-spec.toml> [--secrets-file <secrets.toml>]\n  mountainsea-trading-worker control-run --state-dir <dir> [--run-id <id>] [--poll-ms <50..=10000>] [--secrets-file <secrets.toml>]"
+        "usage:\n  mountainsea-trading-worker validate-paper <run-spec.toml>\n  mountainsea-trading-worker paper-run <run-spec.toml>\n  mountainsea-trading-worker venue-paper-run <run-spec.toml> [--secrets-file <secrets.toml>]\n  mountainsea-trading-worker control-run (--state-dir <dir> | --api-url <http://host:port>) [--run-id <id>] [--poll-ms <50..=10000>] [--worker-id <id>] [--lease-ttl-ms <1000..=300000>] [--secrets-file <secrets.toml>]"
     })?;
     match command {
         Command::ValidatePaper(path) => {
@@ -178,11 +243,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             secrets_file,
         } => run_venue_paper(spec_path, secrets_file)?,
         Command::ControlRun {
-            state_dir,
+            endpoint,
             run_id,
             poll_ms,
             secrets_file,
-        } => run_control_paper(state_dir, run_id, poll_ms, secrets_file)?,
+            worker_id,
+            lease_ttl_ms,
+        } => run_control_paper(
+            endpoint,
+            run_id,
+            poll_ms,
+            secrets_file,
+            worker_id,
+            lease_ttl_ms,
+        )?,
     }
     Ok(())
 }
@@ -314,29 +388,160 @@ impl ClaimedTradingStart {
     }
 }
 
+#[derive(Clone)]
+enum WorkerControlClient {
+    Local(PathBuf),
+    Remote(ControlHttpClient),
+}
+
+impl WorkerControlClient {
+    fn from_endpoint(endpoint: ControlEndpoint) -> Result<Self, ControlError> {
+        match endpoint {
+            ControlEndpoint::StateDir(dir) => Ok(Self::Local(dir)),
+            ControlEndpoint::ApiUrl(url) => {
+                let token = env::var("MOUNTAINSEA_CONTROL_API_TOKEN")
+                    .ok()
+                    .filter(|val| !val.trim().is_empty());
+                Ok(Self::Remote(ControlHttpClient::new(&url, token)?))
+            }
+        }
+    }
+
+    fn claim_trading_start(
+        &self,
+        target: Option<&RunId>,
+        allowed_venue_environments: &[ExecutionEnvironment],
+    ) -> Result<Option<ClaimedTradingStart>, ControlError> {
+        match self {
+            Self::Local(dir) => {
+                let ctl = LocalRunControl::in_state_dir(dir);
+                if let Some(cmd) = ctl.claim_paper_start(target)? {
+                    return Ok(Some(ClaimedTradingStart::Sandbox(Box::new(cmd))));
+                }
+                if !allowed_venue_environments.is_empty()
+                    && let Some(cmd) = ctl.claim_venue_start(target, allowed_venue_environments)?
+                {
+                    return Ok(Some(ClaimedTradingStart::Venue(cmd)));
+                }
+                Ok(None)
+            }
+            Self::Remote(client) => {
+                match client.claim_trading_start(target, allowed_venue_environments)? {
+                    Some(ApiClaimedTradingStartV1::Sandbox(cmd)) => {
+                        Ok(Some(ClaimedTradingStart::Sandbox(cmd)))
+                    }
+                    Some(ApiClaimedTradingStartV1::Venue(cmd)) => {
+                        Ok(Some(ClaimedTradingStart::Venue(*cmd)))
+                    }
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
+    fn record_worker_heartbeat(
+        &self,
+        command: WorkerHeartbeatCommand,
+    ) -> Result<WorkerHeartbeatResult, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).record_worker_heartbeat(command),
+            Self::Remote(client) => client.record_worker_heartbeat(command),
+        }
+    }
+
+    fn record_worker_state(
+        &self,
+        update: WorkerStateProjection,
+    ) -> Result<RunRecord, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).record_worker_state(update),
+            Self::Remote(client) => client.record_worker_state(update),
+        }
+    }
+
+    fn record_paper_telemetry(
+        &self,
+        update: PaperTelemetryProjection,
+    ) -> Result<RunRecord, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).record_paper_telemetry(update),
+            Self::Remote(client) => client.record_paper_telemetry(update),
+        }
+    }
+
+    fn record_paper_outcome(
+        &self,
+        update: PaperOutcomeProjection,
+    ) -> Result<RunRecord, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).record_paper_outcome(update),
+            Self::Remote(client) => client.record_paper_outcome(update),
+        }
+    }
+
+    fn get_run(&self, run_id: &RunId) -> Result<RunRecord, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).get_run(run_id),
+            Self::Remote(client) => client.get_run(run_id),
+        }
+    }
+
+    fn poll_stop_command(
+        &self,
+        run_id: &RunId,
+        generation: u64,
+    ) -> Result<Option<ClaimedStopCommand>, ControlError> {
+        match self {
+            Self::Local(dir) => {
+                LocalRunControl::in_state_dir(dir).poll_stop_command(run_id, generation)
+            }
+            Self::Remote(client) => client.poll_stop_command(run_id, generation),
+        }
+    }
+
+    fn poll_runtime_commands(
+        &self,
+        run_id: &RunId,
+        generation: u64,
+    ) -> Result<Vec<ClaimedRuntimeCommand>, ControlError> {
+        match self {
+            Self::Local(dir) => {
+                LocalRunControl::in_state_dir(dir).poll_runtime_commands(run_id, generation)
+            }
+            Self::Remote(client) => client.poll_runtime_commands(run_id, generation),
+        }
+    }
+
+    fn ack_runtime_command(&self, ack: RuntimeCommandAck) -> Result<RunRecord, ControlError> {
+        match self {
+            Self::Local(dir) => LocalRunControl::in_state_dir(dir).ack_runtime_command(ack),
+            Self::Remote(client) => client.acknowledge_runtime_command(ack),
+        }
+    }
+}
+
 fn run_control_paper(
-    state_dir: PathBuf,
+    endpoint: ControlEndpoint,
     run_id: Option<String>,
     poll_ms: u64,
     secrets_file: Option<PathBuf>,
+    worker_id: Option<String>,
+    lease_ttl_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let control = LocalRunControl::in_state_dir(&state_dir);
+    let control = WorkerControlClient::from_endpoint(endpoint)?;
     let target = run_id.map(RunId);
     let resolved_secrets_path = resolve_secrets_path(secrets_file);
-    let claimed = if let Some(cmd) = control.claim_paper_start(target.as_ref())? {
-        ClaimedTradingStart::Sandbox(Box::new(cmd))
-    } else if resolved_secrets_path.is_some() {
-        let Some(cmd) = control.claim_venue_start(
-            target.as_ref(),
-            &[ExecutionEnvironment::Testnet, ExecutionEnvironment::Demo],
-        )?
-        else {
-            println!("no pending Paper or simulated-venue start command to claim in control state");
-            return Ok(());
-        };
-        ClaimedTradingStart::Venue(cmd)
+    let allowed_venue_envs: &[ExecutionEnvironment] = if resolved_secrets_path.is_some() {
+        &[ExecutionEnvironment::Testnet, ExecutionEnvironment::Demo]
     } else {
-        println!("no pending Paper start command to claim in control state");
+        &[]
+    };
+    let Some(claimed) = control.claim_trading_start(target.as_ref(), allowed_venue_envs)? else {
+        if resolved_secrets_path.is_some() {
+            println!("no pending Paper or simulated-venue start command to claim in control state");
+        } else {
+            println!("no pending Paper start command to claim in control state");
+        }
         return Ok(());
     };
 
@@ -344,6 +549,20 @@ fn run_control_paper(
     let generation = claimed.generation();
     let spec_hash = claimed.spec_hash();
     let command_id = claimed.command_id().to_owned();
+    let worker_instance_id =
+        worker_id.unwrap_or_else(|| format!("trading-worker-pid-{}", std::process::id()));
+
+    // Acquire exclusive worker lease before constructing any Nautilus clients or touching secrets.
+    if let Err(error) = control.record_worker_heartbeat(WorkerHeartbeatCommand {
+        run_id: run_id.clone(),
+        generation,
+        spec_hash,
+        worker_instance_id: worker_instance_id.clone(),
+        lease_ttl_ms: Some(lease_ttl_ms),
+        telemetry: None,
+    }) {
+        return Err(format!("failed to acquire worker lease: {error}").into());
+    }
 
     let transport = match parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok()) {
         Ok(transport) => transport,
@@ -471,38 +690,41 @@ fn run_control_paper(
         );
     }
     eprintln!(
-        "Starting control-plane {mode_label} run: run_id={} generation={} command_id={}.",
-        run_id.0, generation, command_id
+        "Starting control-plane {mode_label} run: run_id={} generation={} command_id={} worker_id={} lease_ttl_ms={}.",
+        run_id.0, generation, command_id, worker_instance_id, lease_ttl_ms
     );
 
-    let ready_state_dir = state_dir.clone();
+    let ready_ctl = control.clone();
     let ready_run_id = run_id.clone();
     let ready_generation = generation;
     let ready_spec_hash = spec_hash;
 
-    let stop_state_dir = state_dir.clone();
+    let stop_ctl = control.clone();
     let stop_run_id = run_id.clone();
     let stop_generation = generation;
     let stop_spec_hash = spec_hash;
 
-    let poll_state_dir = state_dir.clone();
+    let poll_ctl = control.clone();
     let poll_run_id = run_id.clone();
     let poll_generation = generation;
+    let poll_spec_hash = spec_hash;
+    let poll_worker_id = worker_instance_id.clone();
+    let heartbeat_interval = Duration::from_millis((lease_ttl_ms / 3).max(500));
+    let last_heartbeat = Mutex::new(Instant::now());
 
-    let telemetry_state_dir = state_dir.clone();
+    let telemetry_ctl = control.clone();
     let telemetry_run_id = run_id.clone();
     let telemetry_generation = generation;
     let telemetry_spec_hash = spec_hash;
 
-    let rc_state_dir = state_dir.clone();
+    let rc_ctl = control.clone();
     let rc_run_id = run_id.clone();
     let rc_generation = generation;
     let rc_spec_hash = spec_hash;
 
     let hooks = mountainsea_trading::PaperControlHooks {
         on_ready: Some(Box::new(move |report| {
-            let ctl = LocalRunControl::in_state_dir(&ready_state_dir);
-            let _ = ctl.record_worker_state(WorkerStateProjection {
+            let _ = ready_ctl.record_worker_state(WorkerStateProjection {
                 run_id: ready_run_id.clone(),
                 generation: ready_generation,
                 spec_hash: ready_spec_hash,
@@ -513,7 +735,7 @@ fn run_control_paper(
                 )),
                 failure_reason: None,
             });
-            let _ = ctl.record_worker_state(WorkerStateProjection {
+            let _ = ready_ctl.record_worker_state(WorkerStateProjection {
                 run_id: ready_run_id.clone(),
                 generation: ready_generation,
                 spec_hash: ready_spec_hash,
@@ -523,8 +745,10 @@ fn run_control_paper(
             });
         })),
         on_stop_requested: Some(Box::new(move || {
-            let ctl = LocalRunControl::in_state_dir(&stop_state_dir);
-            let current_state = ctl.get_run(&stop_run_id).ok().map(|r| r.observed_state);
+            let current_state = stop_ctl
+                .get_run(&stop_run_id)
+                .ok()
+                .map(|r| r.observed_state);
             if !matches!(
                 current_state,
                 Some(
@@ -534,7 +758,7 @@ fn run_control_paper(
                         | RunState::Failed
                 )
             ) {
-                let _ = ctl.record_worker_state(WorkerStateProjection {
+                let _ = stop_ctl.record_worker_state(WorkerStateProjection {
                     run_id: stop_run_id.clone(),
                     generation: stop_generation,
                     spec_hash: stop_spec_hash,
@@ -547,7 +771,7 @@ fn run_control_paper(
                 current_state,
                 Some(RunState::Draining | RunState::Stopped | RunState::Failed)
             ) {
-                let _ = ctl.record_worker_state(WorkerStateProjection {
+                let _ = stop_ctl.record_worker_state(WorkerStateProjection {
                     run_id: stop_run_id.clone(),
                     generation: stop_generation,
                     spec_hash: stop_spec_hash,
@@ -558,8 +782,39 @@ fn run_control_paper(
             }
         })),
         poll_stop: Some(Box::new(move || {
-            let ctl = LocalRunControl::in_state_dir(&poll_state_dir);
-            match ctl.poll_stop_command(&poll_run_id, poll_generation) {
+            let should_heartbeat = last_heartbeat
+                .lock()
+                .ok()
+                .is_some_and(|guard| guard.elapsed() >= heartbeat_interval);
+            if should_heartbeat {
+                match poll_ctl.record_worker_heartbeat(WorkerHeartbeatCommand {
+                    run_id: poll_run_id.clone(),
+                    generation: poll_generation,
+                    spec_hash: poll_spec_hash,
+                    worker_instance_id: poll_worker_id.clone(),
+                    lease_ttl_ms: Some(lease_ttl_ms),
+                    telemetry: None,
+                }) {
+                    Ok(result) => {
+                        if let Ok(mut guard) = last_heartbeat.lock() {
+                            *guard = Instant::now();
+                        }
+                        if result.stop_requested {
+                            return true;
+                        }
+                    }
+                    Err(ControlError::StaleGeneration { .. })
+                    | Err(ControlError::WorkerLeaseConflict { .. }) => {
+                        eprintln!(
+                            "Control plane fenced off worker {} for run {} (lease conflict or newer generation); initiating bounded stop",
+                            poll_worker_id, poll_run_id.0
+                        );
+                        return true;
+                    }
+                    Err(_) => {}
+                }
+            }
+            match poll_ctl.poll_stop_command(&poll_run_id, poll_generation) {
                 Ok(Some(_)) => true,
                 Err(ControlError::StaleGeneration { .. }) => {
                     eprintln!(
@@ -576,8 +831,7 @@ fn run_control_paper(
             if !delta.changed {
                 return;
             }
-            let ctl = LocalRunControl::in_state_dir(&telemetry_state_dir);
-            let _ = ctl.record_paper_telemetry(PaperTelemetryProjection {
+            let _ = telemetry_ctl.record_paper_telemetry(PaperTelemetryProjection {
                 run_id: telemetry_run_id.clone(),
                 generation: telemetry_generation,
                 spec_hash: telemetry_spec_hash,
@@ -652,8 +906,7 @@ fn run_control_paper(
             });
         })),
         on_runtime_control_tick: Some(Box::new(move |handle| {
-            let ctl = LocalRunControl::in_state_dir(&rc_state_dir);
-            if let Ok(pending) = ctl.poll_runtime_commands(&rc_run_id, rc_generation) {
+            if let Ok(pending) = rc_ctl.poll_runtime_commands(&rc_run_id, rc_generation) {
                 for cmd in pending {
                     let kind = match cmd.action {
                         RuntimeControlAction::PauseStrategy => {
@@ -687,7 +940,7 @@ fn run_control_paper(
                         RuntimeControlAction::FlattenPositions
                     }
                 };
-                let _ = ctl.ack_runtime_command(RuntimeCommandAck {
+                let _ = rc_ctl.ack_runtime_command(RuntimeCommandAck {
                     run_id: rc_run_id.clone(),
                     generation: rc_generation,
                     spec_hash: rc_spec_hash,
@@ -799,7 +1052,10 @@ fn report_paper_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, DEFAULT_POLL_MS, parse_args, parse_deployment_transport};
+    use super::{
+        Command, ControlEndpoint, DEFAULT_POLL_MS, DEFAULT_WORKER_LEASE_TTL_MS, parse_args,
+        parse_deployment_transport,
+    };
     use std::{ffi::OsString, path::PathBuf};
 
     fn args(values: &[&str]) -> Vec<OsString> {
@@ -835,29 +1091,37 @@ mod tests {
         assert_eq!(
             parse_args(args(&["control-run", "--state-dir", "state"])),
             Ok(Command::ControlRun {
-                state_dir: PathBuf::from("state"),
+                endpoint: ControlEndpoint::StateDir(PathBuf::from("state")),
                 run_id: None,
                 poll_ms: DEFAULT_POLL_MS,
                 secrets_file: None,
+                worker_id: None,
+                lease_ttl_ms: DEFAULT_WORKER_LEASE_TTL_MS,
             })
         );
         assert_eq!(
             parse_args(args(&[
                 "control-run",
-                "--state-dir",
-                "state",
+                "--api-url",
+                "http://127.0.0.1:8080",
                 "--run-id",
                 "paper-1",
                 "--poll-ms",
                 "100",
+                "--worker-id",
+                "worker-alpha",
+                "--lease-ttl-ms",
+                "10000",
                 "--secrets-file",
                 "secrets.toml"
             ])),
             Ok(Command::ControlRun {
-                state_dir: PathBuf::from("state"),
+                endpoint: ControlEndpoint::ApiUrl("http://127.0.0.1:8080".into()),
                 run_id: Some("paper-1".into()),
                 poll_ms: 100,
                 secrets_file: Some(PathBuf::from("secrets.toml")),
+                worker_id: Some("worker-alpha".into()),
+                lease_ttl_ms: 10_000,
             })
         );
     }
@@ -871,7 +1135,28 @@ mod tests {
         assert!(parse_args(args(&["venue-paper-run", "run.toml", "--secrets-file"])).is_err());
         assert!(parse_args(args(&["control-run"])).is_err());
         assert!(parse_args(args(&["control-run", "--state-dir"])).is_err());
+        assert!(parse_args(args(&["control-run", "--api-url"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "control-run",
+                "--state-dir",
+                "s",
+                "--api-url",
+                "http://127.0.0.1:8080"
+            ]))
+            .is_err()
+        );
         assert!(parse_args(args(&["control-run", "--state-dir", "s", "--secrets-file"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "control-run",
+                "--state-dir",
+                "s",
+                "--lease-ttl-ms",
+                "100"
+            ]))
+            .is_err()
+        );
         assert!(
             parse_args(args(&[
                 "control-run",

@@ -15,14 +15,16 @@ use std::{
     time::Duration,
 };
 
-use mountainsea_core::{BacktestRunSpec, RunId};
+use mountainsea_core::{BacktestRunSpec, ExecutionEnvironment, RunId, RunState, SpecHash};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, AuditLog, AuditQuery, Clock, ControlError,
-    LocalRunControl, RunStore, RuntimeControlAction, RuntimeControlCommand, StopRunCommand,
-    SubmitBacktestCommand, TelemetryQuery, WORKER_PROTOCOL_VERSION_V1, WorkerStopPolicyV1,
+    API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, AuditLog, AuditQuery, ClaimedPaperCommand,
+    ClaimedVenueCommand, Clock, ControlError, LocalRunControl, PaperOutcomeProjection,
+    PaperTelemetryProjection, RunStore, RuntimeCommandAck, RuntimeControlAction,
+    RuntimeControlCommand, StopRunCommand, SubmitBacktestCommand, TelemetryQuery,
+    WORKER_PROTOCOL_VERSION_V1, WorkerHeartbeatCommand, WorkerStateProjection, WorkerStopPolicyV1,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -63,6 +65,79 @@ pub struct ApiRuntimeControlRequestV1 {
     pub expected_generation: u64,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiWorkerHeartbeatRequestV1 {
+    pub api_schema_version: u32,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub worker_instance_id: String,
+    #[serde(default)]
+    pub lease_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub telemetry: Option<PaperTelemetryProjection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiClaimTradingStartRequestV1 {
+    pub api_schema_version: u32,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub allowed_venue_environments: Vec<ExecutionEnvironment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApiClaimedTradingStartV1 {
+    Sandbox(Box<ClaimedPaperCommand>),
+    Venue(Box<ClaimedVenueCommand>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiClaimTradingStartResponseV1 {
+    pub claimed: Option<ApiClaimedTradingStartV1>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiWorkerStateRequestV1 {
+    pub api_schema_version: u32,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub next_state: RunState,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiWorkerTelemetryRequestV1 {
+    pub api_schema_version: u32,
+    pub projection: PaperTelemetryProjection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiPaperOutcomeRequestV1 {
+    pub api_schema_version: u32,
+    pub projection: PaperOutcomeProjection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiRuntimeCommandAckRequestV1 {
+    pub api_schema_version: u32,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub action: RuntimeControlAction,
+    pub succeeded: bool,
+    pub detail: String,
 }
 
 const fn default_graceful_stop() -> WorkerStopPolicyV1 {
@@ -605,6 +680,24 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
             RuntimeControlAction::FlattenPositions,
             control,
         ),
+        ("POST", ["v1", "runs", run_id, "heartbeat"]) => {
+            handle_worker_heartbeat(request, run_id, control)
+        }
+        ("POST", ["v1", "runs", run_id, "state"]) => handle_worker_state(request, run_id, control),
+        ("POST", ["v1", "runs", run_id, "telemetry"]) => {
+            handle_worker_telemetry(request, run_id, control)
+        }
+        ("POST", ["v1", "runs", run_id, "outcome", "paper"]) => {
+            handle_paper_outcome(request, run_id, control)
+        }
+        ("GET", ["v1", "runs", run_id, "poll-stop"]) => handle_poll_stop(request, run_id, control),
+        ("GET", ["v1", "runs", run_id, "runtime-commands"]) => {
+            handle_poll_runtime_commands(request, run_id, control)
+        }
+        ("POST", ["v1", "runs", run_id, "runtime-commands", command_id, "ack"]) => {
+            handle_ack_runtime_command(request, run_id, command_id, control)
+        }
+        ("POST", ["v1", "worker", "claim-start"]) => handle_claim_trading_start(request, control),
         ("GET", ["v1", "outbox"]) => handle_list_outbox(request, control),
         ("GET", ["v1", "audit"]) => handle_list_audit(request, control),
         (_, ["v1", "runs"])
@@ -618,6 +711,13 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         | (_, ["v1", "runs", _, "resume"])
         | (_, ["v1", "runs", _, "cancel-orders"])
         | (_, ["v1", "runs", _, "flatten"])
+        | (_, ["v1", "runs", _, "heartbeat"])
+        | (_, ["v1", "runs", _, "state"])
+        | (_, ["v1", "runs", _, "outcome", "paper"])
+        | (_, ["v1", "runs", _, "poll-stop"])
+        | (_, ["v1", "runs", _, "runtime-commands"])
+        | (_, ["v1", "runs", _, "runtime-commands", _, "ack"])
+        | (_, ["v1", "worker", "claim-start"])
         | (_, ["v1", "outbox"])
         | (_, ["v1", "audit"]) => method_not_allowed(),
         _ => HttpResponse::error(404, "Not Found", "not_found", "route not found"),
@@ -827,6 +927,317 @@ fn handle_runtime_control<S: RunStore, A: AuditLog, C: Clock>(
     }
 }
 
+fn handle_worker_heartbeat<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiWorkerHeartbeatRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiWorkerHeartbeatRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.record_worker_heartbeat(WorkerHeartbeatCommand {
+        run_id: RunId(run_id.to_owned()),
+        generation: payload.generation,
+        spec_hash: payload.spec_hash,
+        worker_instance_id: payload.worker_instance_id,
+        lease_ttl_ms: payload.lease_ttl_ms,
+        telemetry: payload.telemetry,
+    }) {
+        Ok(result) => HttpResponse::json(200, "OK", &json!(result)),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_worker_state<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiWorkerStateRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiWorkerStateRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.record_worker_state(WorkerStateProjection {
+        run_id: RunId(run_id.to_owned()),
+        generation: payload.generation,
+        spec_hash: payload.spec_hash,
+        next_state: payload.next_state,
+        detail: payload.detail,
+        failure_reason: payload.failure_reason,
+    }) {
+        Ok(record) => HttpResponse::json(200, "OK", &json!(record)),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_worker_telemetry<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiWorkerTelemetryRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiWorkerTelemetryRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    if payload.projection.run_id.0 != run_id {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "run_id_mismatch",
+            "telemetry projection run_id does not match route path",
+        );
+    }
+    match control.record_paper_telemetry(payload.projection) {
+        Ok(record) => HttpResponse::json(200, "OK", &json!(record)),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_paper_outcome<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiPaperOutcomeRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiPaperOutcomeRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    if payload.projection.run_id.0 != run_id {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "run_id_mismatch",
+            "paper outcome run_id does not match route path",
+        );
+    }
+    match control.record_paper_outcome(payload.projection) {
+        Ok(record) => HttpResponse::json(200, "OK", &json!(record)),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_poll_stop<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let Some(generation) = request
+        .query
+        .get("generation")
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "invalid_query",
+            "query parameter 'generation' is required and must be a non-negative integer",
+        );
+    };
+    match control.poll_stop_command(&RunId(run_id.to_owned()), generation) {
+        Ok(command) => HttpResponse::json(200, "OK", &json!({ "command": command })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_poll_runtime_commands<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let Some(generation) = request
+        .query
+        .get("generation")
+        .and_then(|raw| raw.parse::<u64>().ok())
+    else {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "invalid_query",
+            "query parameter 'generation' is required and must be a non-negative integer",
+        );
+    };
+    match control.poll_runtime_commands(&RunId(run_id.to_owned()), generation) {
+        Ok(commands) => HttpResponse::json(200, "OK", &json!({ "commands": commands })),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_ack_runtime_command<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    command_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiRuntimeCommandAckRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiRuntimeCommandAckRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    match control.ack_runtime_command(RuntimeCommandAck {
+        command_id: command_id.to_owned(),
+        run_id: RunId(run_id.to_owned()),
+        generation: payload.generation,
+        spec_hash: payload.spec_hash,
+        action: payload.action,
+        succeeded: payload.succeeded,
+        detail: payload.detail,
+    }) {
+        Ok(record) => HttpResponse::json(200, "OK", &json!(record)),
+        Err(error) => map_control_error(error),
+    }
+}
+
+fn handle_claim_trading_start<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let payload: ApiClaimTradingStartRequestV1 = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid_json",
+                "invalid ApiClaimTradingStartRequestV1 JSON payload",
+            );
+        }
+    };
+    if payload.api_schema_version != API_SCHEMA_VERSION_V1 {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            "unsupported_api_schema_version",
+            format!(
+                "unsupported API schema version: {}",
+                payload.api_schema_version
+            ),
+        );
+    }
+    let target = payload.run_id.map(RunId);
+    match control.claim_paper_start(target.as_ref()) {
+        Ok(Some(cmd)) => HttpResponse::json(
+            200,
+            "OK",
+            &json!(ApiClaimTradingStartResponseV1 {
+                claimed: Some(ApiClaimedTradingStartV1::Sandbox(Box::new(cmd))),
+            }),
+        ),
+        Ok(None) if !payload.allowed_venue_environments.is_empty() => {
+            match control.claim_venue_start(target.as_ref(), &payload.allowed_venue_environments) {
+                Ok(Some(cmd)) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!(ApiClaimTradingStartResponseV1 {
+                        claimed: Some(ApiClaimedTradingStartV1::Venue(Box::new(cmd))),
+                    }),
+                ),
+                Ok(None) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!(ApiClaimTradingStartResponseV1 { claimed: None }),
+                ),
+                Err(error) => map_control_error(error),
+            }
+        }
+        Ok(None) => HttpResponse::json(
+            200,
+            "OK",
+            &json!(ApiClaimTradingStartResponseV1 { claimed: None }),
+        ),
+        Err(error) => map_control_error(error),
+    }
+}
+
 fn handle_list_outbox<S: RunStore, A: AuditLog, C: Clock>(
     request: &HttpRequest,
     control: &LocalRunControl<S, A, C>,
@@ -999,6 +1410,9 @@ fn map_control_error(error: ControlError) -> HttpResponse {
         }
         ControlError::StaleGeneration { .. } => {
             HttpResponse::error(409, "Conflict", "stale_generation", error.to_string())
+        }
+        ControlError::WorkerLeaseConflict { .. } => {
+            HttpResponse::error(409, "Conflict", "worker_lease_conflict", error.to_string())
         }
         ControlError::SpecHashMismatch { .. } => {
             HttpResponse::error(409, "Conflict", "spec_hash_mismatch", error.to_string())

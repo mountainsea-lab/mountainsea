@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 pub mod audit;
 pub mod http;
+pub mod http_client;
 pub mod service;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod store;
 pub mod telemetry;
 pub mod wire;
@@ -15,21 +18,32 @@ pub use audit::{
     InMemoryAuditLog, JsonlAuditLog,
 };
 pub use http::{
-    ApiErrorResponseV1, ApiRuntimeControlRequestV1, ApiStopRunRequestV1,
-    ApiSubmitBacktestRequestV1, ControlHttpConfig, ControlHttpHandle, ControlHttpServer,
+    ApiClaimTradingStartRequestV1, ApiClaimTradingStartResponseV1, ApiClaimedTradingStartV1,
+    ApiErrorResponseV1, ApiPaperOutcomeRequestV1, ApiRuntimeCommandAckRequestV1,
+    ApiRuntimeControlRequestV1, ApiStopRunRequestV1, ApiSubmitBacktestRequestV1,
+    ApiWorkerHeartbeatRequestV1, ApiWorkerStateRequestV1, ApiWorkerTelemetryRequestV1,
+    ControlHttpConfig, ControlHttpHandle, ControlHttpServer,
 };
+pub use http_client::{ControlHttpClient, RemoteTelemetryView};
 pub use service::{
     BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedPaperCommand, ClaimedRuntimeCommand,
     ClaimedStopCommand, ClaimedVenueCommand, Clock, DEFAULT_COMMAND_TTL_MS, FixedClock,
     LocalRunControl, PaperOutcomeProjection, PaperTelemetryProjection, RuntimeCommandAck,
     RuntimeControlAccepted, RuntimeControlCommand, StopRunAccepted, StopRunCommand,
-    SubmitBacktestCommand, SubmitRunResult, SystemClock, WorkerStateProjection,
+    SubmitBacktestCommand, SubmitRunResult, SystemClock, WorkerHeartbeatCommand,
+    WorkerHeartbeatResult, WorkerStateProjection,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{
+    SQLITE_MIGRATIONS, SqliteAuditLog, SqliteControlDatabase, SqliteRunStore, SqliteTelemetryStore,
 };
 pub use store::{
     BACKTEST_PROTOCOL_VERSION_V1, BacktestJobCommandV1, BacktestOutcomeRecord,
-    CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlStateSnapshot, DesiredRunState,
-    IdempotencyEntry, IdempotencyOperation, InMemoryRunStore, JsonFileRunStore,
+    CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlStateSnapshot,
+    DEFAULT_WORKER_LEASE_TTL_MS, DesiredRunState, IdempotencyEntry, IdempotencyOperation,
+    InMemoryRunStore, JsonFileRunStore, MAX_WORKER_LEASE_TTL_MS, MIN_WORKER_LEASE_TTL_MS,
     OutboxCommandStatus, OutboxPayload, PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec,
+    WorkerLeaseV1,
 };
 pub use telemetry::{
     ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord, ControlPositionSnapshot,
@@ -82,6 +96,8 @@ pub enum ControlError {
         expected: u64,
         got: u64,
     },
+    #[error("worker lease conflict for run {run_id}: active holder is {holder}")]
+    WorkerLeaseConflict { run_id: String, holder: String },
     #[error("spec hash mismatch for run {run_id}")]
     SpecHashMismatch { run_id: String },
     #[error("invalid run state transition for {run_id}: {from:?} -> {to:?}")]
