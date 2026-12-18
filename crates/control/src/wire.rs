@@ -1,9 +1,10 @@
 //! Versioned wire contracts. These types intentionally do not reuse local TOML DTOs.
 //! Convert between these DTOs and domain `RunSpec` through explicit, validated mappings.
 use mountainsea_core::{
-    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
-    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RiskLimitsSpec, RunId, RunKind,
-    RunSpec, SecretRef, SpecHash, StrategyRef, TradingProfile, Venue,
+    AccountBinding, ApprovalRef, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
+    ExecutionEnvironment, ExecutionMarginMode, ExecutionMode, ExecutionOmsMode, ExecutionSpec,
+    InstrumentId, MarketDataProfile, Product, ReconciliationSpec, RiskLimitsSpec, RunId, RunKind,
+    RunSpec, SecretRef, SpecHash, StopExecutionPolicy, StrategyRef, TradingProfile, Venue,
     config::{ConfigError, canonical_spec_hash, validate_static},
     empty_strategy_parameters,
 };
@@ -74,10 +75,15 @@ pub struct ApiDataClientInputV1 {
     pub client_id: String,
     pub venue: String,
     pub product: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub instruments: Vec<String>,
     pub subscriptions: Vec<String>,
     pub credential_reference_id: Option<String>,
 }
+
+/// Type alias clarifying that v1 execution wire inputs support both Sandbox and Venue modes.
+pub type ApiExecutionInputV1 = ApiPaperExecutionInputV1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +93,95 @@ pub struct ApiPaperExecutionInputV1 {
     pub venue: String,
     pub product: String,
     pub account_binding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_reference_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oms_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_leverage: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_ws_trading: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<ReconciliationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_stop_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_approval_reference_id: Option<String>,
+}
+
+/// Versioned, secret-free approval record required before arming/starting a Live execution run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveApprovalRecordV1 {
+    pub approval_ref: String,
+    pub run_id: String,
+    pub generation: u64,
+    pub spec_hash: SpecHash,
+    pub approved_by: String,
+    pub approved_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LiveApprovalValidationError {
+    #[error("approval record metadata is empty or contains control characters")]
+    MalformedMetadata,
+    #[error("approval reference does not match requested run specification")]
+    ApprovalRefMismatch,
+    #[error("approval record does not match run_id")]
+    RunIdMismatch,
+    #[error("approval record does not match generation")]
+    GenerationMismatch,
+    #[error("approval record does not match canonical spec_hash")]
+    SpecHashMismatch,
+    #[error("approval record has expired or has an invalid validity window")]
+    Expired,
+}
+
+impl LiveApprovalRecordV1 {
+    /// Verifies that this approval record authorizes the exact `(run_id, generation, spec_hash)`
+    /// and `expected_ref` at `now_unix_ms`.
+    pub fn validate_for(
+        &self,
+        run_id: &RunId,
+        generation: u64,
+        spec_hash: SpecHash,
+        expected_ref: &ApprovalRef,
+        now_unix_ms: u64,
+    ) -> Result<(), LiveApprovalValidationError> {
+        if self.approval_ref.trim().is_empty()
+            || self.approved_by.trim().is_empty()
+            || self.reason.trim().is_empty()
+            || self.approval_ref.chars().any(char::is_control)
+            || self.approved_by.chars().any(char::is_control)
+            || self.reason.chars().any(char::is_control)
+        {
+            return Err(LiveApprovalValidationError::MalformedMetadata);
+        }
+        if self.approval_ref != expected_ref.0 {
+            return Err(LiveApprovalValidationError::ApprovalRefMismatch);
+        }
+        if self.run_id != run_id.0 {
+            return Err(LiveApprovalValidationError::RunIdMismatch);
+        }
+        if self.generation != generation {
+            return Err(LiveApprovalValidationError::GenerationMismatch);
+        }
+        if self.spec_hash != spec_hash {
+            return Err(LiveApprovalValidationError::SpecHashMismatch);
+        }
+        if self.expires_at_unix_ms <= self.approved_at_unix_ms
+            || now_unix_ms > self.expires_at_unix_ms
+        {
+            return Err(LiveApprovalValidationError::Expired);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,11 +233,22 @@ impl RuntimeControlAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
-/// Commands available in protocol v1. Live execution is intentionally not an executable variant.
+/// Commands available in protocol v1.
+///
+/// Sandbox Paper (`StartPaperRun`) and exchange-connected Venue runs (`StartVenueRun`) use
+/// distinct typed variants so workers can never confuse simulated local matching with exchange
+/// execution or bypass approval/scope gates.
 pub enum WorkerCommandV1 {
     StartPaperRun {
         run_spec: WorkerRunSpecV1,
         authorization_refs: Vec<String>,
+    },
+    StartVenueRun {
+        run_spec: WorkerRunSpecV1,
+        execution_environment: ExecutionEnvironment,
+        authorization_refs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_approval_ref: Option<String>,
     },
     StopRun {
         stop_policy: WorkerStopPolicyV1,
@@ -193,7 +299,10 @@ impl ValidatedApiSubmission {
         }
     }
 
-    /// Packs this validated Paper submission into a fenced v1 worker start command envelope.
+    /// Packs this validated trading submission into a fenced v1 worker start command envelope.
+    ///
+    /// Emits `StartPaperRun` for local Sandbox runs and `StartVenueRun` for Venue runs
+    /// (`testnet` / `demo` / `live`).
     pub fn to_worker_start_envelope(
         &self,
         command_id: impl Into<String>,
@@ -204,6 +313,32 @@ impl ValidatedApiSubmission {
         let command_id = require_non_empty(command_id.into(), "command_id")?;
         validate_authorization_refs(&authorization_refs)?;
         let run_spec = WorkerRunSpecV1::from_run_spec(&self.spec)?;
+        let command = match self.spec.execution.mode {
+            ExecutionMode::Sandbox => WorkerCommandV1::StartPaperRun {
+                run_spec,
+                authorization_refs,
+            },
+            ExecutionMode::Venue => {
+                let execution_environment =
+                    self.spec
+                        .execution
+                        .environment
+                        .ok_or(WireMappingError::InvalidField {
+                            path: "execution.environment",
+                        })?;
+                WorkerCommandV1::StartVenueRun {
+                    run_spec,
+                    execution_environment,
+                    authorization_refs,
+                    live_approval_ref: self
+                        .spec
+                        .execution
+                        .live_approval_ref
+                        .as_ref()
+                        .map(|reference| reference.0.clone()),
+                }
+            }
+        };
         Ok(WorkerCommandEnvelopeV1 {
             protocol_version: WORKER_PROTOCOL_VERSION_V1,
             command_id,
@@ -212,10 +347,7 @@ impl ValidatedApiSubmission {
             generation,
             expires_at_unix_ms,
             spec_hash: self.spec_hash,
-            command: WorkerCommandV1::StartPaperRun {
-                run_spec,
-                authorization_refs,
-            },
+            command,
         })
     }
 }
@@ -237,6 +369,12 @@ pub enum ValidatedWorkerAction {
     StartPaperRun {
         spec: Box<RunSpec>,
         authorization_refs: Vec<String>,
+    },
+    StartVenueRun {
+        spec: Box<RunSpec>,
+        execution_environment: ExecutionEnvironment,
+        authorization_refs: Vec<String>,
+        live_approval_ref: Option<ApprovalRef>,
     },
     StopRun {
         stop_policy: WorkerStopPolicyV1,
@@ -303,6 +441,10 @@ impl WorkerRunSpecV1 {
                     client_id: require_non_empty(client.id.0.clone(), "data_clients.client_id")?,
                     venue: venue_to_wire(client.venue).to_owned(),
                     product: product_to_wire(client.product).to_owned(),
+                    environment: match client.environment {
+                        DataEnvironment::Live => None,
+                        other => Some(other.as_str().to_owned()),
+                    },
                     instruments: client
                         .instruments
                         .iter()
@@ -319,6 +461,20 @@ impl WorkerRunSpecV1 {
                 })
             })
             .collect::<Result<Vec<_>, WireMappingError>>()?;
+        let execution_credential_ref = match &spec.execution.credential_ref {
+            Some(reference) => Some(validate_opaque_ref(
+                reference.0.clone(),
+                "execution.credential_reference_id",
+            )?),
+            None => None,
+        };
+        let execution_approval_ref = match &spec.execution.live_approval_ref {
+            Some(reference) => Some(validate_opaque_ref(
+                reference.0.clone(),
+                "execution.live_approval_reference_id",
+            )?),
+            None => None,
+        };
         Ok(Self {
             spec_schema_version: WORKER_SPEC_SCHEMA_VERSION_V1,
             trading_profile: spec.trading_profile,
@@ -337,6 +493,24 @@ impl WorkerRunSpecV1 {
                     spec.execution.account_binding.0.clone(),
                     "execution.account_binding_id",
                 )?,
+                environment: spec
+                    .execution
+                    .environment
+                    .map(|env| env.as_str().to_owned()),
+                credential_reference_id: execution_credential_ref,
+                oms_mode: spec.execution.oms_mode.map(|mode| mode.as_str().to_owned()),
+                margin_mode: spec
+                    .execution
+                    .margin_mode
+                    .map(|mode| mode.as_str().to_owned()),
+                default_leverage: spec.execution.default_leverage,
+                use_ws_trading: spec.execution.use_ws_trading,
+                reconciliation: spec.execution.reconciliation.clone(),
+                on_stop_policy: spec
+                    .execution
+                    .on_stop_policy
+                    .map(|policy| policy.as_str().to_owned()),
+                live_approval_reference_id: execution_approval_ref,
             },
             risk_profile: require_non_empty(spec.risk_profile.clone(), "risk_profile")?,
             risk_limits: spec.risk_limits.clone().filter(|limits| !limits.is_empty()),
@@ -405,6 +579,13 @@ pub fn map_worker_command_envelope_v1(
                 run_spec.risk_profile,
                 run_spec.risk_limits,
             )?;
+            if spec.trading_profile != TradingProfile::Paper
+                || spec.execution.mode != ExecutionMode::Sandbox
+            {
+                return Err(WireMappingError::InvalidField {
+                    path: "command.type",
+                });
+            }
             let computed_hash = canonical_spec_hash(&spec);
             if computed_hash != envelope.spec_hash {
                 return Err(WireMappingError::SpecHashMismatch);
@@ -412,6 +593,64 @@ pub fn map_worker_command_envelope_v1(
             ValidatedWorkerAction::StartPaperRun {
                 spec: Box::new(spec),
                 authorization_refs,
+            }
+        }
+        WorkerCommandV1::StartVenueRun {
+            run_spec,
+            execution_environment,
+            authorization_refs,
+            live_approval_ref,
+        } => {
+            if run_spec.spec_schema_version != WORKER_SPEC_SCHEMA_VERSION_V1 {
+                return Err(WireMappingError::UnsupportedSpecSchemaVersion(
+                    run_spec.spec_schema_version,
+                ));
+            }
+            validate_authorization_refs(&authorization_refs)?;
+            let validated_approval = match live_approval_ref {
+                Some(raw) => Some(ApprovalRef(validate_opaque_ref(
+                    raw,
+                    "command.live_approval_ref",
+                )?)),
+                None => None,
+            };
+            let spec = map_common_run_fields(
+                run_id.clone(),
+                run_spec.trading_profile,
+                run_spec.strategy,
+                run_spec.data_clients,
+                run_spec.execution,
+                run_spec.risk_profile,
+                run_spec.risk_limits,
+            )?;
+            if spec.execution.mode != ExecutionMode::Venue
+                || spec.execution.environment != Some(execution_environment)
+            {
+                return Err(WireMappingError::InvalidField {
+                    path: "command.execution_environment",
+                });
+            }
+            if validated_approval != spec.execution.live_approval_ref {
+                return Err(WireMappingError::InvalidField {
+                    path: "command.live_approval_ref",
+                });
+            }
+            if execution_environment.is_live()
+                && (spec.trading_profile != TradingProfile::Live || validated_approval.is_none())
+            {
+                return Err(WireMappingError::InvalidField {
+                    path: "command.live_approval_ref",
+                });
+            }
+            let computed_hash = canonical_spec_hash(&spec);
+            if computed_hash != envelope.spec_hash {
+                return Err(WireMappingError::SpecHashMismatch);
+            }
+            ValidatedWorkerAction::StartVenueRun {
+                spec: Box::new(spec),
+                execution_environment,
+                authorization_refs,
+                live_approval_ref: validated_approval,
             }
         }
         WorkerCommandV1::StopRun { stop_policy } => ValidatedWorkerAction::StopRun { stop_policy },
@@ -490,6 +729,14 @@ fn map_data_client_input(input: ApiDataClientInputV1) -> Result<DataClientSpec, 
     )?);
     let venue = parse_venue(&input.venue, "data_clients.venue")?;
     let product = parse_product(&input.product, "data_clients.product")?;
+    let environment = match input.environment {
+        None => DataEnvironment::Live,
+        Some(raw) => {
+            DataEnvironment::parse_label(raw.as_str()).ok_or(WireMappingError::InvalidField {
+                path: "data_clients.environment",
+            })?
+        }
+    };
     let instruments = input
         .instruments
         .into_iter()
@@ -516,7 +763,7 @@ fn map_data_client_input(input: ApiDataClientInputV1) -> Result<DataClientSpec, 
         id,
         venue,
         product,
-        environment: DataEnvironment::Live,
+        environment,
         market_data_profile,
         instruments,
         subscriptions,
@@ -533,12 +780,63 @@ fn map_execution_input(input: ApiPaperExecutionInputV1) -> Result<ExecutionSpec,
         input.account_binding_id,
         "execution.account_binding_id",
     )?);
+    let environment = input
+        .environment
+        .map(|raw| {
+            ExecutionEnvironment::parse_label(raw.as_str()).ok_or(WireMappingError::InvalidField {
+                path: "execution.environment",
+            })
+        })
+        .transpose()?;
+    let credential_ref = input
+        .credential_reference_id
+        .map(|raw| validate_opaque_ref(raw, "execution.credential_reference_id").map(SecretRef))
+        .transpose()?;
+    let oms_mode = input
+        .oms_mode
+        .map(|raw| {
+            ExecutionOmsMode::parse_label(raw.as_str()).ok_or(WireMappingError::InvalidField {
+                path: "execution.oms_mode",
+            })
+        })
+        .transpose()?;
+    let margin_mode = input
+        .margin_mode
+        .map(|raw| {
+            ExecutionMarginMode::parse_label(raw.as_str()).ok_or(WireMappingError::InvalidField {
+                path: "execution.margin_mode",
+            })
+        })
+        .transpose()?;
+    let on_stop_policy = input
+        .on_stop_policy
+        .map(|raw| {
+            StopExecutionPolicy::parse_label(raw.as_str()).ok_or(WireMappingError::InvalidField {
+                path: "execution.on_stop_policy",
+            })
+        })
+        .transpose()?;
+    let live_approval_ref = input
+        .live_approval_reference_id
+        .map(|raw| {
+            validate_opaque_ref(raw, "execution.live_approval_reference_id").map(ApprovalRef)
+        })
+        .transpose()?;
     Ok(ExecutionSpec {
         id,
         mode,
         venue,
         product,
         account_binding,
+        environment,
+        credential_ref,
+        oms_mode,
+        margin_mode,
+        default_leverage: input.default_leverage,
+        use_ws_trading: input.use_ws_trading,
+        reconciliation: input.reconciliation,
+        on_stop_policy,
+        live_approval_ref,
     })
 }
 
@@ -598,10 +896,7 @@ fn parse_execution_mode(
     value: &str,
     path: &'static str,
 ) -> Result<ExecutionMode, WireMappingError> {
-    match value {
-        "sandbox" => Ok(ExecutionMode::Sandbox),
-        _ => Err(WireMappingError::InvalidField { path }),
-    }
+    ExecutionMode::parse_label(value).ok_or(WireMappingError::InvalidField { path })
 }
 
 const fn venue_to_wire(venue: Venue) -> &'static str {
@@ -622,9 +917,7 @@ fn subscription_to_wire(subscription: DataSubscription) -> String {
 }
 
 const fn execution_mode_to_wire(mode: ExecutionMode) -> &'static str {
-    match mode {
-        ExecutionMode::Sandbox => "sandbox",
-    }
+    mode.as_str()
 }
 
 #[cfg(test)]
@@ -647,6 +940,7 @@ mod tests {
                     client_id: "binance-md".into(),
                     venue: "binance".into(),
                     product: "usd_m".into(),
+                    environment: None,
                     instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
                     subscriptions: vec!["quotes".into(), "trades".into()],
                     credential_reference_id: None,
@@ -657,6 +951,15 @@ mod tests {
                     venue: "binance".into(),
                     product: "usd_m".into(),
                     account_binding_id: "paper:btc".into(),
+                    environment: None,
+                    credential_reference_id: None,
+                    oms_mode: None,
+                    margin_mode: None,
+                    default_leverage: None,
+                    use_ws_trading: None,
+                    reconciliation: None,
+                    on_stop_policy: None,
+                    live_approval_reference_id: None,
                 },
                 risk_profile: "paper-conservative".into(),
                 risk_limits: None,
@@ -698,6 +1001,15 @@ mod tests {
                         venue: "binance".into(),
                         product: "usd_m".into(),
                         account_binding_id: "acct".into(),
+                        environment: None,
+                        credential_reference_id: None,
+                        oms_mode: None,
+                        margin_mode: None,
+                        default_leverage: None,
+                        use_ws_trading: None,
+                        reconciliation: None,
+                        on_stop_policy: None,
+                        live_approval_reference_id: None,
                     },
                     risk_profile: "r".into(),
                     risk_limits: None,
@@ -748,7 +1060,8 @@ mod tests {
                 assert_eq!(*spec, submission.spec);
                 assert_eq!(authorization_refs, vec!["auth-ref-1".to_owned()]);
             }
-            ValidatedWorkerAction::StopRun { .. }
+            ValidatedWorkerAction::StartVenueRun { .. }
+            | ValidatedWorkerAction::StopRun { .. }
             | ValidatedWorkerAction::RuntimeControl { .. } => panic!("expected StartPaperRun"),
         }
     }
@@ -942,7 +1255,8 @@ mod tests {
                     validated.spec.data_clients[0].subscriptions
                 );
             }
-            ValidatedWorkerAction::StopRun { .. }
+            ValidatedWorkerAction::StartVenueRun { .. }
+            | ValidatedWorkerAction::StopRun { .. }
             | ValidatedWorkerAction::RuntimeControl { .. } => panic!("expected StartPaperRun"),
         }
 
@@ -954,6 +1268,197 @@ mod tests {
             WireMappingError::InvalidField {
                 path: "data_clients.subscriptions"
             }
+        );
+    }
+
+    #[test]
+    fn wire_roundtrip_emits_start_venue_run_for_testnet_demo_and_live_and_validates_approval() {
+        // 1. Paper + Venue (Testnet) -> StartVenueRun { execution_environment: Testnet, live_approval_ref: None }
+        let mut testnet_req = valid_api_request();
+        testnet_req.requested_run.run_id = "paper-testnet-1".into();
+        testnet_req.requested_run.data_clients[0].environment = Some("testnet".into());
+        testnet_req.requested_run.execution = ApiExecutionInputV1 {
+            client_id: "binance-testnet-exec".into(),
+            mode: "venue".into(),
+            venue: "binance".into(),
+            product: "usd_m".into(),
+            account_binding_id: "testnet:btc-sim".into(),
+            environment: Some("testnet".into()),
+            credential_reference_id: Some("secret:binance:testnet:btc-sim".into()),
+            oms_mode: Some("netting".into()),
+            margin_mode: Some("cross".into()),
+            default_leverage: Some(5),
+            use_ws_trading: None,
+            reconciliation: Some(ReconciliationSpec::default()),
+            on_stop_policy: Some("cancel_open_orders".into()),
+            live_approval_reference_id: None,
+        };
+        let testnet_sub = testnet_req.into_validated_submission().unwrap();
+        let testnet_env = testnet_sub
+            .to_worker_start_envelope("cmd-venue-1", 1, 9_999_999, vec!["auth-testnet".into()])
+            .unwrap();
+        assert!(matches!(
+            testnet_env.command,
+            WorkerCommandV1::StartVenueRun {
+                execution_environment: ExecutionEnvironment::Testnet,
+                live_approval_ref: None,
+                ..
+            }
+        ));
+        let validated_testnet = testnet_env.clone().into_validated_command().unwrap();
+        match validated_testnet.action {
+            ValidatedWorkerAction::StartVenueRun {
+                spec,
+                execution_environment,
+                live_approval_ref,
+                ..
+            } => {
+                assert_eq!(*spec, testnet_sub.spec);
+                assert_eq!(execution_environment, ExecutionEnvironment::Testnet);
+                assert_eq!(live_approval_ref, None);
+            }
+            _ => panic!("expected StartVenueRun"),
+        }
+
+        // Cross-environment command tampering must fail before worker execution.
+        let mut tampered_env = testnet_env;
+        if let WorkerCommandV1::StartVenueRun {
+            ref mut execution_environment,
+            ..
+        } = tampered_env.command
+        {
+            *execution_environment = ExecutionEnvironment::Demo;
+        }
+        assert_eq!(
+            tampered_env.into_validated_command().unwrap_err(),
+            WireMappingError::InvalidField {
+                path: "command.execution_environment"
+            }
+        );
+
+        // 2. Live + Venue -> StartVenueRun with live_approval_ref + LiveApprovalRecordV1 checks
+        let mut live_req = valid_api_request();
+        live_req.requested_run.run_id = "live-btc-1".into();
+        live_req.requested_run.trading_profile = TradingProfile::Live;
+        live_req.requested_run.data_clients[0].environment = Some("live".into());
+        live_req.requested_run.execution = ApiExecutionInputV1 {
+            client_id: "binance-live-exec".into(),
+            mode: "venue".into(),
+            venue: "binance".into(),
+            product: "usd_m".into(),
+            account_binding_id: "live:btc-main".into(),
+            environment: Some("live".into()),
+            credential_reference_id: Some("secret:binance:live:btc-main".into()),
+            oms_mode: Some("hedging".into()),
+            margin_mode: Some("isolated".into()),
+            default_leverage: Some(3),
+            use_ws_trading: Some(true),
+            reconciliation: Some(ReconciliationSpec::default()),
+            on_stop_policy: Some("cancel_open_orders".into()),
+            live_approval_reference_id: Some("approval:live-2026-001".into()),
+        };
+        live_req.requested_run.risk_limits = Some(RiskLimitsSpec {
+            max_order_notional_usdt: Some("500.00".into()),
+            max_position_notional_usdt: Some("1000.00".into()),
+            max_daily_loss_usdt: Some("100.00".into()),
+            max_orders_per_minute: Some(10),
+            allowed_sides: None,
+        });
+        let live_sub = live_req.into_validated_submission().unwrap();
+        let live_env = live_sub
+            .to_worker_start_envelope("cmd-live-1", 3, 9_999_999, vec!["auth-live".into()])
+            .unwrap();
+        let validated_live = live_env.clone().into_validated_command().unwrap();
+        match validated_live.action {
+            ValidatedWorkerAction::StartVenueRun {
+                execution_environment,
+                live_approval_ref,
+                ..
+            } => {
+                assert_eq!(execution_environment, ExecutionEnvironment::Live);
+                assert_eq!(
+                    live_approval_ref,
+                    Some(ApprovalRef("approval:live-2026-001".into()))
+                );
+            }
+            _ => panic!("expected StartVenueRun"),
+        }
+
+        // StartPaperRun carrying a Venue spec must be rejected.
+        let WorkerCommandV1::StartVenueRun { run_spec, .. } = live_env.command else {
+            panic!("expected StartVenueRun");
+        };
+        let wrong_variant = WorkerCommandEnvelopeV1 {
+            protocol_version: WORKER_PROTOCOL_VERSION_V1,
+            command_id: "cmd-wrong".into(),
+            idempotency_key: "idem-wrong".into(),
+            run_id: "live-btc-1".into(),
+            generation: 3,
+            expires_at_unix_ms: 9_999_999,
+            spec_hash: live_sub.spec_hash,
+            command: WorkerCommandV1::StartPaperRun {
+                run_spec,
+                authorization_refs: vec![],
+            },
+        };
+        assert_eq!(
+            wrong_variant.into_validated_command().unwrap_err(),
+            WireMappingError::InvalidField {
+                path: "command.type"
+            }
+        );
+
+        // LiveApprovalRecordV1 validation checks
+        let approval = LiveApprovalRecordV1 {
+            approval_ref: "approval:live-2026-001".into(),
+            run_id: "live-btc-1".into(),
+            generation: 3,
+            spec_hash: live_sub.spec_hash,
+            approved_by: "ops-lead".into(),
+            approved_at_unix_ms: 1_000,
+            expires_at_unix_ms: 5_000,
+            reason: "initial low-notional live review".into(),
+        };
+        let expected_ref = ApprovalRef("approval:live-2026-001".into());
+        assert_eq!(
+            approval.validate_for(
+                &live_sub.spec.run_id,
+                3,
+                live_sub.spec_hash,
+                &expected_ref,
+                2_000
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            approval.validate_for(
+                &live_sub.spec.run_id,
+                4,
+                live_sub.spec_hash,
+                &expected_ref,
+                2_000
+            ),
+            Err(LiveApprovalValidationError::GenerationMismatch)
+        );
+        assert_eq!(
+            approval.validate_for(
+                &live_sub.spec.run_id,
+                3,
+                SpecHash([0; 32]),
+                &expected_ref,
+                2_000
+            ),
+            Err(LiveApprovalValidationError::SpecHashMismatch)
+        );
+        assert_eq!(
+            approval.validate_for(
+                &live_sub.spec.run_id,
+                3,
+                live_sub.spec_hash,
+                &expected_ref,
+                5_001
+            ),
+            Err(LiveApprovalValidationError::Expired)
         );
     }
 }

@@ -519,6 +519,14 @@ pub fn format_outbox_text(entries: &[CommandOutboxEntry]) -> String {
         let action = match &entry.payload {
             OutboxPayload::PaperWorker(envelope) => match envelope.command {
                 WorkerCommandV1::StartPaperRun { .. } => "paper:start",
+                WorkerCommandV1::StartVenueRun {
+                    execution_environment,
+                    ..
+                } => match execution_environment {
+                    mountainsea_core::ExecutionEnvironment::Testnet => "venue:start(testnet)",
+                    mountainsea_core::ExecutionEnvironment::Demo => "venue:start(demo)",
+                    mountainsea_core::ExecutionEnvironment::Live => "venue:start(live)",
+                },
                 WorkerCommandV1::StopRun { .. } => "paper:stop",
                 WorkerCommandV1::PauseStrategy => "paper:pause",
                 WorkerCommandV1::ResumeStrategy => "paper:resume",

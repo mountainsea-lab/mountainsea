@@ -5,8 +5,8 @@ use crate::{
     build_paper_execution_client, compiled_capabilities,
 };
 use mountainsea_core::{
-    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
-    ExecutionSpec, InstrumentId, MarketDataProfile, Product, SecretRef, Venue,
+    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionSpec,
+    InstrumentId, MarketDataProfile, Product, SecretRef, Venue,
 };
 
 fn data_spec() -> DataClientSpec {
@@ -23,13 +23,12 @@ fn data_spec() -> DataClientSpec {
 }
 
 fn execution_spec() -> ExecutionSpec {
-    ExecutionSpec {
-        id: ClientId("binance-paper".into()),
-        mode: ExecutionMode::Sandbox,
-        venue: Venue::Binance,
-        product: Product::UsdM,
-        account_binding: AccountBinding("paper:btc".into()),
-    }
+    ExecutionSpec::sandbox(
+        ClientId("binance-paper".into()),
+        Venue::Binance,
+        Product::UsdM,
+        AccountBinding("paper:btc".into()),
+    )
 }
 
 #[test]
@@ -40,6 +39,8 @@ fn capabilities_match_compiled_builders_without_claiming_live_execution_support(
     #[cfg(not(feature = "binance-usdm-data"))]
     assert!(!capabilities.contains(Capability::BinanceUsdmPublicData));
     assert!(capabilities.contains(Capability::SandboxExecution));
+    assert!(!capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution));
+    assert!(!capabilities.contains(Capability::BinanceUsdmLiveExecution));
     assert!(!capabilities.contains(Capability::BinanceVenueExecution));
 }
 

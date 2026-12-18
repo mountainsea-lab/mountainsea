@@ -17,8 +17,9 @@ pub use catalog_manifest::{
 pub use run::{RunId, RunState, StateTransitionError, StrategyRef, TradingProfile};
 pub use run_spec::RunSpec;
 pub use run_spec::{
-    AccountBinding, AllowedSides, BarInterval, ClientId, DataClientSpec, DataEnvironment,
-    DataSubscription, ExecutionMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product,
-    RiskLimitsSpec, RunKind, SecretRef, SpecHash, Venue, empty_strategy_parameters,
-    is_canonical_binance_usdm_instrument, resolve_risk_limits,
+    AccountBinding, AllowedSides, ApprovalRef, BarInterval, ClientId, DataClientSpec,
+    DataEnvironment, DataSubscription, ExecutionEnvironment, ExecutionMarginMode, ExecutionMode,
+    ExecutionOmsMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product, ReconciliationSpec,
+    RiskLimitsSpec, RunKind, SecretRef, SpecHash, StopExecutionPolicy, Venue,
+    empty_strategy_parameters, is_canonical_binance_usdm_instrument, resolve_risk_limits,
 };

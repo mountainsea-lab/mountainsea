@@ -4,9 +4,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
-    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RiskLimitsSpec, RunId, RunKind,
-    RunSpec, SecretRef, StrategyRef, TradingProfile, Venue, empty_strategy_parameters,
+    AccountBinding, ApprovalRef, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
+    ExecutionEnvironment, ExecutionMarginMode, ExecutionMode, ExecutionOmsMode, ExecutionSpec,
+    InstrumentId, MarketDataProfile, Product, ReconciliationSpec, RiskLimitsSpec, RunId, RunKind,
+    RunSpec, SecretRef, StopExecutionPolicy, StrategyRef, TradingProfile, Venue,
+    empty_strategy_parameters,
 };
 
 use super::migration::canonical_spec_hash;
@@ -76,6 +78,24 @@ pub struct ExecutionClientFileV1 {
     pub venue: String,
     pub product: String,
     pub account_binding: String,
+    #[serde(default)]
+    pub environment: Option<String>,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub oms_mode: Option<String>,
+    #[serde(default)]
+    pub margin_mode: Option<String>,
+    #[serde(default)]
+    pub default_leverage: Option<u32>,
+    #[serde(default)]
+    pub use_ws_trading: Option<bool>,
+    #[serde(default)]
+    pub reconciliation: Option<ReconciliationSpec>,
+    #[serde(default)]
+    pub on_stop_policy: Option<String>,
+    #[serde(default)]
+    pub live_approval_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,10 +172,8 @@ fn map_data_client(item: DataClientFileV1, index: usize) -> Result<DataClientSpe
     let path = format!("clients.data[{index}]");
     let venue = parse_venue(&item.venue, &format!("{path}.venue"))?;
     let product = parse_product(&item.product, &format!("{path}.product"))?;
-    let environment = match item.environment.as_str() {
-        "live" => DataEnvironment::Live,
-        value => return Err(invalid(&format!("{path}.environment"), value)),
-    };
+    let environment = DataEnvironment::parse_label(item.environment.as_str())
+        .ok_or_else(|| invalid(&format!("{path}.environment"), &item.environment))?;
     let market_data_profile = match item.market_data_profile.as_str() {
         "public_stream" => MarketDataProfile::PublicStream,
         "authenticated_stream" => MarketDataProfile::AuthenticatedStream,
@@ -183,16 +201,51 @@ fn map_data_client(item: DataClientFileV1, index: usize) -> Result<DataClientSpe
 }
 
 fn map_execution(item: ExecutionClientFileV1) -> Result<ExecutionSpec, ConfigError> {
-    let mode = match item.mode.as_str() {
-        "sandbox" => ExecutionMode::Sandbox,
-        value => return Err(invalid("clients.execution.mode", value)),
-    };
+    let mode = ExecutionMode::parse_label(item.mode.as_str())
+        .ok_or_else(|| invalid("clients.execution.mode", &item.mode))?;
+    let environment = item
+        .environment
+        .map(|value| {
+            ExecutionEnvironment::parse_label(value.as_str())
+                .ok_or_else(|| invalid("clients.execution.environment", &value))
+        })
+        .transpose()?;
+    let oms_mode = item
+        .oms_mode
+        .map(|value| {
+            ExecutionOmsMode::parse_label(value.as_str())
+                .ok_or_else(|| invalid("clients.execution.oms_mode", &value))
+        })
+        .transpose()?;
+    let margin_mode = item
+        .margin_mode
+        .map(|value| {
+            ExecutionMarginMode::parse_label(value.as_str())
+                .ok_or_else(|| invalid("clients.execution.margin_mode", &value))
+        })
+        .transpose()?;
+    let on_stop_policy = item
+        .on_stop_policy
+        .map(|value| {
+            StopExecutionPolicy::parse_label(value.as_str())
+                .ok_or_else(|| invalid("clients.execution.on_stop_policy", &value))
+        })
+        .transpose()?;
     Ok(ExecutionSpec {
         id: ClientId(item.id),
         mode,
         venue: parse_venue(&item.venue, "clients.execution.venue")?,
         product: parse_product(&item.product, "clients.execution.product")?,
         account_binding: AccountBinding(item.account_binding),
+        environment,
+        credential_ref: item.credential_ref.map(SecretRef),
+        oms_mode,
+        margin_mode,
+        default_leverage: item.default_leverage,
+        use_ws_trading: item.use_ws_trading,
+        reconciliation: item.reconciliation,
+        on_stop_policy,
+        live_approval_ref: item.live_approval_ref.map(ApprovalRef),
     })
 }
 
@@ -219,18 +272,115 @@ fn invalid(path: &str, value: &str) -> ConfigError {
 }
 
 pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
-    if spec.kind != RunKind::Trading || spec.trading_profile != TradingProfile::Paper {
+    if spec.kind != RunKind::Trading {
         return Err(ConfigError::UnsupportedProfileCombination {
-            path: "trading_profile".to_owned(),
-            reason: "V1 currently accepts Paper only".to_owned(),
+            path: "kind".to_owned(),
+            reason: "RunSpec validation accepts Trading runs only".to_owned(),
         });
     }
-    if spec.execution.mode != ExecutionMode::Sandbox {
+    if spec.run_id.0.trim().is_empty() || spec.run_id.0.chars().any(char::is_control) {
         return Err(ConfigError::UnsupportedProfileCombination {
-            path: "clients.execution.mode".to_owned(),
-            reason: "Paper requires Sandbox execution".to_owned(),
+            path: "run_id".to_owned(),
+            reason: "run_id must be non-empty and free of control characters".to_owned(),
         });
     }
+    if spec.execution.account_binding.0.trim().is_empty()
+        || spec
+            .execution
+            .account_binding
+            .0
+            .chars()
+            .any(char::is_control)
+    {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "clients.execution.account_binding".to_owned(),
+            reason: "account_binding must be non-empty and free of control characters".to_owned(),
+        });
+    }
+
+    let expected_data_env = match (spec.trading_profile, spec.execution.mode) {
+        (TradingProfile::Paper, ExecutionMode::Sandbox) => {
+            if spec.execution.has_venue_only_fields() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution".to_owned(),
+                    reason: "Sandbox execution does not accept venue-only fields (environment, credential_ref, oms_mode, margin_mode, default_leverage, use_ws_trading, reconciliation, on_stop_policy, or live_approval_ref)".to_owned(),
+                });
+            }
+            DataEnvironment::Live
+        }
+        (TradingProfile::Paper, ExecutionMode::Venue) => {
+            let env = spec.execution.environment.ok_or_else(|| {
+                ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution.environment".to_owned(),
+                    reason: "Paper venue execution requires environment = testnet or demo"
+                        .to_owned(),
+                }
+            })?;
+            if !env.is_simulated_venue() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution.environment".to_owned(),
+                    reason: "Paper venue execution must target testnet or demo, never live"
+                        .to_owned(),
+                });
+            }
+            validate_opaque_ref_field(
+                spec.execution.credential_ref.as_ref().map(|r| r.0.as_str()),
+                "clients.execution.credential_ref",
+                "venue execution requires a non-empty opaque credential_ref",
+            )?;
+            if spec.execution.live_approval_ref.is_some() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution.live_approval_ref".to_owned(),
+                    reason: "Paper venue execution must not specify live_approval_ref".to_owned(),
+                });
+            }
+            validate_venue_execution_options(&spec.execution)?;
+            env.expected_data_environment()
+        }
+        (TradingProfile::Live, ExecutionMode::Venue) => {
+            let env = spec.execution.environment.ok_or_else(|| {
+                ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution.environment".to_owned(),
+                    reason: "Live execution requires environment = live".to_owned(),
+                }
+            })?;
+            if !env.is_live() {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution.environment".to_owned(),
+                    reason: "Live profile requires clients.execution.environment = live".to_owned(),
+                });
+            }
+            validate_opaque_ref_field(
+                spec.execution.credential_ref.as_ref().map(|r| r.0.as_str()),
+                "clients.execution.credential_ref",
+                "Live execution requires a non-empty opaque credential_ref",
+            )?;
+            validate_opaque_ref_field(
+                spec.execution
+                    .live_approval_ref
+                    .as_ref()
+                    .map(|r| r.0.as_str()),
+                "clients.execution.live_approval_ref",
+                "Live execution requires a non-empty live_approval_ref",
+            )?;
+            validate_venue_execution_options(&spec.execution)?;
+            validate_mandatory_live_risk_limits(spec.risk_limits.as_ref())?;
+            DataEnvironment::Live
+        }
+        (TradingProfile::Live, ExecutionMode::Sandbox) => {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.mode".to_owned(),
+                reason: "Live trading profile requires Venue execution, not Sandbox".to_owned(),
+            });
+        }
+        (TradingProfile::Backtest, _) => {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "trading_profile".to_owned(),
+                reason: "Backtest runs must use BacktestRunSpec, not Trading RunSpec".to_owned(),
+            });
+        }
+    };
+
     if !spec.strategy_parameters.is_object() {
         return Err(ConfigError::UnsupportedProfileCombination {
             path: "strategy.parameters".to_owned(),
@@ -261,13 +411,22 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             reason: "V1 supports exactly one data client".to_owned(),
         });
     }
-    // V1 intentionally narrows the currently implemented vertical slice to one Binance USD-M
-    // data route paired with Sandbox execution. These checks do not resolve credentials.
+    // V1 narrows data/execution pairing to one Binance USD-M route with strictly aligned
+    // venue, product, and environment. These checks never resolve credentials.
     for data in &spec.data_clients {
         if data.product != Product::UsdM || spec.execution.product != Product::UsdM {
             return Err(ConfigError::UnsupportedProfileCombination {
                 path: "clients".to_owned(),
                 reason: "V1 supports Binance USD-M only".to_owned(),
+            });
+        }
+        if data.environment != expected_data_env {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.data.environment".to_owned(),
+                reason: format!(
+                    "data client environment must be `{}` to match execution profile",
+                    expected_data_env.as_str()
+                ),
             });
         }
         if data.instruments.is_empty() || data.subscriptions.is_empty() {
@@ -298,6 +457,84 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
     }
     // Hash computation is deterministic over sorted sets and stable client ordering.
     let _ = canonical_spec_hash(spec);
+    Ok(())
+}
+
+fn validate_opaque_ref_field(
+    value: Option<&str>,
+    path: &str,
+    reason: &str,
+) -> Result<(), ConfigError> {
+    let Some(raw) = value else {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: path.to_owned(),
+            reason: reason.to_owned(),
+        });
+    };
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: path.to_owned(),
+            reason: reason.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_venue_execution_options(execution: &ExecutionSpec) -> Result<(), ConfigError> {
+    if let Some(leverage) = execution.default_leverage
+        && !(1..=125).contains(&leverage)
+    {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "clients.execution.default_leverage".to_owned(),
+            reason: "default_leverage must be between 1 and 125".to_owned(),
+        });
+    }
+    if let Some(ref rec) = execution.reconciliation {
+        if !rec.enabled {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.reconciliation.enabled".to_owned(),
+                reason: "startup reconciliation cannot be disabled for venue execution".to_owned(),
+            });
+        }
+        if matches!(rec.lookback_mins, Some(0)) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.reconciliation.lookback_mins".to_owned(),
+                reason: "lookback_mins must be >= 1".to_owned(),
+            });
+        }
+        if matches!(rec.open_check_interval_secs, Some(0)) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.reconciliation.open_check_interval_secs".to_owned(),
+                reason: "open_check_interval_secs must be >= 1".to_owned(),
+            });
+        }
+        if matches!(rec.position_check_interval_secs, Some(0)) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.reconciliation.position_check_interval_secs".to_owned(),
+                reason: "position_check_interval_secs must be >= 1".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_mandatory_live_risk_limits(limits: Option<&RiskLimitsSpec>) -> Result<(), ConfigError> {
+    let Some(limits) = limits else {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "risk.limits".to_owned(),
+            reason: "Live execution requires explicit hard risk.limits (max_order_notional_usdt, max_position_notional_usdt, max_daily_loss_usdt, max_orders_per_minute)".to_owned(),
+        });
+    };
+    if limits.max_order_notional_usdt.is_none()
+        || limits.max_position_notional_usdt.is_none()
+        || limits.max_daily_loss_usdt.is_none()
+        || limits.max_orders_per_minute.is_none()
+    {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "risk.limits".to_owned(),
+            reason: "Live execution requires max_order_notional_usdt, max_position_notional_usdt, max_daily_loss_usdt, and max_orders_per_minute".to_owned(),
+        });
+    }
     Ok(())
 }
 

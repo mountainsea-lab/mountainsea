@@ -136,3 +136,110 @@ fn oversized_configuration_is_rejected_before_parsing() {
     let error = validate_file(&path).unwrap_err();
     assert!(matches!(error, CliError::ConfigTooLarge { .. }));
 }
+
+#[test]
+fn venue_testnet_and_live_configs_report_exact_missing_execution_feature_without_echoing_refs() {
+    let testnet = r#"
+schema_version = 1
+run_id = "paper-testnet"
+trading_profile = "paper"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[[clients.data]]
+id = "binance-md"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes"]
+
+[clients.execution]
+id = "binance-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+account_binding = "testnet:btc-sim"
+credential_ref = "REF_SENTINEL_TESTNET"
+
+[risk]
+profile = "paper-conservative"
+"#;
+    let err = validate_text(testnet).unwrap_err();
+    #[cfg(feature = "binance-usdm-data")]
+    assert_eq!(
+        err,
+        CliError::FeatureUnavailable {
+            capability: "Binance USD-M Testnet/Demo execution",
+            required_feature: "binance-usdm-exec",
+        }
+    );
+    #[cfg(not(feature = "binance-usdm-data"))]
+    assert_eq!(
+        err,
+        CliError::FeatureUnavailable {
+            capability: "Binance USD-M public data",
+            required_feature: "binance-usdm-data",
+        }
+    );
+    assert!(!err.to_string().contains("REF_SENTINEL_TESTNET"));
+
+    let live = r#"
+schema_version = 1
+run_id = "live-prod"
+trading_profile = "live"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[[clients.data]]
+id = "binance-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes"]
+
+[clients.execution]
+id = "binance-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+account_binding = "live:btc-main"
+credential_ref = "REF_SENTINEL_LIVE"
+live_approval_ref = "APPROVAL_SENTINEL_LIVE"
+
+[risk]
+profile = "live-strict"
+
+[risk.limits]
+max_order_notional_usdt = "500.00"
+max_position_notional_usdt = "1000.00"
+max_daily_loss_usdt = "100.00"
+max_orders_per_minute = 10
+"#;
+    let live_err = validate_text(live).unwrap_err();
+    #[cfg(feature = "binance-usdm-data")]
+    assert_eq!(
+        live_err,
+        CliError::FeatureUnavailable {
+            capability: "Binance USD-M Live execution",
+            required_feature: "binance-usdm-live-exec",
+        }
+    );
+    #[cfg(not(feature = "binance-usdm-data"))]
+    assert_eq!(
+        live_err,
+        CliError::FeatureUnavailable {
+            capability: "Binance USD-M public data",
+            required_feature: "binance-usdm-data",
+        }
+    );
+    assert!(!live_err.to_string().contains("REF_SENTINEL_LIVE"));
+    assert!(!live_err.to_string().contains("APPROVAL_SENTINEL_LIVE"));
+}

@@ -161,3 +161,233 @@ fn risk_limits_validate_merge_presets_and_affect_spec_hash() {
     let empty_override = RiskLimitsSpec::default();
     assert!(empty_override.is_empty());
 }
+
+const TESTNET_VENUE_TOML: &str = r#"
+schema_version = 1
+run_id = "paper-btc-testnet"
+trading_profile = "paper"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[[clients.data]]
+id = "binance-testnet-md"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "bars:1m"]
+
+[clients.execution]
+id = "binance-testnet-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "testnet"
+account_binding = "testnet:btc-sim"
+credential_ref = "secret:binance:testnet:btc-sim"
+oms_mode = "netting"
+margin_mode = "cross"
+default_leverage = 5
+on_stop_policy = "cancel_open_orders"
+
+[clients.execution.reconciliation]
+enabled = true
+lookback_mins = 60
+open_check_interval_secs = 10
+position_check_interval_secs = 30
+
+[risk]
+profile = "paper-conservative"
+"#;
+
+const LIVE_VENUE_TOML: &str = r#"
+schema_version = 1
+run_id = "live-btc-prod"
+trading_profile = "live"
+
+[strategy]
+key = "native.bar-ema"
+version = "1.0.0"
+
+[[clients.data]]
+id = "binance-live-md"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+instruments = ["BTCUSDT-PERP.BINANCE"]
+subscriptions = ["quotes", "bars:1m"]
+
+[clients.execution]
+id = "binance-live-exec"
+mode = "venue"
+venue = "binance"
+product = "usd_m"
+environment = "live"
+account_binding = "live:btc-main"
+credential_ref = "secret:binance:live:btc-main"
+live_approval_ref = "approval:live-2026-001"
+oms_mode = "hedging"
+margin_mode = "isolated"
+default_leverage = 3
+on_stop_policy = "cancel_open_orders"
+
+[risk]
+profile = "live-strict"
+
+[risk.limits]
+max_order_notional_usdt = "500.00"
+max_position_notional_usdt = "1000.00"
+max_daily_loss_usdt = "100.00"
+max_orders_per_minute = 10
+allowed_sides = "both"
+"#;
+
+#[test]
+fn parses_and_validates_testnet_demo_and_live_venue_execution_matrix() {
+    use crate::{
+        DataEnvironment, ExecutionEnvironment, ExecutionMarginMode, ExecutionOmsMode,
+        StopExecutionPolicy,
+    };
+
+    // 1. Testnet simulated venue execution
+    let testnet = parse_local_run_file(TESTNET_VENUE_TOML).unwrap();
+    assert_eq!(testnet.trading_profile, TradingProfile::Paper);
+    assert_eq!(testnet.execution.mode, ExecutionMode::Venue);
+    assert_eq!(
+        testnet.execution.environment,
+        Some(ExecutionEnvironment::Testnet)
+    );
+    assert_eq!(
+        testnet.data_clients[0].environment,
+        DataEnvironment::Testnet
+    );
+    assert_eq!(testnet.execution.oms_mode, Some(ExecutionOmsMode::Netting));
+    assert_eq!(
+        testnet.execution.margin_mode,
+        Some(ExecutionMarginMode::Cross)
+    );
+    assert_eq!(testnet.execution.default_leverage, Some(5));
+    assert_eq!(
+        testnet.execution.on_stop_policy,
+        Some(StopExecutionPolicy::CancelOpenOrders)
+    );
+    assert!(testnet.execution.effective_use_ws_trading());
+
+    // 2. Demo simulated venue execution defaults use_ws_trading to false
+    let demo_toml = TESTNET_VENUE_TOML.replace("testnet", "demo");
+    let demo = parse_local_run_file(&demo_toml).unwrap();
+    assert_eq!(demo.execution.environment, Some(ExecutionEnvironment::Demo));
+    assert_eq!(demo.data_clients[0].environment, DataEnvironment::Demo);
+    assert!(!demo.execution.effective_use_ws_trading());
+    assert_ne!(canonical_spec_hash(&testnet), canonical_spec_hash(&demo));
+
+    // 3. Live venue execution with approval + mandatory hard limits
+    let live = parse_local_run_file(LIVE_VENUE_TOML).unwrap();
+    assert_eq!(live.trading_profile, TradingProfile::Live);
+    assert_eq!(live.execution.mode, ExecutionMode::Venue);
+    assert_eq!(live.execution.environment, Some(ExecutionEnvironment::Live));
+    assert_eq!(
+        live.execution
+            .live_approval_ref
+            .as_ref()
+            .map(|r| r.0.as_str()),
+        Some("approval:live-2026-001")
+    );
+    assert!(live.execution.effective_use_ws_trading());
+
+    // 4. Sandbox spec serializes without venue-only fields (preserves canonical JSON stability)
+    let sandbox = parse_local_run_file(PAPER_TOML).unwrap();
+    let sandbox_json = serde_json::to_string(&sandbox.execution).unwrap();
+    assert!(!sandbox_json.contains("environment"));
+    assert!(!sandbox_json.contains("credential_ref"));
+    assert!(!sandbox_json.contains("live_approval_ref"));
+}
+
+#[test]
+fn rejects_invalid_multi_environment_execution_combinations() {
+    // Sandbox must reject venue-only fields and non-live data environment.
+    let sandbox_with_cred = format!("{PAPER_TOML}\n").replace(
+        "account_binding = \"paper:btc\"",
+        "account_binding = \"paper:btc\"\ncredential_ref = \"secret:forbidden\"",
+    );
+    assert!(matches!(
+        parse_local_run_file(&sandbox_with_cred),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let sandbox_testnet_data =
+        PAPER_TOML.replace("environment = \"live\"", "environment = \"testnet\"");
+    assert!(matches!(
+        parse_local_run_file(&sandbox_testnet_data),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    // Paper venue must reject live environment, missing credential_ref, live_approval_ref,
+    // mismatched data/exec environment, disabled reconciliation, and out-of-range leverage.
+    let paper_venue_live_env =
+        TESTNET_VENUE_TOML.replace("environment = \"testnet\"", "environment = \"live\"");
+    assert!(matches!(
+        parse_local_run_file(&paper_venue_live_env),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let paper_venue_no_cred =
+        TESTNET_VENUE_TOML.replace("credential_ref = \"secret:binance:testnet:btc-sim\"\n", "");
+    assert!(matches!(
+        parse_local_run_file(&paper_venue_no_cred),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let paper_venue_env_mismatch =
+        TESTNET_VENUE_TOML.replacen("environment = \"testnet\"", "environment = \"demo\"", 1);
+    assert!(matches!(
+        parse_local_run_file(&paper_venue_env_mismatch),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let paper_venue_with_approval = TESTNET_VENUE_TOML.replace(
+        "default_leverage = 5",
+        "default_leverage = 5\nlive_approval_ref = \"approval:not-for-paper\"",
+    );
+    assert!(matches!(
+        parse_local_run_file(&paper_venue_with_approval),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let paper_venue_rec_disabled = TESTNET_VENUE_TOML.replace("enabled = true", "enabled = false");
+    assert!(matches!(
+        parse_local_run_file(&paper_venue_rec_disabled),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let paper_venue_bad_leverage =
+        TESTNET_VENUE_TOML.replace("default_leverage = 5", "default_leverage = 150");
+    assert!(matches!(
+        parse_local_run_file(&paper_venue_bad_leverage),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    // Live venue must reject missing approval, missing credential_ref, testnet env, or incomplete
+    // mandatory risk limits.
+    let live_no_approval =
+        LIVE_VENUE_TOML.replace("live_approval_ref = \"approval:live-2026-001\"\n", "");
+    assert!(matches!(
+        parse_local_run_file(&live_no_approval),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let live_missing_daily_loss = LIVE_VENUE_TOML.replace("max_daily_loss_usdt = \"100.00\"\n", "");
+    assert!(matches!(
+        parse_local_run_file(&live_missing_daily_loss),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    let live_testnet_env =
+        LIVE_VENUE_TOML.replace("environment = \"live\"", "environment = \"testnet\"");
+    assert!(matches!(
+        parse_local_run_file(&live_testnet_env),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+}

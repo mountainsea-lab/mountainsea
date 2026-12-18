@@ -6,9 +6,9 @@ use crate::secrets::{
     paper_secret_preflight, required_secret_requests,
 };
 use mountainsea_core::{
-    ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode, ExecutionSpec,
-    InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef, StrategyRef,
-    TradingProfile, Venue,
+    ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionSpec, InstrumentId,
+    MarketDataProfile, Product, RunId, RunKind, RunSpec, SecretRef, StrategyRef, TradingProfile,
+    Venue,
 };
 use std::sync::{Arc, Mutex};
 
@@ -49,13 +49,12 @@ fn paper_spec(profile: MarketDataProfile, credential_ref: Option<SecretRef>) -> 
             subscriptions: vec![DataSubscription::Quotes],
             credential_ref,
         }],
-        execution: ExecutionSpec {
-            id: ClientId("paper-exec".into()),
-            mode: ExecutionMode::Sandbox,
-            venue: Venue::Binance,
-            product: Product::UsdM,
-            account_binding: mountainsea_core::AccountBinding("paper:btc".into()),
-        },
+        execution: ExecutionSpec::sandbox(
+            ClientId("paper-exec".into()),
+            Venue::Binance,
+            Product::UsdM,
+            mountainsea_core::AccountBinding("paper:btc".into()),
+        ),
         risk_profile: "paper-default".into(),
         risk_limits: None,
     }
@@ -115,6 +114,7 @@ fn paper_authenticated_data_request_is_scoped_to_market_data_only() {
         SecretPurpose::MarketData {
             venue: Venue::Binance,
             product: Product::UsdM,
+            environment: DataEnvironment::Live,
         }
     );
     assert_eq!(requests[0].client_id, ClientId("market-data".into()));

@@ -357,7 +357,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             || command.spec.kind != RunKind::Trading
         {
             return Err(ControlError::Rejected(
-                "only Paper trading runs are permitted by control plane v1".into(),
+                "only Paper trading runs are permitted by submit_paper_run; Live execution requires explicit approval workflow".into(),
             ));
         }
         let spec_hash = canonical_spec_hash(&command.spec);
@@ -447,8 +447,33 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             }
         };
 
-        let command_id = allocate_command_id(&mut snapshot, "paper-start");
+        let command_id = allocate_command_id(
+            &mut snapshot,
+            match command.spec.execution.mode {
+                mountainsea_core::ExecutionMode::Sandbox => "paper-start",
+                mountainsea_core::ExecutionMode::Venue => "venue-start",
+            },
+        );
         let run_spec_wire = WorkerRunSpecV1::from_run_spec(&command.spec)?;
+        let worker_command = match command.spec.execution.mode {
+            mountainsea_core::ExecutionMode::Sandbox => WorkerCommandV1::StartPaperRun {
+                run_spec: run_spec_wire,
+                authorization_refs,
+            },
+            mountainsea_core::ExecutionMode::Venue => WorkerCommandV1::StartVenueRun {
+                run_spec: run_spec_wire,
+                execution_environment: command.spec.execution.environment.ok_or_else(|| {
+                    ControlError::Rejected("venue execution requires execution.environment".into())
+                })?,
+                authorization_refs,
+                live_approval_ref: command
+                    .spec
+                    .execution
+                    .live_approval_ref
+                    .as_ref()
+                    .map(|reference| reference.0.clone()),
+            },
+        };
         let envelope = WorkerCommandEnvelopeV1 {
             protocol_version: WORKER_PROTOCOL_VERSION_V1,
             command_id: command_id.clone(),
@@ -457,10 +482,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             generation,
             expires_at_unix_ms: now_ms.saturating_add(self.command_ttl_ms),
             spec_hash,
-            command: WorkerCommandV1::StartPaperRun {
-                run_spec: run_spec_wire,
-                authorization_refs,
-            },
+            command: worker_command,
         };
         // Enforce v1 worker wire contract before persisting to outbox.
         map_worker_command_envelope_v1(envelope.clone())?;
@@ -2669,7 +2691,9 @@ const fn worker_command_to_runtime_action(
         WorkerCommandV1::ResumeStrategy => Some(RuntimeControlAction::ResumeStrategy),
         WorkerCommandV1::CancelOpenOrders => Some(RuntimeControlAction::CancelOpenOrders),
         WorkerCommandV1::FlattenPositions => Some(RuntimeControlAction::FlattenPositions),
-        WorkerCommandV1::StartPaperRun { .. } | WorkerCommandV1::StopRun { .. } => None,
+        WorkerCommandV1::StartPaperRun { .. }
+        | WorkerCommandV1::StartVenueRun { .. }
+        | WorkerCommandV1::StopRun { .. } => None,
     }
 }
 
@@ -2721,8 +2745,8 @@ mod tests {
         AccountBinding, BacktestAccountType, BacktestBookType, BacktestDataFormat,
         BacktestDataSourceSpec, BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec,
         BacktestVenueSpec, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
-        ExecutionMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunSpec, SecretRef,
-        StrategyRef, Venue, empty_strategy_parameters,
+        ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunSpec, SecretRef, StrategyRef,
+        Venue, empty_strategy_parameters,
     };
 
     use super::*;
@@ -2752,13 +2776,12 @@ mod tests {
                 subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
                 credential_ref: None,
             }],
-            execution: ExecutionSpec {
-                id: ClientId("paper-exec".into()),
-                mode: ExecutionMode::Sandbox,
-                venue: Venue::Binance,
-                product: Product::UsdM,
-                account_binding: AccountBinding("paper:btc".into()),
-            },
+            execution: ExecutionSpec::sandbox(
+                ClientId("paper-exec".into()),
+                Venue::Binance,
+                Product::UsdM,
+                AccountBinding("paper:btc".into()),
+            ),
             risk_profile: "paper-conservative".into(),
             risk_limits: None,
         }
@@ -3191,6 +3214,7 @@ mod tests {
                     client_id: "binance-md".into(),
                     venue: "binance".into(),
                     product: "usd_m".into(),
+                    environment: None,
                     instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
                     subscriptions: vec!["quotes".into(), "trades".into()],
                     credential_reference_id: None,
@@ -3201,6 +3225,15 @@ mod tests {
                     venue: "binance".into(),
                     product: "usd_m".into(),
                     account_binding_id: "paper:btc".into(),
+                    environment: None,
+                    credential_reference_id: None,
+                    oms_mode: None,
+                    margin_mode: None,
+                    default_leverage: None,
+                    use_ws_trading: None,
+                    reconciliation: None,
+                    on_stop_policy: None,
+                    live_approval_reference_id: None,
                 },
                 risk_profile: "paper-default".into(),
                 risk_limits: None,

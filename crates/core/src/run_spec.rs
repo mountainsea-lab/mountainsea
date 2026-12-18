@@ -35,6 +35,29 @@ pub enum Product {
 #[serde(rename_all = "snake_case")]
 pub enum DataEnvironment {
     Live,
+    Testnet,
+    Demo,
+}
+
+impl DataEnvironment {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Testnet => "testnet",
+            Self::Demo => "demo",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "live" => Some(Self::Live),
+            "testnet" => Some(Self::Testnet),
+            "demo" => Some(Self::Demo),
+            _ => None,
+        }
+    }
 }
 
 /// Supported K-line / bar intervals aligned with Binance USD-M Futures klines (minute and above;
@@ -197,7 +220,198 @@ pub enum MarketDataProfile {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionMode {
     Sandbox,
+    Venue,
 }
+
+impl ExecutionMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::Venue => "venue",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "sandbox" => Some(Self::Sandbox),
+            "venue" => Some(Self::Venue),
+            _ => None,
+        }
+    }
+}
+
+/// Target venue execution environment for [`ExecutionMode::Venue`].
+///
+/// Kept explicit and distinct from [`TradingProfile`] so exchange simulated environments
+/// (`testnet` / `demo`) are never confused with local Sandbox or mainnet `live`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionEnvironment {
+    Testnet,
+    Demo,
+    Live,
+}
+
+impl ExecutionEnvironment {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Testnet => "testnet",
+            Self::Demo => "demo",
+            Self::Live => "live",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "testnet" => Some(Self::Testnet),
+            "demo" => Some(Self::Demo),
+            "live" => Some(Self::Live),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_simulated_venue(self) -> bool {
+        matches!(self, Self::Testnet | Self::Demo)
+    }
+
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    #[must_use]
+    pub const fn expected_data_environment(self) -> DataEnvironment {
+        match self {
+            Self::Testnet => DataEnvironment::Testnet,
+            Self::Demo => DataEnvironment::Demo,
+            Self::Live => DataEnvironment::Live,
+        }
+    }
+}
+
+/// Position/OMS mode configured for a venue futures account.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionOmsMode {
+    #[default]
+    Netting,
+    Hedging,
+}
+
+impl ExecutionOmsMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Netting => "netting",
+            Self::Hedging => "hedging",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "netting" => Some(Self::Netting),
+            "hedging" => Some(Self::Hedging),
+            _ => None,
+        }
+    }
+}
+
+/// Margin mode configured per futures symbol during venue client connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMarginMode {
+    Cross,
+    Isolated,
+}
+
+impl ExecutionMarginMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cross => "cross",
+            Self::Isolated => "isolated",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "cross" => Some(Self::Cross),
+            "isolated" => Some(Self::Isolated),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit shutdown action executed when stopping a venue-connected trading worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopExecutionPolicy {
+    KeepPositions,
+    #[default]
+    CancelOpenOrders,
+    CancelAndFlatten,
+}
+
+impl StopExecutionPolicy {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepPositions => "keep_positions",
+            Self::CancelOpenOrders => "cancel_open_orders",
+            Self::CancelAndFlatten => "cancel_and_flatten",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "keep_positions" => Some(Self::KeepPositions),
+            "cancel_open_orders" => Some(Self::CancelOpenOrders),
+            "cancel_and_flatten" => Some(Self::CancelAndFlatten),
+            _ => None,
+        }
+    }
+}
+
+const fn default_reconciliation_enabled() -> bool {
+    true
+}
+
+/// Startup reconciliation and periodic consistency-check settings for venue execution.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciliationSpec {
+    #[serde(default = "default_reconciliation_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_mins: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_check_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_check_interval_secs: Option<u64>,
+}
+
+impl Default for ReconciliationSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lookback_mins: Some(60),
+            open_check_interval_secs: Some(10),
+            position_check_interval_secs: Some(30),
+        }
+    }
+}
+
+/// Opaque reference to a control-plane Live approval record. Never contains secret material.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApprovalRef(pub String);
 
 /// Stable runtime registration name. It is not an account identifier or an instrument identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -229,6 +443,9 @@ pub struct DataClientSpec {
 }
 
 /// Execution intent is separate from market-data credentials and routing.
+///
+/// All venue-only optional fields skip serialization when `None` so existing `Sandbox` runs keep
+/// byte-identical canonical JSON and unchanged `spec_hash` digests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionSpec {
     pub id: ClientId,
@@ -236,6 +453,79 @@ pub struct ExecutionSpec {
     pub venue: Venue,
     pub product: Product,
     pub account_binding: AccountBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<ExecutionEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oms_mode: Option<ExecutionOmsMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mode: Option<ExecutionMarginMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_leverage: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_ws_trading: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciliation: Option<ReconciliationSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_stop_policy: Option<StopExecutionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_approval_ref: Option<ApprovalRef>,
+}
+
+impl ExecutionSpec {
+    /// Constructs a local Sandbox execution specification with all venue-only fields absent.
+    #[must_use]
+    pub const fn sandbox(
+        id: ClientId,
+        venue: Venue,
+        product: Product,
+        account_binding: AccountBinding,
+    ) -> Self {
+        Self {
+            id,
+            mode: ExecutionMode::Sandbox,
+            venue,
+            product,
+            account_binding,
+            environment: None,
+            credential_ref: None,
+            oms_mode: None,
+            margin_mode: None,
+            default_leverage: None,
+            use_ws_trading: None,
+            reconciliation: None,
+            on_stop_policy: None,
+            live_approval_ref: None,
+        }
+    }
+
+    /// Returns whether any venue-only configuration option is populated.
+    #[must_use]
+    pub const fn has_venue_only_fields(&self) -> bool {
+        self.environment.is_some()
+            || self.credential_ref.is_some()
+            || self.oms_mode.is_some()
+            || self.margin_mode.is_some()
+            || self.default_leverage.is_some()
+            || self.use_ws_trading.is_some()
+            || self.reconciliation.is_some()
+            || self.on_stop_policy.is_some()
+            || self.live_approval_ref.is_some()
+    }
+
+    /// Returns the effective `use_ws_trading` setting for Binance USD-M venue execution.
+    ///
+    /// Upstream `nautilus-binance` falls back to the Testnet WS API URL when `Demo` runs with
+    /// `use_ws_trading = true`, so `Demo` defaults to `false` (signed REST + Demo user stream WS)
+    /// unless explicitly overridden.
+    #[must_use]
+    pub const fn effective_use_ws_trading(&self) -> bool {
+        match self.use_ws_trading {
+            Some(explicit) => explicit,
+            None => !matches!(self.environment, Some(ExecutionEnvironment::Demo)),
+        }
+    }
 }
 
 /// Allowed trading direction policy enforced by the platform hard risk guard.

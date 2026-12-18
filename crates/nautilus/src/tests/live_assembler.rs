@@ -1,8 +1,8 @@
 use crate::{BuilderError, assemble_paper_node, build_paper_clients};
 use mountainsea_core::{
-    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionMode,
-    ExecutionSpec, InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, StrategyRef,
-    TradingProfile, Venue,
+    AccountBinding, ClientId, DataClientSpec, DataEnvironment, DataSubscription, ExecutionSpec,
+    InstrumentId, MarketDataProfile, Product, RunId, RunKind, RunSpec, StrategyRef, TradingProfile,
+    Venue,
 };
 
 fn paper_spec() -> RunSpec {
@@ -26,13 +26,12 @@ fn paper_spec() -> RunSpec {
             subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
             credential_ref: None,
         }],
-        execution: ExecutionSpec {
-            id: ClientId("binance-paper".into()),
-            mode: ExecutionMode::Sandbox,
-            venue: Venue::Binance,
-            product: Product::UsdM,
-            account_binding: AccountBinding("paper:btc".into()),
-        },
+        execution: ExecutionSpec::sandbox(
+            ClientId("binance-paper".into()),
+            Venue::Binance,
+            Product::UsdM,
+            AccountBinding("paper:btc".into()),
+        ),
         risk_profile: "paper-conservative".into(),
         risk_limits: None,
     }

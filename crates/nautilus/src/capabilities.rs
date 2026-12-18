@@ -7,7 +7,11 @@ pub enum Capability {
     SandboxExecution,
     BacktestEngine,
     ParquetCatalog,
-    /// Reserved for explicit reporting that the product does not expose this builder.
+    /// Reserved for Binance USD-M Testnet/Demo venue execution (`binance-usdm-exec` feature).
+    BinanceUsdmTestnetDemoExecution,
+    /// Reserved for Binance USD-M Mainnet Live execution (`binance-usdm-live-exec` feature).
+    BinanceUsdmLiveExecution,
+    /// Legacy umbrella marker kept for explicit reporting that live venue execution is not enabled.
     BinanceVenueExecution,
 }
 

@@ -37,8 +37,9 @@ pub use telemetry::{
     OrderEventInput, TELEMETRY_SCHEMA_VERSION_V1, TelemetryQuery, TelemetryStore,
 };
 pub use wire::{
-    API_SCHEMA_VERSION_V1, ApiDataClientInputV1, ApiPaperExecutionInputV1, ApiRunInputV1,
-    ApiStrategyRefV1, ApiSubmitRunRequestV1, RuntimeControlAction, ValidatedApiSubmission,
+    API_SCHEMA_VERSION_V1, ApiDataClientInputV1, ApiExecutionInputV1, ApiPaperExecutionInputV1,
+    ApiRunInputV1, ApiStrategyRefV1, ApiSubmitRunRequestV1, LiveApprovalRecordV1,
+    LiveApprovalValidationError, RuntimeControlAction, ValidatedApiSubmission,
     ValidatedWorkerAction, ValidatedWorkerCommand, WORKER_PROTOCOL_VERSION_V1,
     WORKER_SPEC_SCHEMA_VERSION_V1, WireMappingError, WorkerCommandEnvelopeV1, WorkerCommandV1,
     WorkerRunSpecV1, WorkerStopPolicyV1, map_api_submit_request_v1, map_worker_command_envelope_v1,

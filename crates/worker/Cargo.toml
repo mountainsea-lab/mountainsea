@@ -25,6 +25,8 @@ parquet-catalog = ["backtest-engine", "mountainsea-backtest/parquet-catalog"]
 mountainsea-core = { path = "../core" }
 mountainsea-control = { path = "../control", optional = true }
 mountainsea-backtest = { path = "../backtest", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 mountainsea-trading = { path = "../trading", default-features = false, optional = true }
 thiserror.workspace = true

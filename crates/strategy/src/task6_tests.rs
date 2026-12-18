@@ -11,13 +11,12 @@ fn run_spec(strategy: StrategyRef) -> RunSpec {
         strategy,
         strategy_parameters: mountainsea_core::empty_strategy_parameters(),
         data_clients: Vec::new(),
-        execution: mountainsea_core::ExecutionSpec {
-            id: mountainsea_core::ClientId("paper".into()),
-            mode: mountainsea_core::ExecutionMode::Sandbox,
-            venue: mountainsea_core::Venue::Binance,
-            product: mountainsea_core::Product::UsdM,
-            account_binding: mountainsea_core::AccountBinding("paper:btc".into()),
-        },
+        execution: mountainsea_core::ExecutionSpec::sandbox(
+            mountainsea_core::ClientId("paper".into()),
+            mountainsea_core::Venue::Binance,
+            mountainsea_core::Product::UsdM,
+            mountainsea_core::AccountBinding("paper:btc".into()),
+        ),
         risk_profile: "paper-conservative".into(),
         risk_limits: None,
     }

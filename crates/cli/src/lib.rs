@@ -8,7 +8,8 @@ use mountainsea_backtest::{
 };
 use mountainsea_control::ControlError;
 use mountainsea_core::{
-    BacktestDataFormat, DataEnvironment, ExecutionMode, MarketDataProfile, Product, RunSpec, Venue,
+    BacktestDataFormat, DataEnvironment, ExecutionEnvironment, ExecutionMode, MarketDataProfile,
+    Product, RunSpec, TradingProfile, Venue,
     config::{
         ConfigError, canonical_backtest_spec_hash, parse_backtest_run_file_safe,
         parse_local_run_file_safe, validate_static,
@@ -271,12 +272,6 @@ pub fn validate_text(text: &str) -> Result<ValidationReport, CliError> {
 }
 
 fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result<(), CliError> {
-    if !capabilities.contains(Capability::SandboxExecution) {
-        return Err(CliError::FeatureUnavailable {
-            capability: "Sandbox execution",
-            required_feature: "paper sandbox builder",
-        });
-    }
     for data in &spec.data_clients {
         if data.market_data_profile == MarketDataProfile::AuthenticatedStream {
             return Err(CliError::DomainValidation {
@@ -287,7 +282,10 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
         }
         if data.venue == Venue::Binance
             && data.product == Product::UsdM
-            && data.environment == DataEnvironment::Live
+            && matches!(
+                data.environment,
+                DataEnvironment::Live | DataEnvironment::Testnet | DataEnvironment::Demo
+            )
             && data.market_data_profile == MarketDataProfile::PublicStream
             && !capabilities.contains(Capability::BinanceUsdmPublicData)
         {
@@ -297,8 +295,34 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
             });
         }
     }
-    if spec.execution.mode != ExecutionMode::Sandbox {
-        return Err(CliError::UnsupportedConfiguration);
+    match spec.execution.mode {
+        ExecutionMode::Sandbox => {
+            if !capabilities.contains(Capability::SandboxExecution) {
+                return Err(CliError::FeatureUnavailable {
+                    capability: "Sandbox execution",
+                    required_feature: "paper sandbox builder",
+                });
+            }
+        }
+        ExecutionMode::Venue => match spec.execution.environment {
+            Some(ExecutionEnvironment::Testnet | ExecutionEnvironment::Demo) => {
+                if !capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution) {
+                    return Err(CliError::FeatureUnavailable {
+                        capability: "Binance USD-M Testnet/Demo execution",
+                        required_feature: "binance-usdm-exec",
+                    });
+                }
+            }
+            Some(ExecutionEnvironment::Live) => {
+                if !capabilities.contains(Capability::BinanceUsdmLiveExecution) {
+                    return Err(CliError::FeatureUnavailable {
+                        capability: "Binance USD-M Live execution",
+                        required_feature: "binance-usdm-live-exec",
+                    });
+                }
+            }
+            None => return Err(CliError::UnsupportedConfiguration),
+        },
     }
     Ok(())
 }
@@ -312,6 +336,8 @@ fn capability_labels(capabilities: &CapabilitySet) -> Vec<&'static str> {
             Capability::SandboxExecution => "sandbox-execution",
             Capability::BacktestEngine => "backtest-engine",
             Capability::ParquetCatalog => "parquet-catalog",
+            Capability::BinanceUsdmTestnetDemoExecution => "binance-usdm-testnet-demo-execution",
+            Capability::BinanceUsdmLiveExecution => "binance-usdm-live-execution",
             Capability::BinanceVenueExecution => "binance-venue-execution",
         })
         .collect()
@@ -319,9 +345,14 @@ fn capability_labels(capabilities: &CapabilitySet) -> Vec<&'static str> {
 
 fn report_for(spec: &RunSpec, capabilities: &CapabilitySet) -> ValidationReport {
     let capability_names = capability_labels(capabilities);
+    let profile = match spec.trading_profile {
+        TradingProfile::Paper => "paper",
+        TradingProfile::Live => "live",
+        TradingProfile::Backtest => "backtest",
+    };
     ValidationReport {
         run_id: spec.run_id.0.clone(),
-        profile: "paper",
+        profile,
         data_client_ids: spec
             .data_clients
             .iter()
