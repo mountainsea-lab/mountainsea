@@ -1,6 +1,6 @@
 # M4 开发任务规划：策略、数据与风控产品化
 
-> 状态：M4.1、M4.2、M4.3、M4.4 已完成并验证通过（M4.4 落地 opt-in `parquet-catalog` 特性、`BacktestNode` 流式分块回测、原生只读对接 `catalog_capture` 与 `cli catalog import/inspect`）；下一步待推进 M4.5。
+> 状态：M4 全阶段（M4.1 → M4.5）已完成并验证通过（M4.5 落地滑点/延迟/杠杆仿真参数、纯 Rust 完整绩效指标 `PerformanceMetricsV1`、零外链内联 `<svg>` 独立 HTML 报告、增强版 `diff_backtest_reports` 以及 `cli report-html` / `backtest-worker --html`）。
 > 创建日期：2026-12-17
 > 架构依据：[trading-platform-architecture.md](trading-platform-architecture.md)
 > 硬红线（全程不可破坏）：
@@ -171,25 +171,26 @@ flowchart LR
 
 **涉及包与改动点**：
 - `crates/core` & `crates/nautilus`
-  - 在 `BacktestVenueSpec` 新增可选仿真参数：`slippage_bps`（滑点）、`latency_ms`（撮合延迟）、`default_leverage`（初始杠杆），纳入 `spec_hash`；
-  - 从 Nautilus `BacktestEngine`/`Portfolio`/`Analyzer` 提取资金曲线点列（`equity_curve`）与按日收益序列。
-- `crates/backtest`
-  - 扩展 `BacktestReportV1`（向后兼容旧字段，通过 `#[serde(default)]` 追加 `metrics_version = 1` 的结构化 `PerformanceMetricsV1`）：
+  - 在 `BacktestVenueSpec` 新增可选仿真参数：`slippage_bps`（滑点，`0..=10000` bps）、`latency_ms`（撮合延迟，`0..=60000` ms）、`default_leverage`（初始杠杆，`(0, 125]`），缺省省略以保持 100% 向后兼容 `spec_hash`，显式配置时纳入规范化 `spec_hash`；
+  - `BacktestEngine` 接入确定性按 tick 对齐的 `BpsSlippageFillModel`、`StaticLatencyModel` 与 `default_leverage`；`BacktestNode`（`parquet-catalog`）接入 `OneTickSlippageFillModel`、`StaticLatencyModel` 与 `default_leverage`；
+  - 从 `MountainSeaRuntimeObserver` / `NautilusSharedStrategy`、`Portfolio::total_pnls` 与 `PortfolioAnalyzer::trade_pnl_records` 提取 mark-to-market 资金曲线点列（`equity_points`）与平仓回合盈亏（`closed_trade_pnls`）。
+- `crates/backtest`（零 Nautilus）
+  - 新增 `metrics.rs`：扩展 `BacktestReportV1`（向后兼容旧字段，通过 `#[serde(default)]` 追加 `slippage_bps` / `latency_ms` / `default_leverage` / `risk_denials` 与 `metrics_version = 1` 的结构化 `PerformanceMetricsV1`）：
     - 净收益、总收益率、年化收益率；
     - 最大回撤（金额与百分比）及最长回撤持续期；
     - Sharpe Ratio、Sortino Ratio；
-    - 总交易回合数、胜率、盈亏比（Profit Factor）、平均单笔盈亏、总手续费；
-    - `equity_curve`（时间-净值-回撤点列）与按日统计切片；
-  - 纯 Rust 实现零外部 CDN 依赖的 **自包含 HTML 报告渲染器**（内嵌 SVG 资金曲线/回撤折线图、核心指标卡片、参数与 Spec/Digest 溯源、逐笔成交表及模拟免责声明）；
-  - 升级 `diff_backtest_reports`：支持直接对比收益率、最大回撤、Sharpe、胜率与手续费差异。
+    - 总交易回合数、胜率、盈亏比（Profit Factor）、平均单笔盈亏、总毛盈利/毛亏损、总手续费；
+    - `equity_curve`（保峰谷降采样 `<= 1000` 点的时间-净值-回撤点列）与纯 Rust UTC `daily_stats` 按日统计切片；
+  - 新增 `html_report.rs`：纯 Rust 零外部 CDN 依赖的 **自包含 UTF-8 HTML5 报告渲染器**（内嵌 CSS、内联 `<svg>` 资金曲线与水下回撤折线图、核心 KPI 卡片、逐日切片表、Spec/Digest/仿真参数溯源、策略参数、逐笔成交表、XSS 转义与模拟免责声明）；
+  - 升级 `diff_backtest_reports`：新增 `performance_deltas` 结构化差值与 Markdown 表格对比（收益率、最大回撤、Sharpe/Sortino、胜率、盈亏比与手续费等）。
 - `crates/worker` & `crates/cli`
   - `mountainsea-backtest-worker run-backtest` 新增可选 `--html <report.html>`；`run-control-job` 自动在 `artifacts/<run_id>/gen-<n>/` 额外生成 `report.html`；
-  - `mountainsea-cli` 新增 `report-html <report.json> --out <report.html>` 命令。
+  - `mountainsea-cli` 新增离线命令 `report-html <report.json> --out <report.html>`（零引擎特性依赖）。
 
 **验收标准**：
-- [ ] 绩效指标确定性单测（手工构造确定性成交与权益曲线，精确验证总收益、最大回撤、胜率、盈亏比、Sharpe）；
-- [ ] HTML 报告单测：验证合法 UTF-8 HTML、包含 SVG 曲线与关键指标、无任何外部网络资源 URL（`http://`/`https://` 脚本或样式外链）；
-- [ ] 更新 [verify-mvp-linux.sh](file:///d:/opensource/mountainsea/mountainsea/deploy/scripts/verify-mvp-linux.sh) 与 [docs/README.md](file:///d:/opensource/mountainsea/mountainsea/docs/README.md)，全套离线验证与 `clippy -D warnings` 全部通过。
+- [x] 绩效指标确定性单测：`metrics::tests` 精确验证手工构造权益曲线与成交回合的总收益、年化收益、最大回撤金额/比例/持续期、胜率、盈亏比、Sharpe/Sortino 及 UTC 日期闰年转换；`mountainsea-nautilus` 单测 `simulation_slippage_latency_leverage_and_equity_extraction_work_deterministically` 验证滑点/延迟/杠杆生效与权益点提取；
+- [x] HTML 报告与对比单测：`mountainsea-backtest`、`mountainsea-cli` 与 `mountainsea-worker` 集成测试覆盖 `report-html`、`run-backtest --html` 及 `run-control-job` 自动产出 `report.html`，验证合法 UTF-8 HTML5、内联 `<svg>` 曲线、XSS 转义、关键指标与零外部 URL（无 `http://`/`https://`）及增强版 `performance_deltas` 对比；
+- [x] 已更新 [verify-mvp-linux.sh](file:///d:/opensource/mountainsea/mountainsea/deploy/scripts/verify-mvp-linux.sh)、[docs/README.md](file:///d:/opensource/mountainsea/mountainsea/docs/README.md) 与 [README.md](file:///d:/opensource/mountainsea/mountainsea/README.md)，全工作区离线测试、CSV vs Parquet 等价性测试、6 项依赖隔离门及 9 组严格 `clippy -D warnings` 全部零告警通过。
 
 ---
 
@@ -201,7 +202,7 @@ flowchart LR
 | **M4.2** | 原生 Nautilus 自定义策略模块（`strategies/`）+ 平台观测宿主底座 + 模板策略 | M4.1 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.3** | 平台级硬风控护栏 + `Pause`/`Resume`/`Cancel`/`Flatten` 运行期命令 | M4.2 | ✅ 已完成（本地离线 + 代理实网验证通过） |
 | **M4.4** | `parquet-catalog` 特性 + `BacktestNode` 分块回测 + `catalog_capture` 原生对接 + `cli catalog` | M4.1 | ✅ 已完成（离线等价性、兼容与隔离全通过） |
-| **M4.5** | 完整绩效指标 + 滑点/延迟参数 + 独立 SVG HTML 报告 + 增强 `diff-reports` | M4.2、M4.4 | ⏳ 待启动 |
+| **M4.5** | 完整绩效指标 + 滑点/延迟/杠杆参数 + 独立 SVG HTML 报告 + 增强 `diff-reports` | M4.2、M4.4 | ✅ 已完成（离线指标/SVG HTML/Worker/CLI/Parquet 等价与隔离全通过） |
 
 ---
 

@@ -85,5 +85,15 @@ STATE_DIR="${TMP_DIR}/control-state"
 ./target/debug/mountainsea-backtest-worker run-control-job --state-dir "${STATE_DIR}"
 ./target/debug/mountainsea-cli control status example-btc-backtest --state-dir "${STATE_DIR}"
 ./target/debug/mountainsea-cli control audit --run-id example-btc-backtest --state-dir "${STATE_DIR}"
+REPORT_JSON="${STATE_DIR}/artifacts/example-btc-backtest/gen-1/report.json"
+REPORT_HTML="${STATE_DIR}/artifacts/example-btc-backtest/gen-1/report.html"
+test -s "${REPORT_JSON}"
+test -s "${REPORT_HTML}"
+./target/debug/mountainsea-cli report-html "${REPORT_JSON}" --out "${TMP_DIR}/rendered.html"
+grep -q '<svg' "${TMP_DIR}/rendered.html"
+if grep -Eq 'https?://' "${TMP_DIR}/rendered.html"; then
+  echo "ERROR: rendered HTML report must not reference external URLs" >&2
+  exit 1
+fi
 
 echo "=== MVP_V1_LINUX_OFFLINE_VERIFICATION_OK ==="
