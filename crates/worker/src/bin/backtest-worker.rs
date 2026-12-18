@@ -11,6 +11,7 @@ enum Command {
         spec_path: PathBuf,
         report_path: Option<PathBuf>,
         fills_csv_path: Option<PathBuf>,
+        html_path: Option<PathBuf>,
     },
     RunControlJob {
         state_dir: PathBuf,
@@ -41,6 +42,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
             };
             let mut report_path = None;
             let mut fills_csv_path = None;
+            let mut html_path = None;
             while let Some(flag) = args.next() {
                 match flag.to_str() {
                     Some("--report") => {
@@ -61,6 +63,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                         };
                         fills_csv_path = Some(PathBuf::from(output));
                     }
+                    Some("--html") => {
+                        if html_path.is_some() {
+                            return Err("duplicate --html argument");
+                        }
+                        let Some(output) = args.next() else {
+                            return Err("missing path after --html");
+                        };
+                        html_path = Some(PathBuf::from(output));
+                    }
                     _ => return Err("unexpected argument"),
                 }
             }
@@ -68,6 +79,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
                 spec_path: PathBuf::from(path),
                 report_path,
                 fills_csv_path,
+                html_path,
             })
         }
         Some("run-control-job") => {
@@ -146,7 +158,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let command = parse_args(args).map_err(|_| {
-        "usage:\n  mountainsea-backtest-worker validate-backtest <backtest-spec.toml>\n  mountainsea-backtest-worker run-backtest <backtest-spec.toml> [--report <output.json>] [--fills-csv <fills.csv>]\n  mountainsea-backtest-worker run-control-job --state-dir <dir> [--run-id <id>] [--data-base-dir <dir>] [--artifact-dir <dir>]"
+        "usage:\n  mountainsea-backtest-worker validate-backtest <backtest-spec.toml>\n  mountainsea-backtest-worker run-backtest <backtest-spec.toml> [--report <output.json>] [--fills-csv <fills.csv>] [--html <report.html>]\n  mountainsea-backtest-worker run-control-job --state-dir <dir> [--run-id <id>] [--data-base-dir <dir>] [--artifact-dir <dir>]"
     })?;
     match command {
         Command::ValidateBacktest(path) => {
@@ -164,7 +176,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             spec_path,
             report_path,
             fills_csv_path,
-        } => run_backtest(spec_path, report_path, fills_csv_path),
+            html_path,
+        } => run_backtest(spec_path, report_path, fills_csv_path, html_path),
         Command::RunControlJob {
             state_dir,
             run_id,
@@ -179,6 +192,7 @@ fn run_backtest(
     spec_path: PathBuf,
     report_path: Option<PathBuf>,
     fills_csv_path: Option<PathBuf>,
+    html_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let report = mountainsea_backtest::execute_backtest_file(&spec_path)?;
     if let Some(output_path) = report_path {
@@ -188,6 +202,10 @@ fn run_backtest(
     if let Some(csv_path) = fills_csv_path {
         let csv = report.render_fills_csv();
         write_artifact(&csv_path, &csv)?;
+    }
+    if let Some(html_output) = html_path {
+        let html = report.render_html();
+        write_artifact(&html_output, &html)?;
     }
     println!(
         "backtest completed: run_id={} strategy={}@{} quotes={} bars={} orders={} fills={} spec_hash={} canonical_digest={}",
@@ -257,8 +275,10 @@ fn run_control_job(
         Ok(report) => {
             let report_path = output_dir.join("report.json");
             let fills_csv_path = output_dir.join("fills.csv");
+            let html_report_path = output_dir.join("report.html");
             write_artifact(&report_path, &report.to_pretty_json()?)?;
             write_artifact(&fills_csv_path, &report.render_fills_csv())?;
+            write_artifact(&html_report_path, &report.render_html())?;
 
             let record = control.record_backtest_outcome(BacktestOutcomeProjection {
                 run_id: claimed.run_id.clone(),
@@ -318,6 +338,7 @@ fn run_backtest(
     _spec_path: PathBuf,
     _report_path: Option<PathBuf>,
     _fills_csv_path: Option<PathBuf>,
+    _html_path: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     Err(
         "backtest-engine feature is not compiled; rebuild mountainsea-worker with --features backtest-engine"
@@ -359,6 +380,7 @@ mod tests {
                 spec_path: PathBuf::from("bt.toml"),
                 report_path: None,
                 fills_csv_path: None,
+                html_path: None,
             })
         );
         assert_eq!(
@@ -368,12 +390,15 @@ mod tests {
                 "--report",
                 "out.json",
                 "--fills-csv",
-                "fills.csv"
+                "fills.csv",
+                "--html",
+                "report.html"
             ])),
             Ok(Command::RunBacktest {
                 spec_path: PathBuf::from("bt.toml"),
                 report_path: Some(PathBuf::from("out.json")),
                 fills_csv_path: Some(PathBuf::from("fills.csv")),
+                html_path: Some(PathBuf::from("report.html")),
             })
         );
         assert_eq!(
@@ -404,6 +429,7 @@ mod tests {
         assert!(parse_args(args(&["validate-backtest", "bt.toml", "--report", "x"])).is_err());
         assert!(parse_args(args(&["run-backtest", "bt.toml", "--report"])).is_err());
         assert!(parse_args(args(&["run-backtest", "bt.toml", "--fills-csv"])).is_err());
+        assert!(parse_args(args(&["run-backtest", "bt.toml", "--html"])).is_err());
         assert!(parse_args(args(&["run-backtest"])).is_err());
         assert!(parse_args(args(&["run-control-job"])).is_err());
         assert!(parse_args(args(&["run-control-job", "--state-dir"])).is_err());

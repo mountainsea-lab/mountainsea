@@ -86,7 +86,7 @@ pub enum CliError {
     #[error("control plane error: {0}")]
     Control(#[from] ControlError),
     #[error(
-        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|diff-reports|catalog|control> ..."
+        "invalid command; usage: mountainsea-cli <validate|validate-backtest|report-summary|report-html|diff-reports|catalog|control> ..."
     )]
     InvalidArguments,
 }
@@ -187,6 +187,27 @@ pub fn render_report_summary_file(path: &Path) -> Result<String, CliError> {
         reason: "failed to parse BacktestReportV1 JSON".into(),
     })?;
     Ok(report.render_markdown_summary())
+}
+
+/// Reads a versioned [`BacktestReportV1`] JSON artifact and writes a standalone, zero-CDN UTF-8
+/// HTML5 report with inline SVG equity & drawdown charts to `out_path`.
+pub fn render_report_html_file(report_path: &Path, out_path: &Path) -> Result<usize, CliError> {
+    let text = read_bounded_utf8_file(report_path, MAX_REPORT_BYTES)?;
+    let report = BacktestReportV1::from_json(&text).map_err(|_| CliError::InvalidReport {
+        reason: "failed to parse BacktestReportV1 JSON".into(),
+    })?;
+    let html = report.render_html();
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| CliError::ConfigRead {
+            kind: classify_io_error(&error),
+        })?;
+    }
+    fs::write(out_path, &html).map_err(|error| CliError::ConfigRead {
+        kind: classify_io_error(&error),
+    })?;
+    Ok(html.len())
 }
 
 /// Compares two versioned [`BacktestReportV1`] JSON artifacts offline and returns both the

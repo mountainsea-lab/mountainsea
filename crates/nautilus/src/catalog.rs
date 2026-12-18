@@ -24,8 +24,12 @@ use nautilus_backtest::{
     config::{BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig},
     node::BacktestNode,
 };
-use nautilus_core::{UnixNanos, datetime::iso8601_to_unix_nanos};
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_core::{DurationNanos, UnixNanos, datetime::iso8601_to_unix_nanos};
+use nautilus_execution::models::{
+    fee::{FeeModelAny, MakerTakerFeeModel},
+    fill::{FillModelAny, OneTickSlippageFillModel},
+    latency::{LatencyModelAny, StaticLatencyModel},
+};
 use nautilus_model::{
     data::NautilusDataType,
     enums::{AccountType, BookType, OmsType},
@@ -554,6 +558,44 @@ fn build_node_venue_config(
         }
     })? / ten_thousand;
 
+    let default_leverage = match spec.venue.default_leverage.as_deref() {
+        Some(raw) => {
+            Decimal::from_str(raw).map_err(|_| BacktestEngineError::InvalidVenueConfig {
+                field: "venue.default_leverage",
+            })?
+        }
+        None => Decimal::ONE,
+    };
+    let slippage_bps = match spec.venue.slippage_bps.as_deref() {
+        Some(raw) => {
+            raw.trim()
+                .parse::<f64>()
+                .map_err(|_| BacktestEngineError::InvalidVenueConfig {
+                    field: "venue.slippage_bps",
+                })?
+        }
+        None => 0.0,
+    };
+    let fill_model = if slippage_bps > 0.0 {
+        let model = OneTickSlippageFillModel::new(1.0, 1.0, Some(0)).map_err(|_| {
+            BacktestEngineError::InvalidVenueConfig {
+                field: "venue.slippage_bps",
+            }
+        })?;
+        Some(FillModelAny::OneTickSlippage(model))
+    } else {
+        None
+    };
+    let latency_model = spec.venue.latency_ms.filter(|&ms| ms > 0).map(|ms| {
+        let base_ns = DurationNanos::new(ms.saturating_mul(1_000_000));
+        LatencyModelAny::Static(StaticLatencyModel::new(
+            base_ns,
+            DurationNanos::default(),
+            DurationNanos::default(),
+            DurationNanos::default(),
+        ))
+    });
+
     BacktestVenueConfig::builder()
         .name(venue_name)
         .oms_type(oms_type)
@@ -564,10 +606,12 @@ fn build_node_venue_config(
             spec.venue.starting_balance, spec.venue.base_currency
         )])
         .base_currency(currency)
-        .default_leverage(Decimal::ONE)
+        .default_leverage(default_leverage)
+        .maybe_fill_model(fill_model)
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(
             maker_rate, taker_rate,
         )))
+        .maybe_latency_model(latency_model)
         .build()
         .map_err(|_| BacktestEngineError::InvalidVenueConfig { field: "venue" })
 }
@@ -906,6 +950,9 @@ mod tests {
                 base_currency: "USDT".into(),
                 maker_fee_bps: "2".into(),
                 taker_fee_bps: "5".into(),
+                slippage_bps: None,
+                latency_ms: None,
+                default_leverage: None,
             },
             instrument: btc_instrument_spec(),
             data: BacktestDataSourceSpec {

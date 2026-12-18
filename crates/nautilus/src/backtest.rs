@@ -28,13 +28,19 @@ use nautilus_backtest::{
     engine::BacktestEngine,
 };
 use nautilus_common::{actor::DataActorNative, component::Component};
-use nautilus_core::UnixNanos;
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_core::{DurationNanos, UnixNanos};
+use nautilus_execution::models::{
+    fee::{FeeModelAny, MakerTakerFeeModel},
+    fill::{FillModel, FillModelHandle},
+    latency::{LatencyModelAny, StaticLatencyModel},
+};
 use nautilus_model::{
-    data::{Bar, BarType, Data, QuoteTick},
-    enums::{AccountType, BookType, OmsType},
+    data::{Bar, BarType, Data, QuoteTick, order::BookOrder},
+    enums::{AccountType, BookType, OmsType, OrderSide as NautilusOrderSide},
     identifiers::{InstrumentId, StrategyId, Symbol, TraderId, Venue},
-    instruments::{CryptoPerpetual, InstrumentAny},
+    instruments::{CryptoPerpetual, Instrument, InstrumentAny},
+    orderbook::OrderBook,
+    orders::OrderAny,
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
@@ -45,7 +51,10 @@ use crate::{
     builders::to_nautilus_bar_type,
     observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID},
     risk_guard::{PlatformRiskLimits, SharedRiskGuard},
-    shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics},
+    shared_strategy::{
+        NautilusSharedStrategy, RecordedEquityPoint, RecordedFill, RecordedTradePnl,
+        SharedStrategyMetrics,
+    },
 };
 
 const MAX_DATA_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -92,6 +101,8 @@ pub struct BacktestExecutionOutput {
     pub risk_denials: u64,
     pub filled_sides: Vec<DomainOrderSide>,
     pub fills: Vec<RecordedFill>,
+    pub equity_points: Vec<RecordedEquityPoint>,
+    pub closed_trade_pnls: Vec<RecordedTradePnl>,
     pub summary: BTreeMap<String, String>,
     pub stats_pnls: BTreeMap<String, BTreeMap<String, f64>>,
     pub stats_returns: BTreeMap<String, f64>,
@@ -596,6 +607,8 @@ pub(crate) fn attach_backtest_strategy(
     };
 
     let metrics = Arc::new(SharedStrategyMetrics::default());
+    let starting_balance_f64 = spec.venue.starting_balance.parse::<f64>().unwrap_or(0.0);
+    let base_currency_code = spec.venue.base_currency.clone();
     let risk_limits =
         PlatformRiskLimits::from_profile(&spec.risk_profile, spec.risk_limits.as_ref())
             .map_err(BacktestEngineError::InvalidSpec)?;
@@ -621,7 +634,8 @@ pub(crate) fn attach_backtest_strategy(
             None,
             Arc::clone(&metrics),
         )
-        .with_risk_guard(risk_guard.clone());
+        .with_risk_guard(risk_guard.clone())
+        .with_equity_tracking(starting_balance_f64, base_currency_code);
         engine
             .add_strategy(observer)
             .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
@@ -656,7 +670,8 @@ pub(crate) fn attach_backtest_strategy(
             signal_strategy,
             Arc::clone(&metrics),
         )
-        .with_risk_guard(risk_guard.clone());
+        .with_risk_guard(risk_guard.clone())
+        .with_equity_tracking(starting_balance_f64, base_currency_code);
         engine
             .add_strategy(strategy)
             .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
@@ -692,6 +707,59 @@ pub(crate) fn extract_backtest_output(
     let stats_returns: BTreeMap<String, f64> = result.stats_returns.into_iter().collect();
     let stats_general: BTreeMap<String, f64> = result.stats_general.into_iter().collect();
 
+    let base_currency = Currency::from_str(&spec.venue.base_currency).ok();
+    let closed_trade_pnls: Vec<RecordedTradePnl> = engine
+        .kernel()
+        .portfolio
+        .borrow()
+        .try_analyzer()
+        .ok()
+        .and_then(|analyzer| analyzer.trade_pnl_records(base_currency.as_ref()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pos_id, ts_event, pnl)| RecordedTradePnl {
+            position_id: pos_id.to_string(),
+            ts_event_ns: ts_event.as_u64(),
+            realized_pnl: pnl,
+        })
+        .collect();
+
+    let mut equity_points = metrics.equity_points();
+    let starting_balance_f64 = spec.venue.starting_balance.parse::<f64>().unwrap_or(0.0);
+    let venue_id = match spec.venue.venue {
+        DomainVenue::Binance => Venue::from("BINANCE"),
+    };
+    let final_total_pnl = engine
+        .kernel()
+        .portfolio
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut pf| pf.total_pnls(&venue_id, None, None))
+        .and_then(|pnls| {
+            pnls.into_iter()
+                .find(|(c, _)| c.code.as_str() == spec.venue.base_currency)
+                .map(|(_, money)| money.as_f64())
+        })
+        .unwrap_or(0.0);
+    let final_equity = starting_balance_f64 + final_total_pnl;
+    if let Some(end_ts) = result
+        .backtest_end
+        .map(|ts| ts.as_u64())
+        .or_else(|| equity_points.last().map(|p| p.ts_ns))
+        && final_equity.is_finite()
+    {
+        if let Some(last) = equity_points.last_mut()
+            && last.ts_ns == end_ts
+        {
+            last.equity = final_equity;
+        } else {
+            equity_points.push(RecordedEquityPoint {
+                ts_ns: end_ts,
+                equity: final_equity,
+            });
+        }
+    }
+
     Ok(BacktestExecutionOutput {
         run_id: spec.run_id.0.clone(),
         spec_hash,
@@ -712,6 +780,8 @@ pub(crate) fn extract_backtest_output(
         risk_denials: risk_guard.snapshot().denials_count,
         filled_sides: metrics.filled_sides(),
         fills: metrics.fills(),
+        equity_points,
+        closed_trade_pnls,
         summary,
         stats_pnls,
         stats_returns,
@@ -762,6 +832,47 @@ fn build_venue_config(spec: &BacktestRunSpec) -> Result<SimulatedVenueConfig, Ba
         }
     })? / ten_thousand;
 
+    let default_leverage = match spec.venue.default_leverage.as_deref() {
+        Some(raw) => {
+            Decimal::from_str(raw).map_err(|_| BacktestEngineError::InvalidVenueConfig {
+                field: "venue.default_leverage",
+            })?
+        }
+        None => Decimal::ONE,
+    };
+    let slippage_bps = match spec.venue.slippage_bps.as_deref() {
+        Some(raw) => {
+            let parsed =
+                raw.trim()
+                    .parse::<f64>()
+                    .map_err(|_| BacktestEngineError::InvalidVenueConfig {
+                        field: "venue.slippage_bps",
+                    })?;
+            if parsed < 0.0 || !parsed.is_finite() {
+                return Err(BacktestEngineError::InvalidVenueConfig {
+                    field: "venue.slippage_bps",
+                });
+            }
+            parsed
+        }
+        None => 0.0,
+    };
+    let fill_model = if slippage_bps > 0.0 {
+        FillModelHandle::new(BpsSlippageFillModel::new(slippage_bps))
+    } else {
+        FillModelHandle::default()
+    };
+    let latency_model = spec.venue.latency_ms.filter(|&ms| ms > 0).map(|ms| {
+        let base_ns = DurationNanos::new(ms.saturating_mul(1_000_000));
+        LatencyModelAny::Static(StaticLatencyModel::new(
+            base_ns,
+            DurationNanos::default(),
+            DurationNanos::default(),
+            DurationNanos::default(),
+        ))
+        .into()
+    });
+
     SimulatedVenueConfig::builder()
         .venue(venue)
         .oms_type(oms_type)
@@ -769,10 +880,80 @@ fn build_venue_config(spec: &BacktestRunSpec) -> Result<SimulatedVenueConfig, Ba
         .book_type(book_type)
         .starting_balances(vec![starting_balance])
         .base_currency(currency)
-        .default_leverage(Decimal::ONE)
+        .default_leverage(default_leverage)
+        .fill_model(fill_model)
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(maker_rate, taker_rate)).into())
+        .maybe_latency_model(latency_model)
         .build()
         .map_err(|_| BacktestEngineError::InvalidVenueConfig { field: "venue" })
+}
+
+/// Deterministic adverse basis-point slippage fill model (zero RNG, tick-aligned).
+#[derive(Clone, Copy, Debug)]
+struct BpsSlippageFillModel {
+    slippage_bps: f64,
+}
+
+impl BpsSlippageFillModel {
+    const fn new(slippage_bps: f64) -> Self {
+        Self { slippage_bps }
+    }
+}
+
+impl FillModel for BpsSlippageFillModel {
+    fn is_limit_filled(&mut self) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn is_slipped(&mut self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn get_orderbook_for_fill_simulation(
+        &mut self,
+        instrument: &InstrumentAny,
+        _order: &OrderAny,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
+    ) -> anyhow::Result<Option<OrderBook>> {
+        let (Some(best_bid), Some(best_ask)) = (best_bid, best_ask) else {
+            return Ok(None);
+        };
+        let tick = instrument.price_increment().as_f64();
+        if tick <= 0.0 || !tick.is_finite() {
+            return Ok(None);
+        }
+        let prec = instrument.price_precision();
+        let size_prec = instrument.size_precision();
+        let unlimited = Quantity::from_mantissa_exponent(10_000_000_000, 0, size_prec);
+
+        let bid_shift_ticks = ((best_bid.as_f64() * self.slippage_bps / 10_000.0).max(tick) / tick)
+            .ceil()
+            .max(1.0);
+        let ask_shift_ticks = ((best_ask.as_f64() * self.slippage_bps / 10_000.0).max(tick) / tick)
+            .ceil()
+            .max(1.0);
+
+        let slipped_bid_val = (best_bid.as_f64() - bid_shift_ticks * tick).max(tick);
+        let slipped_ask_val = best_ask.as_f64() + ask_shift_ticks * tick;
+        let slipped_bid = Price::new(slipped_bid_val, prec);
+        let slipped_ask = Price::new(slipped_ask_val, prec);
+
+        let mut book = OrderBook::new(instrument.id(), BookType::L2_MBP);
+        book.add(
+            BookOrder::new(NautilusOrderSide::Buy, slipped_bid, unlimited, 1),
+            0,
+            0,
+            UnixNanos::default(),
+        );
+        book.add(
+            BookOrder::new(NautilusOrderSide::Sell, slipped_ask, unlimited, 2),
+            0,
+            0,
+            UnixNanos::default(),
+        );
+        Ok(Some(book))
+    }
 }
 
 fn resolve_dataset_path(spec_path: &str, base_dir: &Path) -> PathBuf {
@@ -818,6 +999,9 @@ mod tests {
                 base_currency: "USDT".into(),
                 maker_fee_bps: "2".into(),
                 taker_fee_bps: "5".into(),
+                slippage_bps: None,
+                latency_ms: None,
+                default_leverage: None,
             },
             instrument: BacktestInstrumentSpec {
                 id: mountainsea_core::InstrumentId("BTCUSDT-PERP.BINANCE".into()),
@@ -1155,5 +1339,46 @@ mod tests {
             run_backtest_with_quotes(&quote_spec, synthetic_quotes(id)),
             Err(BacktestEngineError::InvalidStrategy(_))
         ));
+    }
+
+    #[test]
+    fn simulation_slippage_latency_leverage_and_equity_extraction_work_deterministically() {
+        let id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let quotes = synthetic_quotes(id);
+
+        let base_spec = sample_spec();
+        let base_out = run_backtest_with_quotes(&base_spec, quotes.clone()).unwrap();
+        assert!(!base_out.equity_points.is_empty());
+        assert_eq!(base_out.fills_observed, 2);
+
+        // 1. Adverse slippage worsens Buy fill price (higher) and Sell fill price (lower).
+        let mut slipped_spec = sample_spec();
+        slipped_spec.venue.slippage_bps = Some("10".into());
+        let slipped_out = run_backtest_with_quotes(&slipped_spec, quotes.clone()).unwrap();
+        assert_eq!(slipped_out.fills_observed, 2);
+        let base_buy: f64 = base_out.fills[0].price.parse().unwrap();
+        let slipped_buy: f64 = slipped_out.fills[0].price.parse().unwrap();
+        let base_sell: f64 = base_out.fills[1].price.parse().unwrap();
+        let slipped_sell: f64 = slipped_out.fills[1].price.parse().unwrap();
+        assert!(
+            slipped_buy > base_buy,
+            "expected slipped buy {slipped_buy} > base buy {base_buy}"
+        );
+        assert!(
+            slipped_sell < base_sell,
+            "expected slipped sell {slipped_sell} < base sell {base_sell}"
+        );
+
+        // 2. Static latency delays fill timestamps deterministically.
+        let mut delayed_spec = sample_spec();
+        delayed_spec.venue.latency_ms = Some(500);
+        delayed_spec.venue.default_leverage = Some("5".into());
+        let delayed_out = run_backtest_with_quotes(&delayed_spec, quotes).unwrap();
+        assert_eq!(delayed_out.fills_observed, 2);
+        assert!(
+            delayed_out.fills[0].ts_event_ns >= base_out.fills[0].ts_event_ns + 500_000_000,
+            "expected delayed fill timestamp >= base + 500ms"
+        );
+        assert!(!delayed_out.equity_points.is_empty());
     }
 }

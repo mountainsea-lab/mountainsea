@@ -74,6 +74,7 @@ fn backtest_worker_binary_validates_and_runs_example_with_report_output() {
     let dir = tempfile::tempdir().unwrap();
     let report_path = dir.path().join("worker-report.json");
     let fills_csv_path = dir.path().join("worker-fills.csv");
+    let html_path = dir.path().join("worker-report.html");
     let run = Command::new(bin)
         .arg("run-backtest")
         .arg(&spec_path)
@@ -81,6 +82,8 @@ fn backtest_worker_binary_validates_and_runs_example_with_report_output() {
         .arg(&report_path)
         .arg("--fills-csv")
         .arg(&fills_csv_path)
+        .arg("--html")
+        .arg(&html_path)
         .output()
         .unwrap();
     assert!(
@@ -97,6 +100,19 @@ fn backtest_worker_binary_validates_and_runs_example_with_report_output() {
     assert_eq!(report.run_id, "example-btc-backtest");
     assert!(report.fills_observed >= 2);
     assert_eq!(report.fills.len(), report.fills_observed);
+    let perf = report
+        .performance
+        .as_ref()
+        .expect("performance metrics present");
+    assert!(!perf.equity_curve.is_empty());
+    assert!(perf.total_commission > 0.0);
+
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("<svg class=\"chart-svg\""));
+    assert!(html.contains("example-btc-backtest"));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
 
     let csv = std::fs::read_to_string(&fills_csv_path).unwrap();
     assert!(
@@ -154,8 +170,14 @@ fn backtest_worker_run_control_job_claims_executes_writes_artifacts_and_projects
     assert!(outcome.fills_observed >= 2);
     let report_path = PathBuf::from(outcome.report_path.unwrap());
     let fills_csv_path = PathBuf::from(outcome.fills_csv_path.unwrap());
+    let html_report_path = report_path.parent().unwrap().join("report.html");
     assert!(report_path.exists());
     assert!(fills_csv_path.exists());
+    assert!(html_report_path.exists());
+    let html = std::fs::read_to_string(&html_report_path).unwrap();
+    assert!(html.contains("<svg class=\"chart-svg\""));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
     let decoded =
         BacktestReportV1::from_json(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(

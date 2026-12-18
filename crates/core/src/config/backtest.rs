@@ -12,6 +12,9 @@ use crate::{
 };
 
 const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
+const MAX_SIMULATION_SLIPPAGE_BPS: f64 = 10_000.0;
+const MAX_SIMULATION_LATENCY_MS: u64 = 60_000;
+const MAX_SIMULATION_LEVERAGE: f64 = 125.0;
 
 use super::{ConfigError, input::validate_risk_limits, migration::canonicalize_json_value};
 
@@ -57,6 +60,9 @@ pub struct BacktestVenueFileV1 {
     pub maker_fee_bps: String,
     #[serde(default = "default_zero_fee")]
     pub taker_fee_bps: String,
+    pub slippage_bps: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub default_leverage: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +248,9 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
             base_currency: input.venue.base_currency,
             maker_fee_bps: input.venue.maker_fee_bps,
             taker_fee_bps: input.venue.taker_fee_bps,
+            slippage_bps: input.venue.slippage_bps,
+            latency_ms: input.venue.latency_ms,
+            default_leverage: input.venue.default_leverage,
         },
         instrument: BacktestInstrumentSpec {
             id: InstrumentId(input.instrument.id),
@@ -315,6 +324,32 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
     require_currency_code(&spec.venue.base_currency, "venue.base_currency")?;
     validate_signed_decimal(&spec.venue.maker_fee_bps, "venue.maker_fee_bps")?;
     validate_non_negative_decimal(&spec.venue.taker_fee_bps, "venue.taker_fee_bps")?;
+    if let Some(ref slippage_bps) = spec.venue.slippage_bps {
+        let parsed = parse_finite_decimal(slippage_bps, "venue.slippage_bps")?;
+        if !(0.0..=MAX_SIMULATION_SLIPPAGE_BPS).contains(&parsed) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue.slippage_bps".to_owned(),
+                reason: format!("slippage_bps must be in range 0..={MAX_SIMULATION_SLIPPAGE_BPS}"),
+            });
+        }
+    }
+    if let Some(latency_ms) = spec.venue.latency_ms
+        && latency_ms > MAX_SIMULATION_LATENCY_MS
+    {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "venue.latency_ms".to_owned(),
+            reason: format!("latency_ms must be <= {MAX_SIMULATION_LATENCY_MS}"),
+        });
+    }
+    if let Some(ref default_leverage) = spec.venue.default_leverage {
+        let parsed = parse_finite_decimal(default_leverage, "venue.default_leverage")?;
+        if parsed <= 0.0 || parsed > MAX_SIMULATION_LEVERAGE {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue.default_leverage".to_owned(),
+                reason: format!("default_leverage must be in range (0, {MAX_SIMULATION_LEVERAGE}]"),
+            });
+        }
+    }
 
     require_non_empty(&spec.instrument.id.0, "instrument.id")?;
     if !spec.instrument.id.0.ends_with(".BINANCE") {
@@ -820,5 +855,44 @@ profile = "backtest-default"
             "",
         );
         assert!(parse_backtest_run_file_safe(&missing_types).is_err());
+    }
+
+    #[test]
+    fn parses_simulation_slippage_latency_and_leverage_and_affects_spec_hash() {
+        let base = parse_backtest_run_file_safe(BACKTEST_TOML).unwrap();
+        assert_eq!(base.venue.slippage_bps, None);
+        assert_eq!(base.venue.latency_ms, None);
+        assert_eq!(base.venue.default_leverage, None);
+
+        let with_sim = BACKTEST_TOML.replace(
+            "taker_fee_bps = \"5\"",
+            "taker_fee_bps = \"5\"\nslippage_bps = \"3.5\"\nlatency_ms = 50\ndefault_leverage = \"5\"",
+        );
+        let sim = parse_backtest_run_file_safe(&with_sim).unwrap();
+        assert_eq!(sim.venue.slippage_bps.as_deref(), Some("3.5"));
+        assert_eq!(sim.venue.latency_ms, Some(50));
+        assert_eq!(sim.venue.default_leverage.as_deref(), Some("5"));
+        assert_ne!(
+            canonical_backtest_spec_hash(&base),
+            canonical_backtest_spec_hash(&sim)
+        );
+
+        let neg_slip = BACKTEST_TOML.replace(
+            "taker_fee_bps = \"5\"",
+            "taker_fee_bps = \"5\"\nslippage_bps = \"-1\"",
+        );
+        assert!(parse_backtest_run_file_safe(&neg_slip).is_err());
+
+        let bad_lev = BACKTEST_TOML.replace(
+            "taker_fee_bps = \"5\"",
+            "taker_fee_bps = \"5\"\ndefault_leverage = \"0\"",
+        );
+        assert!(parse_backtest_run_file_safe(&bad_lev).is_err());
+
+        let huge_lat = BACKTEST_TOML.replace(
+            "taker_fee_bps = \"5\"",
+            "taker_fee_bps = \"5\"\nlatency_ms = 999999",
+        );
+        assert!(parse_backtest_run_file_safe(&huge_lat).is_err());
     }
 }

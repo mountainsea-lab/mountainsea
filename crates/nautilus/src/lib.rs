@@ -79,7 +79,10 @@ pub use runtime::{
     StopPollCallback, TelemetryCallback, run_paper_node, run_paper_node_with_hooks,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
-pub use shared_strategy::{NautilusSharedStrategy, RecordedFill, SharedStrategyMetrics};
+pub use shared_strategy::{
+    NautilusSharedStrategy, RecordedEquityPoint, RecordedFill, RecordedTradePnl,
+    SharedStrategyMetrics,
+};
 #[cfg(feature = "paper-live-node")]
 pub use telemetry::{
     PaperAccountSnapshot, PaperFillEvent, PaperOrderEvent, PaperPositionSnapshot,

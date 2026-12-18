@@ -73,6 +73,21 @@ pub struct RecordedFill {
     pub ts_event_ns: u64,
 }
 
+/// Deterministic mark-to-market account equity point captured during backtest execution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordedEquityPoint {
+    pub ts_ns: u64,
+    pub equity: f64,
+}
+
+/// Deterministic closed-position realized PnL record extracted from Nautilus `PortfolioAnalyzer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedTradePnl {
+    pub position_id: String,
+    pub ts_event_ns: u64,
+    pub realized_pnl: f64,
+}
+
 /// Thread-safe observation counters shared with callers/tests without mutating Nautilus state.
 #[derive(Debug, Default)]
 pub struct SharedStrategyMetrics {
@@ -82,6 +97,7 @@ pub struct SharedStrategyMetrics {
     fills_observed: AtomicUsize,
     filled_sides: Mutex<Vec<DomainOrderSide>>,
     fills: Mutex<Vec<RecordedFill>>,
+    equity_points: Mutex<Vec<RecordedEquityPoint>>,
 }
 
 impl SharedStrategyMetrics {
@@ -119,6 +135,29 @@ impl SharedStrategyMetrics {
             .lock()
             .map(|fills| fills.clone())
             .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn equity_points(&self) -> Vec<RecordedEquityPoint> {
+        self.equity_points
+            .lock()
+            .map(|points| points.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_equity_point(&self, ts_ns: u64, equity: f64) {
+        if !equity.is_finite() {
+            return;
+        }
+        if let Ok(mut points) = self.equity_points.lock() {
+            if let Some(last) = points.last_mut()
+                && last.ts_ns == ts_ns
+            {
+                last.equity = equity;
+                return;
+            }
+            points.push(RecordedEquityPoint { ts_ns, equity });
+        }
     }
 
     pub(crate) fn record_quote(&self) {
@@ -161,6 +200,7 @@ pub struct NautilusSharedStrategy {
     #[cfg(feature = "paper-live-node")]
     telemetry: Option<PaperTelemetrySink>,
     risk_guard: Option<SharedRiskGuard>,
+    equity_tracking: Option<(f64, String)>,
     #[cfg(feature = "paper-live-node")]
     runtime_control: Option<RuntimeControlHandle>,
     #[cfg(feature = "paper-live-node")]
@@ -209,6 +249,7 @@ impl NautilusSharedStrategy {
             #[cfg(feature = "paper-live-node")]
             telemetry: None,
             risk_guard: None,
+            equity_tracking: None,
             #[cfg(feature = "paper-live-node")]
             runtime_control: None,
             #[cfg(feature = "paper-live-node")]
@@ -219,6 +260,12 @@ impl NautilusSharedStrategy {
     #[must_use]
     pub fn with_risk_guard(mut self, risk_guard: SharedRiskGuard) -> Self {
         self.risk_guard = Some(risk_guard);
+        self
+    }
+
+    #[must_use]
+    pub fn with_equity_tracking(mut self, starting_balance: f64, base_currency: String) -> Self {
+        self.equity_tracking = Some((starting_balance, base_currency));
         self
     }
 
@@ -329,6 +376,29 @@ impl NautilusSharedStrategy {
         {
             let _ = risk_guard.evaluate_daily_pnl(total_pnl);
         }
+    }
+
+    fn sample_equity(&self, ts_ns: u64) {
+        let Some((starting_balance, ref currency_code)) = self.equity_tracking else {
+            return;
+        };
+        let Some(first_instrument) = self.instruments.first().copied() else {
+            return;
+        };
+        let mut total_pnl = 0.0_f64;
+        let portfolio_rc = self.portfolio_rc();
+        if let Ok(mut pf) = portfolio_rc.try_borrow_mut()
+            && let Some(pnls) = pf.total_pnls(&first_instrument.venue, None, None)
+        {
+            for (currency, money) in pnls {
+                if currency.code.as_str() == currency_code {
+                    total_pnl = money.as_f64();
+                    break;
+                }
+            }
+        }
+        self.metrics
+            .record_equity_point(ts_ns, starting_balance + total_pnl);
     }
 
     #[cfg(feature = "paper-live-node")]
@@ -588,6 +658,7 @@ nautilus_strategy!(NautilusSharedStrategy, {
             liquidity_side: liquidity_side.clone(),
             ts_event_ns,
         });
+        self.sample_equity(ts_event_ns);
 
         #[cfg(feature = "paper-live-node")]
         {
@@ -763,6 +834,7 @@ impl DataActor for NautilusSharedStrategy {
             );
         }
         self.evaluate_risk_pnl();
+        self.sample_equity(quote.ts_event.as_u64());
         self.metrics.record_quote();
         #[cfg(feature = "paper-live-node")]
         {
@@ -820,6 +892,7 @@ impl DataActor for NautilusSharedStrategy {
             risk_guard.record_market_price(&instrument_id.to_string(), close);
         }
         self.evaluate_risk_pnl();
+        self.sample_equity(bar.ts_event.as_u64());
         self.metrics.record_bar();
         #[cfg(feature = "paper-live-node")]
         {

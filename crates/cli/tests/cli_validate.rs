@@ -263,6 +263,25 @@ fn report_summary_and_diff_reports_commands_work_offline_without_engine_features
     let diff_stdout = String::from_utf8_lossy(&diff.stdout);
     assert!(diff_stdout.contains("Identical Reproducibility: `false`"));
     assert!(diff_stdout.contains("orders=+2"));
+
+    let html_out = directory.path().join("report-a.html");
+    let html_cmd = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .args(["report-html"])
+        .arg(&report_a)
+        .arg("--out")
+        .arg(&html_out)
+        .output()
+        .unwrap();
+    assert!(
+        html_cmd.status.success(),
+        "report-html stderr: {}",
+        String::from_utf8_lossy(&html_cmd.stderr)
+    );
+    let html_content = fs::read_to_string(&html_out).unwrap();
+    assert!(html_content.starts_with("<!DOCTYPE html>"));
+    assert!(html_content.contains("run-a"));
+    assert!(!html_content.contains("http://"));
+    assert!(!html_content.contains("https://"));
 }
 
 #[cfg(not(feature = "parquet-catalog"))]

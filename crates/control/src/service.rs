@@ -2789,6 +2789,9 @@ mod tests {
                 base_currency: "USDT".into(),
                 maker_fee_bps: "2".into(),
                 taker_fee_bps: "5".into(),
+                slippage_bps: None,
+                latency_ms: None,
+                default_leverage: None,
             },
             instrument: BacktestInstrumentSpec {
                 id: InstrumentId("BTCUSDT-PERP.BINANCE".into()),

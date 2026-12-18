@@ -8,7 +8,7 @@ use mountainsea_cli::{
     import_catalog_from_csv, import_catalog_from_spec_file, inspect_catalog_path,
     list_control_audit, list_control_fills, list_control_orders, list_control_outbox,
     list_control_runs, record_backtest_report_file, record_worker_state_transition,
-    render_report_summary_file, request_runtime_control, request_stop_run,
+    render_report_html_file, render_report_summary_file, request_runtime_control, request_stop_run,
     submit_backtest_run_file, submit_paper_run_file, validate_backtest_file, validate_file,
 };
 use mountainsea_control::{RuntimeControlAction, WorkerStopPolicyV1};
@@ -56,6 +56,7 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
             ))
         }
         [command, path] if command == "report-summary" => render_report_summary_file(path.as_ref()),
+        [command, rest @ ..] if command == "report-html" => run_report_html(rest),
         [command, baseline, candidate] if command == "diff-reports" => {
             let (_diff, markdown) = diff_report_files(baseline.as_ref(), candidate.as_ref())?;
             Ok(markdown)
@@ -68,7 +69,30 @@ fn run(args: Vec<String>) -> Result<String, CliError> {
 }
 
 fn main_help() -> &'static str {
-    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli catalog <import|inspect> ...\n  mountainsea-cli control <submit-paper|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, Parquet catalog management, and local control-plane state management."
+    "Usage:\n  mountainsea-cli validate <paper-spec.toml>\n  mountainsea-cli validate-backtest <backtest-spec.toml>\n  mountainsea-cli report-summary <report.json>\n  mountainsea-cli report-html <report.json> --out <report.html>\n  mountainsea-cli diff-reports <baseline.json> <candidate.json>\n  mountainsea-cli catalog <import|inspect> ...\n  mountainsea-cli control <submit-paper|submit-backtest|stop|pause|resume|cancel-orders|flatten|record-state|record-backtest-report|status|telemetry|orders|fills|list|outbox|audit> ...\nPerforms local offline validation, report inspection, Parquet catalog management, and local control-plane state management."
+}
+
+fn run_report_html(args: &[String]) -> Result<String, CliError> {
+    let Some((report_path, flags)) = args.split_first() else {
+        return Err(CliError::InvalidArguments);
+    };
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            "--out" => {
+                out_path = Some(PathBuf::from(next_flag_value(flags, &mut i)?));
+            }
+            _ => return Err(CliError::InvalidArguments),
+        }
+        i += 1;
+    }
+    let out_path = out_path.ok_or(CliError::InvalidArguments)?;
+    let bytes = render_report_html_file(report_path.as_ref(), &out_path)?;
+    Ok(format!(
+        "Standalone HTML report written to {} ({bytes} bytes, zero external resources).",
+        out_path.display()
+    ))
 }
 
 fn catalog_help() -> &'static str {

@@ -94,6 +94,15 @@ pub struct BacktestVenueSpec {
     pub maker_fee_bps: String,
     /// Explicit taker fee in basis points (e.g. `"5"` = 0.05%).
     pub taker_fee_bps: String,
+    /// Optional deterministic adverse slippage in basis points (e.g. `"5"` = 0.05%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slippage_bps: Option<String>,
+    /// Optional deterministic static order latency in milliseconds (e.g. `50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// Optional default account leverage (e.g. `"5"` = 5x; defaults to `"1"` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_leverage: Option<String>,
 }
 
 /// Explicit instrument definition used to construct deterministic perpetual/instrument contracts

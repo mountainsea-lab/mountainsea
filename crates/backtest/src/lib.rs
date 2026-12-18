@@ -5,6 +5,14 @@ use std::collections::BTreeMap;
 use mountainsea_core::{
     BacktestRunSpec, Product, RunId, SpecHash, Venue, config::validate_backtest_static,
 };
+pub mod html_report;
+pub mod metrics;
+
+pub use html_report::render_backtest_report_html;
+pub use metrics::{
+    ClosedTradePnlInput, DailyStatSliceV1, EquityCurvePointV1, PERFORMANCE_METRICS_VERSION_V1,
+    PerformanceMetricsV1, RawEquityPoint, compute_performance_metrics, unix_ns_to_utc_date,
+};
 pub use mountainsea_strategy::OrderSide;
 use mountainsea_strategy::static_signal_strategy;
 use serde::{Deserialize, Serialize};
@@ -59,6 +67,12 @@ pub struct BacktestReportV1 {
     pub base_currency: String,
     pub maker_fee_bps: String,
     pub taker_fee_bps: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slippage_bps: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_leverage: Option<String>,
     pub backtest_start_ns: Option<u64>,
     pub backtest_end_ns: Option<u64>,
     pub iterations: usize,
@@ -69,9 +83,13 @@ pub struct BacktestReportV1 {
     pub total_orders: usize,
     pub total_positions: usize,
     pub fills_observed: usize,
+    #[serde(default)]
+    pub risk_denials: u64,
     pub filled_sides: Vec<OrderSide>,
     #[serde(default)]
     pub fills: Vec<BacktestFillRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance: Option<PerformanceMetricsV1>,
     pub summary: BTreeMap<String, String>,
     pub stats_pnls: BTreeMap<String, BTreeMap<String, Option<f64>>>,
     pub stats_returns: BTreeMap<String, Option<f64>>,
@@ -136,6 +154,39 @@ impl BacktestReportV1 {
                 self.total_positions
             ));
         }
+        if let Some(ref perf) = self.performance {
+            out.push_str("\n## Performance\n\n");
+            out.push_str(&format!(
+                "- Net PnL: `{:+.2} {}` (Total Return: `{:+.2}%`, Annualized: `{}`)\n",
+                perf.net_pnl,
+                self.base_currency,
+                perf.total_return_pct,
+                perf.annualized_return_pct
+                    .map_or_else(|| "N/A".to_owned(), |v| format!("{v:+.2}%"))
+            ));
+            out.push_str(&format!(
+                "- Max Drawdown: `-{:.2}%` (`-{:.2} {}`), Sharpe: `{}`, Sortino: `{}`\n",
+                perf.max_drawdown_pct,
+                perf.max_drawdown_amount,
+                self.base_currency,
+                perf.sharpe_ratio
+                    .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.3}")),
+                perf.sortino_ratio
+                    .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.3}"))
+            ));
+            out.push_str(&format!(
+                "- Trades: `{} round-trips` (Win Rate: `{}`, Profit Factor: `{}`, Avg Trade: `{}`), Total Commission: `{:.4} {}`\n",
+                perf.round_trip_trades,
+                perf.win_rate_pct
+                    .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.2}%")),
+                perf.profit_factor
+                    .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.3}")),
+                perf.avg_trade_pnl
+                    .map_or_else(|| "N/A".to_owned(), |v| format!("{v:+.2}")),
+                perf.total_commission,
+                self.base_currency
+            ));
+        }
         if !self.fills.is_empty() {
             out.push_str("\n## Fills\n\n");
             out.push_str(
@@ -188,6 +239,13 @@ impl BacktestReportV1 {
         }
         out
     }
+
+    /// Renders a self-contained, zero-CDN UTF-8 HTML5 report with inline SVG equity & drawdown
+    /// curves.
+    #[must_use]
+    pub fn render_html(&self) -> String {
+        render_backtest_report_html(self)
+    }
 }
 
 /// Structured metric delta between two [`BacktestReportV1`] artifacts.
@@ -212,6 +270,8 @@ pub struct BacktestReportDiff {
     pub orders_delta: isize,
     pub fills_delta: isize,
     pub positions_delta: isize,
+    #[serde(default)]
+    pub performance_deltas: BTreeMap<String, MetricDelta>,
     pub general_stat_deltas: BTreeMap<String, MetricDelta>,
     pub return_stat_deltas: BTreeMap<String, MetricDelta>,
 }
@@ -248,6 +308,23 @@ impl BacktestReportDiff {
             "- Count Deltas (candidate - baseline): quotes={:+}, orders={:+}, fills={:+}, positions={:+}\n",
             self.quotes_delta, self.orders_delta, self.fills_delta, self.positions_delta
         ));
+        if !self.performance_deltas.is_empty() {
+            out.push_str("\n## Performance Metric Differences\n\n");
+            out.push_str("| Metric | Baseline | Candidate | Delta |\n");
+            out.push_str("|---|---:|---:|---:|\n");
+            for (name, delta) in &self.performance_deltas {
+                let fmt =
+                    |opt: Option<f64>| opt.map_or_else(|| "N/A".to_owned(), |v| format!("{v:.4}"));
+                let fmt_delta =
+                    |opt: Option<f64>| opt.map_or_else(|| "N/A".to_owned(), |v| format!("{v:+.4}"));
+                out.push_str(&format!(
+                    "| `{name}` | {} | {} | {} |\n",
+                    fmt(delta.baseline),
+                    fmt(delta.candidate),
+                    fmt_delta(delta.delta)
+                ));
+            }
+        }
         if !self.return_stat_deltas.is_empty() {
             out.push_str("\n## Return Stat Differences\n\n");
             for (name, delta) in &self.return_stat_deltas {
@@ -288,9 +365,84 @@ pub fn diff_backtest_reports(
         orders_delta: candidate.total_orders as isize - baseline.total_orders as isize,
         fills_delta: candidate.fills_observed as isize - baseline.fills_observed as isize,
         positions_delta: candidate.total_positions as isize - baseline.total_positions as isize,
+        performance_deltas: diff_performance_metrics(
+            baseline.performance.as_ref(),
+            candidate.performance.as_ref(),
+        ),
         general_stat_deltas: diff_stat_maps(&baseline.stats_general, &candidate.stats_general),
         return_stat_deltas: diff_stat_maps(&baseline.stats_returns, &candidate.stats_returns),
     }
+}
+
+fn diff_performance_metrics(
+    baseline: Option<&PerformanceMetricsV1>,
+    candidate: Option<&PerformanceMetricsV1>,
+) -> BTreeMap<String, MetricDelta> {
+    let mut diffs = BTreeMap::new();
+    let pairs: &[(&str, Option<f64>, Option<f64>)] = &[
+        (
+            "net_pnl",
+            baseline.map(|m| m.net_pnl),
+            candidate.map(|m| m.net_pnl),
+        ),
+        (
+            "total_return_pct",
+            baseline.map(|m| m.total_return_pct),
+            candidate.map(|m| m.total_return_pct),
+        ),
+        (
+            "max_drawdown_pct",
+            baseline.map(|m| m.max_drawdown_pct),
+            candidate.map(|m| m.max_drawdown_pct),
+        ),
+        (
+            "sharpe_ratio",
+            baseline.and_then(|m| m.sharpe_ratio),
+            candidate.and_then(|m| m.sharpe_ratio),
+        ),
+        (
+            "sortino_ratio",
+            baseline.and_then(|m| m.sortino_ratio),
+            candidate.and_then(|m| m.sortino_ratio),
+        ),
+        (
+            "win_rate_pct",
+            baseline.and_then(|m| m.win_rate_pct),
+            candidate.and_then(|m| m.win_rate_pct),
+        ),
+        (
+            "profit_factor",
+            baseline.and_then(|m| m.profit_factor),
+            candidate.and_then(|m| m.profit_factor),
+        ),
+        (
+            "total_commission",
+            baseline.map(|m| m.total_commission),
+            candidate.map(|m| m.total_commission),
+        ),
+    ];
+    for &(name, base, cand) in pairs {
+        let differs = match (base, cand) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 1e-12,
+            _ => true,
+        };
+        if differs {
+            let delta = match (base, cand) {
+                (Some(a), Some(b)) => Some(b - a),
+                _ => None,
+            };
+            diffs.insert(
+                name.to_owned(),
+                MetricDelta {
+                    baseline: base,
+                    candidate: cand,
+                    delta,
+                },
+            );
+        }
+    }
+    diffs
 }
 
 fn diff_stat_maps(
@@ -401,6 +553,46 @@ mod engine_runner {
         spec: &BacktestRunSpec,
         output: BacktestExecutionOutput,
     ) -> BacktestReportV1 {
+        let fills: Vec<BacktestFillRecord> = output
+            .fills
+            .into_iter()
+            .map(|fill| BacktestFillRecord {
+                instrument_id: fill.instrument_id,
+                side: fill.side,
+                quantity: fill.quantity,
+                price: fill.price,
+                commission: fill.commission,
+                liquidity_side: fill.liquidity_side,
+                ts_event_ns: fill.ts_event_ns,
+            })
+            .collect();
+        let raw_equity: Vec<crate::RawEquityPoint> = output
+            .equity_points
+            .into_iter()
+            .map(|pt| crate::RawEquityPoint {
+                ts_ns: pt.ts_ns,
+                equity: pt.equity,
+            })
+            .collect();
+        let closed_trades: Vec<crate::ClosedTradePnlInput> = output
+            .closed_trade_pnls
+            .into_iter()
+            .map(|t| crate::ClosedTradePnlInput {
+                position_id: t.position_id,
+                ts_event_ns: t.ts_event_ns,
+                realized_pnl: t.realized_pnl,
+            })
+            .collect();
+        let starting_balance_f64 = spec.venue.starting_balance.parse::<f64>().unwrap_or(0.0);
+        let performance = crate::compute_performance_metrics(
+            starting_balance_f64,
+            output.backtest_start_ns,
+            output.backtest_end_ns,
+            &raw_equity,
+            &closed_trades,
+            &fills,
+        );
+
         BacktestReportV1 {
             report_schema_version: BACKTEST_REPORT_SCHEMA_VERSION_V1,
             run_id: output.run_id,
@@ -416,6 +608,9 @@ mod engine_runner {
             base_currency: spec.venue.base_currency.clone(),
             maker_fee_bps: spec.venue.maker_fee_bps.clone(),
             taker_fee_bps: spec.venue.taker_fee_bps.clone(),
+            slippage_bps: spec.venue.slippage_bps.clone(),
+            latency_ms: spec.venue.latency_ms,
+            default_leverage: spec.venue.default_leverage.clone(),
             backtest_start_ns: output.backtest_start_ns,
             backtest_end_ns: output.backtest_end_ns,
             iterations: output.iterations,
@@ -425,20 +620,10 @@ mod engine_runner {
             total_orders: output.total_orders,
             total_positions: output.total_positions,
             fills_observed: output.fills_observed,
+            risk_denials: output.risk_denials,
             filled_sides: output.filled_sides,
-            fills: output
-                .fills
-                .into_iter()
-                .map(|fill| BacktestFillRecord {
-                    instrument_id: fill.instrument_id,
-                    side: fill.side,
-                    quantity: fill.quantity,
-                    price: fill.price,
-                    commission: fill.commission,
-                    liquidity_side: fill.liquidity_side,
-                    ts_event_ns: fill.ts_event_ns,
-                })
-                .collect(),
+            fills,
+            performance: Some(performance),
             summary: output.summary,
             stats_pnls: output
                 .stats_pnls
@@ -596,8 +781,11 @@ profile = "backtest-default"
             base_currency: "USDT".into(),
             maker_fee_bps: "2".into(),
             taker_fee_bps: "5".into(),
-            backtest_start_ns: Some(1_000),
-            backtest_end_ns: Some(2_000),
+            slippage_bps: Some("2".into()),
+            latency_ms: Some(25),
+            default_leverage: Some("2".into()),
+            backtest_start_ns: Some(1_735_689_600_000_000_000),
+            backtest_end_ns: Some(1_735_862_400_000_000_000),
             iterations: 40,
             quotes_processed: 40,
             bars_processed: 0,
@@ -605,6 +793,7 @@ profile = "backtest-default"
             total_orders: 2,
             total_positions: 1,
             fills_observed: 2,
+            risk_denials: 0,
             filled_sides: vec![OrderSide::Buy, OrderSide::Sell],
             fills: vec![BacktestFillRecord {
                 instrument_id: "BTCUSDT-PERP.BINANCE".into(),
@@ -613,8 +802,48 @@ profile = "backtest-default"
                 price: "50100.50".into(),
                 commission: "0.25050250 USDT".into(),
                 liquidity_side: "TAKER".into(),
-                ts_event_ns: 1_500,
+                ts_event_ns: 1_735_689_600_000_000_000,
             }],
+            performance: Some(compute_performance_metrics(
+                10_000.0,
+                Some(1_735_689_600_000_000_000),
+                Some(1_735_862_400_000_000_000),
+                &[
+                    RawEquityPoint {
+                        ts_ns: 1_735_689_600_000_000_000,
+                        equity: 10_000.0,
+                    },
+                    RawEquityPoint {
+                        ts_ns: 1_735_776_000_000_000_000,
+                        equity: 9_800.0,
+                    },
+                    RawEquityPoint {
+                        ts_ns: 1_735_862_400_000_000_000,
+                        equity: 10_300.0,
+                    },
+                ],
+                &[
+                    ClosedTradePnlInput {
+                        position_id: "P-1".into(),
+                        ts_event_ns: 1_735_776_000_000_000_000,
+                        realized_pnl: -200.0,
+                    },
+                    ClosedTradePnlInput {
+                        position_id: "P-2".into(),
+                        ts_event_ns: 1_735_862_400_000_000_000,
+                        realized_pnl: 500.0,
+                    },
+                ],
+                &[BacktestFillRecord {
+                    instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+                    side: OrderSide::Buy,
+                    quantity: "0.010".into(),
+                    price: "50100.50".into(),
+                    commission: "0.25050250 USDT".into(),
+                    liquidity_side: "TAKER".into(),
+                    ts_event_ns: 1_735_689_600_000_000_000,
+                }],
+            )),
             summary: BTreeMap::new(),
             stats_pnls: BTreeMap::new(),
             stats_returns: BTreeMap::from([("Sharpe Ratio".into(), Some(1.25))]),
@@ -623,12 +852,34 @@ profile = "backtest-default"
         };
 
         let csv = base.render_fills_csv();
-        assert!(csv.contains("1500,BTCUSDT-PERP.BINANCE,buy,0.010,50100.50,0.25050250 USDT,TAKER"));
-        assert!(base.render_markdown_summary().contains("## Fills"));
+        assert!(csv.contains(
+            "1735689600000000000,BTCUSDT-PERP.BINANCE,buy,0.010,50100.50,0.25050250 USDT,TAKER"
+        ));
+        let md = base.render_markdown_summary();
+        assert!(md.contains("## Fills"));
+        assert!(md.contains("## Performance"));
+
+        // Verify standalone HTML report contains inline SVGs, key KPIs, XSS escaping, and ZERO external URLs.
+        let mut xss_report = base.clone();
+        xss_report.run_id = "bt-<script>alert(1)</script>".into();
+        let html = xss_report.render_html();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<svg class=\"chart-svg\""));
+        assert!(html.contains("Equity Curve"));
+        assert!(html.contains("Underwater Drawdown"));
+        assert!(html.contains("Net PnL"));
+        assert!(html.contains("Max Drawdown"));
+        assert!(html.contains("Sharpe / Sortino"));
+        assert!(html.contains("Profit Factor"));
+        assert!(html.contains("bt-&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
 
         let same_diff = diff_backtest_reports(&base, &base);
         assert!(same_diff.is_identical());
         assert!(same_diff.return_stat_deltas.is_empty());
+        assert!(same_diff.performance_deltas.is_empty());
 
         let mut candidate = base.clone();
         candidate.run_id = "bt-2".into();
@@ -637,9 +888,20 @@ profile = "backtest-default"
         candidate
             .stats_returns
             .insert("Sharpe Ratio".into(), Some(1.75));
+        if let Some(ref mut perf) = candidate.performance {
+            perf.total_return_pct = 5.50;
+            perf.max_drawdown_pct = 1.25;
+            perf.total_commission = 0.50;
+        }
         let changed = diff_backtest_reports(&base, &candidate);
         assert!(!changed.is_identical());
         assert_eq!(changed.orders_delta, 2);
+        assert!(changed.performance_deltas.contains_key("total_return_pct"));
+        assert!(changed.performance_deltas.contains_key("max_drawdown_pct"));
+        assert!(changed.performance_deltas.contains_key("total_commission"));
+        let diff_md = changed.render_markdown();
+        assert!(diff_md.contains("## Performance Metric Differences"));
+        assert!(diff_md.contains("total_return_pct"));
         assert_eq!(changed.return_stat_deltas["Sharpe Ratio"].delta, Some(0.5));
         assert!(changed.render_markdown().contains("Sharpe Ratio"));
     }
