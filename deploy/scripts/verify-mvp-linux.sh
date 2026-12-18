@@ -42,6 +42,11 @@ if cargo tree -p mountainsea-worker --no-default-features --features paper-live-
   echo "ERROR: trading-worker leaked persistence/datafusion/Python dependencies" >&2
   exit 1
 fi
+if cargo tree -p mountainsea-worker --no-default-features --features binance-usdm-exec -e features --offline \
+  | grep -Eq 'pyo3|python|nautilus-persistence|datafusion|parquet'; then
+  echo "ERROR: trading-worker (binance-usdm-exec) leaked persistence/datafusion/Python dependencies" >&2
+  exit 1
+fi
 echo "DEPENDENCY_ISOLATION_OK"
 
 echo "=== [3/6] Build all 4 MVP v1 binaries (offline) ==="

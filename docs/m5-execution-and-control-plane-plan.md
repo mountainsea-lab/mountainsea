@@ -149,8 +149,8 @@ flowchart LR
   - 新增无秘密示例配置：`examples/binance-usdm-btc-testnet-demo.toml`（仅含 `credential_ref`，零明文密钥）。
 
 **验收标准**：
-- [ ] 离线契约与集成测试：验证 `BinanceExecutionClientConfig` 映射（含 `Demo` 默认 `use_ws_trading = false`、代理注入、哨兵密钥零泄露）、`ObservedExecutionClient` 连接失败/对账失败中止启动、`PlatformRiskGuard` 拦截与 `Pause/Cancel/Flatten/Stop` 行为；
-- [ ] **本地代理实网验收（Binance Futures Testnet / Demo，`127.0.0.1:7897`）**：使用测试网/模拟盘 API Key 完整验证：连接模拟行情与模拟执行客户端 → 启动账户余额/挂单/持仓对账 → 策略小额挂单/成交或撤单 → `control pause / cancel-orders / flatten / resume` → `orders.jsonl` / `fills.jsonl` 与账户净值投影 → `control stop` 优雅停机（`exit_code = 0`）。
+- [x] 离线契约与集成测试：验证 `BinanceExecutionClientConfig` 映射（含 `Demo` 默认 `use_ws_trading = false`、代理注入、哨兵密钥零泄露、拒绝 `Live` 环境）、`ObservedExecutionClient` 连接失败/对账失败中止启动（真实 `LiveNode` 集成测试 `venue_execution_lifecycle` 3/3 通过）、`claim_venue_start` 隔离、`ScopedFileSecretProvider` + `prepare_venue_paper_worker` 闭环及 6 项 `cargo tree` 依赖隔离门；
+- [ ] **本地代理实网验收（Binance Futures Testnet / Demo，`127.0.0.1:7897`）**：等待你提供测试网/模拟盘 API Key 后，用 `ops/binance-testnet-secrets.example` 复制到仓库外只读文件并执行 `mountainsea-trading-worker venue-paper-run examples/binance-usdm-btc-testnet-demo.toml --secrets-file <path>`（或 `control-run --secrets-file <path>`）完整验证：连接模拟行情与模拟执行客户端 → 启动账户余额/挂单/持仓对账 → 策略小额挂单/成交或撤单 → `control pause / cancel-orders / flatten / resume` → `orders.jsonl` / `fills.jsonl` 与账户净值投影 → `control stop` 优雅停机（`exit_code = 0`）。
 
 ---
 
@@ -233,7 +233,7 @@ flowchart LR
 | 子阶段 | 核心交付 | 依赖前置 | 安全门禁 | 状态 |
 |---|---|---|---|---|
 | **M5.1** | 多环境执行领域模型（Sandbox / Testnet / Demo / Live）+ 静态矩阵校验 + 受控只读映射文件 `SecretProvider` | M4.5 | 零联网、零下单 | ✅ 已完成（离线全量测试、9 组 Clippy 与 6 项隔离门全通过） |
-| **M5.2** | `binance-usdm-exec` + Binance USDⓈ-M 模拟盘（Testnet/Demo 双支持）执行客户端 + 对账 + `ObservedExecutionClient` | M5.1 | 仅模拟盘，禁止 Live 凭证 | ⏳ 待启动 |
+| **M5.2** | `binance-usdm-exec` + Binance USDⓈ-M 模拟盘（Testnet/Demo 双支持）执行客户端 + 对账 + `ObservedExecutionClient` | M5.1 | 仅模拟盘，禁止 Live 凭证 | ✅ 离线实现与验收完成（待提供 Testnet/Demo API Key 执行代理实网联调） |
 | **M5.4** | Worker 心跳租约 + SQLite 持久化后端 + 远程 HTTP CLI / Worker 模式 | M5.1 | 零 Nautilus 渗透控制面 | ⏳ 待启动 |
 | **M5.3** | `binance-usdm-live-exec` + Binance USDⓈ-M 正式盘执行客户端 + 四重审批/白名单/风控门禁（原 TASK8） | M5.2、M5.4 | **需独立人工审批，严禁自动实盘下单** | ⏳ 待启动 |
 | **M5.5** | Testnet/Live 隔离 systemd 模板 + `verify-mvp-linux.sh` 更新 + `VM-0-14-ubuntu` 签收 | M5.2、M5.3、M5.4 | 最小权限、零真实密钥入库 | ⏳ 待启动 |
