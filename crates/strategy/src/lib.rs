@@ -9,10 +9,14 @@ use mountainsea_core::{BarInterval, InstrumentId, RunSpec, StrategyRef, TradingP
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod indicators;
 #[cfg(feature = "nautilus")]
 pub mod native;
 pub mod strategies;
 
+#[cfg(feature = "nautilus")]
+pub use indicators::IndicatorCell;
+pub use indicators::{Indicator, IndicatorError, MovingAverage, MovingAverageType, OhlcvBar};
 #[cfg(feature = "nautilus")]
 pub use native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
 pub use strategies::{
