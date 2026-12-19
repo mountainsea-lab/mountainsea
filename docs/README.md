@@ -8,6 +8,7 @@
 - [Paper 验收记录与边界说明](data-execution-clients/paper-acceptance.md)
 - [Paper 服务器逐项验证手册](data-execution-clients/server-validation-runbook.md)
 - [M5.2 Binance USDⓈ-M 模拟盘（Testnet / Demo）本地代理实网验证手册](data-execution-clients/binance-testnet-demo-validation-runbook.md)（含 Testnet/Demo 对照、仓库外密钥配置、路线 A/B/C 操作步骤、排错与签收表）
+- [Binance USDⓈ-M 模拟盘（Testnet / Demo）部署与运行手册](testnet-ewo-lambo-deployment-runbook.md)（拿到模拟盘密钥后的配置文件选型、`testnet`/`demo` 对齐、Windows 快速直跑与 Linux `systemd` 控制面长期托管运维指南）
 - [M5.3 Binance USDⓈ-M 正式盘（Mainnet Live）人工上线与应急操作手册](data-execution-clients/binance-live-launch-runbook.md)（四重安全门禁、持仓模式校验、Stage 1 零下单验证、Stage 2 灰度上线、紧急 Kill Switch/撤单/平仓与人工签收表）
 - [MVP v1 Linux 部署与运维手册](mvp-v1-linux-deployment-runbook.md)（`deploy/systemd/` 模板、`ops/*.env.example`、`deploy/scripts/verify-mvp-linux.sh` 与 `VM-0-14-ubuntu` 签收表）
 - [M4 开发任务规划：策略、数据与风控产品化](m4-strategy-data-risk-plan.md)（M4.1–M4.5 全部完成 ✅：多标的与 Bar 管线、原生 Nautilus 自定义策略模块与观测宿主、硬风控与运行期控制命令、Parquet Catalog 流式回测与 `catalog_capture` 对接、增强绩效指标与独立 SVG HTML 报告）
