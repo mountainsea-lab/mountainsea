@@ -1,0 +1,149 @@
+# MountainSea Binance USD-M Testnet / Demo Docker Compose deployment.
+#
+# Usage (from `deploy/docker/`):
+#   cp .env.example .env && chmod 0600 .env   # fill in your Testnet or Demo API keys
+#   ./scripts/up-testnet.sh                   # build from source + start control-api + submit + start worker
+#   ./scripts/ctl.sh status / telemetry / orders / fills / audit / stop
+#
+# Quick standalone direct smoke (without control-api):
+#   docker compose --profile direct up --build trading-worker-direct
+
+name: mountainsea-testnet
+
+services:
+  control-api:
+    build:
+      context: ${MOUNTAINSEA_BUILD_CONTEXT:-../../..}
+      dockerfile: mountainsea/deploy/docker/Dockerfile
+      target: control-api
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.100.1-bookworm}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-debian:bookworm-slim}
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+        HTTP_PROXY: ${BUILD_HTTP_PROXY:-}
+        HTTPS_PROXY: ${BUILD_HTTPS_PROXY:-}
+        NO_PROXY: ${BUILD_NO_PROXY:-}
+    image: mountainsea-control-api:local
+    container_name: mountainsea-control-api
+    restart: unless-stopped
+    environment:
+      MOUNTAINSEA_CONTROL_STORAGE: ${MOUNTAINSEA_CONTROL_STORAGE:-sqlite}
+      MOUNTAINSEA_CONTROL_API_TOKEN: ${MOUNTAINSEA_CONTROL_API_TOKEN:?Set MOUNTAINSEA_CONTROL_API_TOKEN in .env}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "127.0.0.1:${MOUNTAINSEA_CONTROL_API_PORT:-8080}:8080"
+    volumes:
+      - mountainsea_control_data:/var/lib/mountainsea/control
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    networks:
+      - mountainsea_net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+
+  trading-worker-testnet:
+    build:
+      context: ${MOUNTAINSEA_BUILD_CONTEXT:-../../..}
+      dockerfile: mountainsea/deploy/docker/Dockerfile
+      target: trading-worker-testnet
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.100.1-bookworm}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-debian:bookworm-slim}
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+        HTTP_PROXY: ${BUILD_HTTP_PROXY:-}
+        HTTPS_PROXY: ${BUILD_HTTPS_PROXY:-}
+        NO_PROXY: ${BUILD_NO_PROXY:-}
+    image: mountainsea-trading-worker-testnet:local
+    container_name: mountainsea-trading-worker-testnet
+    depends_on:
+      control-api:
+        condition: service_healthy
+    # Never blindly restart a venue trading worker; increment generation via control plane first.
+    restart: "no"
+    stop_signal: SIGINT
+    stop_grace_period: 35s
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      MOUNTAINSEA_WORKER_MODE: control-run
+      MOUNTAINSEA_LIVE_EXECUTION_ARMED: "false"
+      RUST_LOG: ${RUST_LOG:-info}
+      MOUNTAINSEA_CONTROL_API_URL: http://control-api:8080
+      MOUNTAINSEA_CONTROL_API_TOKEN: ${MOUNTAINSEA_CONTROL_API_TOKEN:?Set MOUNTAINSEA_CONTROL_API_TOKEN in .env}
+      MOUNTAINSEA_RUN_ID: ${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s1}
+      MOUNTAINSEA_WORKER_ID: ${MOUNTAINSEA_WORKER_ID:-docker-testnet-worker}
+      MOUNTAINSEA_WORKER_POLL_MS: ${MOUNTAINSEA_WORKER_POLL_MS:-250}
+      MOUNTAINSEA_WORKER_LEASE_TTL_MS: ${MOUNTAINSEA_WORKER_LEASE_TTL_MS:-15000}
+      MOUNTAINSEA_DATA_PROXY_URL: ${MOUNTAINSEA_DATA_PROXY_URL:-}
+      # Simulated venue credentials read ONLY by entrypoint -> RAM-only tmpfs (0600) -> unset before exec.
+      BINANCE_SIM_ENV: ${BINANCE_SIM_ENV:-testnet}
+      BINANCE_SIM_ACCOUNT_BINDING: ${BINANCE_SIM_ACCOUNT_BINDING:-}
+      BINANCE_SIM_CREDENTIAL_REF: ${BINANCE_SIM_CREDENTIAL_REF:-}
+      BINANCE_SIM_API_KEY: ${BINANCE_SIM_API_KEY:?Set BINANCE_SIM_API_KEY in .env}
+      BINANCE_SIM_API_SECRET: ${BINANCE_SIM_API_SECRET:?Set BINANCE_SIM_API_SECRET in .env}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/mountainsea:size=2m,mode=0700,uid=10002,gid=10002,noexec,nosuid,nodev
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    networks:
+      - mountainsea_net
+
+  # Optional standalone direct mode (`venue-paper-run`) without control-api for quick smoke tests:
+  #   docker compose --profile direct up --build trading-worker-direct
+  trading-worker-direct:
+    profiles: ["direct"]
+    build:
+      context: ${MOUNTAINSEA_BUILD_CONTEXT:-../../..}
+      dockerfile: mountainsea/deploy/docker/Dockerfile
+      target: trading-worker-testnet
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.100.1-bookworm}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-debian:bookworm-slim}
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+        HTTP_PROXY: ${BUILD_HTTP_PROXY:-}
+        HTTPS_PROXY: ${BUILD_HTTPS_PROXY:-}
+        NO_PROXY: ${BUILD_NO_PROXY:-}
+    image: mountainsea-trading-worker-testnet:local
+    container_name: mountainsea-trading-worker-direct
+    restart: "no"
+    stop_signal: SIGINT
+    stop_grace_period: 35s
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      MOUNTAINSEA_WORKER_MODE: venue-paper-run
+      MOUNTAINSEA_LIVE_EXECUTION_ARMED: "false"
+      RUST_LOG: ${RUST_LOG:-info}
+      MOUNTAINSEA_STRATEGY_PRESET: ${MOUNTAINSEA_STRATEGY_PRESET:-s1}
+      MOUNTAINSEA_RUN_ID: ${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s1}
+      MOUNTAINSEA_SHORT_ENABLED: ${MOUNTAINSEA_SHORT_ENABLED:-false}
+      MOUNTAINSEA_DATA_PROXY_URL: ${MOUNTAINSEA_DATA_PROXY_URL:-}
+      BINANCE_SIM_ENV: ${BINANCE_SIM_ENV:-testnet}
+      BINANCE_SIM_ACCOUNT_BINDING: ${BINANCE_SIM_ACCOUNT_BINDING:-}
+      BINANCE_SIM_CREDENTIAL_REF: ${BINANCE_SIM_CREDENTIAL_REF:-}
+      BINANCE_SIM_API_KEY: ${BINANCE_SIM_API_KEY:?Set BINANCE_SIM_API_KEY in .env}
+      BINANCE_SIM_API_SECRET: ${BINANCE_SIM_API_SECRET:?Set BINANCE_SIM_API_SECRET in .env}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run/mountainsea:size=2m,mode=0700,uid=10002,gid=10002,noexec,nosuid,nodev
+      - /tmp:size=32m,mode=1777,noexec,nosuid,nodev
+    networks:
+      - mountainsea_net
+
+volumes:
+  mountainsea_control_data:
+
+networks:
+  mountainsea_net:
+    driver: bridge

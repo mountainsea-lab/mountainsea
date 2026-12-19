@@ -1,0 +1,205 @@
+# MountainSea Docker Compose 模拟盘（Testnet / Demo）源码构建与部署指南
+
+> **目录位置**：`deploy/docker/`（例如 macOS 下 `/Volumes/wdata/trader/mountainsea/deploy/docker`，Linux 下 `/opt/src/mountainsea/deploy/docker`）。
+>
+> **核心特性与安全设计**：
+> 1. **纯源码多阶段镜像构建**：`Dockerfile` 从本地源码构建 `mountainsea-control-api`（含 `sqlite` WAL）、`mountainsea-cli` 与 `mountainsea-trading-worker`（**严格仅开启 `--features binance-usdm-exec`**，编译期与运行期永久阻断 Mainnet 实盘下单）。
+> 2. **密钥统一由 `.env` 注入并经内存 `tmpfs` 安全桥接**：
+>    - `.env` 已被 `.gitignore` 忽略，**严禁提交 Git**；
+>    - `control-api` 容器绝不接收币安 API Key/Secret；
+>    - `trading-worker-testnet` 容器入口脚本启动时仅在 **纯内存 `tmpfs`（`/run/mountainsea/testnet-secrets.toml`，`0600`）** 中生成作用域受限的 `ScopedFileSecretProvider` 文件，并在 `exec` 启动 Rust Worker 前立即 `unset` 所有 `BINANCE_*` 环境变量（进程环境与磁盘均不残留明文密钥）。
+> 3. **隔离与加固**：两个服务分别使用独立非 root 用户（`uid 10001` / `uid 10002`）、只读根文件系统（`read_only: true`）、`no-new-privileges:true`、`STOPSIGNAL SIGINT` 优雅停机（35s 宽限期）与 `restart: "no"`（防止交易进程盲目重启，须通过控制面递增 `generation`）。
+
+---
+
+## 1. 目录结构与构建前置条件
+
+### 1.1 源码目录布局要求（重要）
+
+因为 `mountainsea/Cargo.toml` 通过相对路径引用同级兄弟仓库 `../nautilus_trader`，源码镜像构建要求父目录下同时存在两个目录（例如 `/Volumes/wdata/trader/`）：
+
+```text
+/Volumes/wdata/trader/                # 默认 Docker 构建上下文（MOUNTAINSEA_BUILD_CONTEXT=../../..）
+├── mountainsea/
+│   └── deploy/
+│       └── docker/
+│           ├── Dockerfile
+│           ├── Dockerfile.dockerignore
+│           ├── docker-compose.yml
+│           ├── .env.example
+│           ├── .env                  # 你本地创建，已 gitignore，权限 0600
+│           ├── README.md
+│           └── scripts/
+│               ├── entrypoint-testnet-worker.sh
+│               ├── render-run-spec.sh
+│               ├── up-testnet.sh
+│               └── ctl.sh
+└── nautilus_trader/                  # 未修改的 v0.70.0 源码目录
+```
+
+> `Dockerfile.dockerignore` 采用白名单机制，仅把 `mountainsea/` 与 `nautilus_trader/` 的 Rust 源码送入 BuildKit 上下文，自动排除 `target/`、`.git/`、`.env`、`docs/strategy/` 及 Python 目录。
+
+### 1.2 宿主机前置要求
+
+- **Docker Engine >= 24** + **Docker Compose v2**（macOS Docker Desktop / Linux Docker 均支持 BuildKit 缓存加速）；
+- 建议分配给 Docker 的内存 **>= 8 GB**（若 4–8 GB，保持 `.env` 中 `CARGO_BUILD_JOBS=2` 防 OOM）；
+- 币安模拟盘账户提前确认：
+  - API Key 已开通 **合约交易（Futures Trading）**；
+  - 模拟盘合约网页端为 **单向持仓（One-way Mode）**（对应默认 `oms_mode = "netting"`）。
+
+---
+
+## 2. 准备 `.env` 密钥与策略配置
+
+进入 `deploy/docker` 目录：
+
+```bash
+cd /Volumes/wdata/trader/mountainsea/deploy/docker
+cp .env.example .env
+chmod 0600 .env
+```
+
+编辑 `.env`，重点填写以下 4 组变量：
+
+```dotenv
+# 1) 币安模拟盘环境与密钥（二选一：testnet 或 demo，必须与你申请 Key 的控制台一致！）
+#    - Binance Futures Testnet (testnet.binancefuture.com) -> testnet
+#    - Binance Demo Trading    (demo-fapi.binance.com)     -> demo
+BINANCE_SIM_ENV=testnet
+BINANCE_SIM_API_KEY=<替换为你的模拟盘_API_KEY>
+BINANCE_SIM_API_SECRET=<替换为你的模拟盘_API_SECRET>
+
+# 2) 选择策略与运行 ID：
+#    - s1    : native.ewo-lambo (ls_atr, BTC 单标的, 5m->4h, 无 DCA)
+#    - s2    : native.ewo-lambo (ls_dca, BTC+ETH, 5m->4h, 3 级 DCA)
+#    - smoke : native.bar-ema   (BTC 1m 均线, 几分钟快速验证下单链路)
+MOUNTAINSEA_STRATEGY_PRESET=s1
+MOUNTAINSEA_RUN_ID=example-btc-testnet-ewo-lambo-s1
+MOUNTAINSEA_SHORT_ENABLED=false   # 设为 true 会同步开启 4h 做空并放开 allowed_sides="both"
+
+# 3) 控制面随机鉴权 Token（执行 `openssl rand -hex 32` 生成）
+MOUNTAINSEA_CONTROL_API_TOKEN=<替换为随机_64_位十六进制_Token>
+
+# 4) 网络代理（如宿主机开 Clash/Mihomo 7897 端口并开启 Allow LAN）
+#    注意：容器内访问宿主机代理必须用 host.docker.internal，不能写 127.0.0.1！
+MOUNTAINSEA_DATA_PROXY_URL=http://host.docker.internal:7897
+# 若源码镜像构建阶段（apt / crates.io）也需要走代理：
+BUILD_HTTP_PROXY=http://host.docker.internal:7897
+BUILD_HTTPS_PROXY=http://host.docker.internal:7897
+```
+
+> **Ed25519 PEM 密钥写法**：如果使用 Ed25519 私钥，可将 PEM 压缩为单行并用 `\n` 表示换行（例如 `BINANCE_SIM_API_SECRET="-----BEGIN PRIVATE KEY-----\nMC4C...\n-----END PRIVATE KEY-----"`），入口脚本会自动还原为多行 TOML 字符串。
+
+---
+
+## 3. 源码构建镜像并启动（两种模式）
+
+首次确保脚本有执行权限（如从 Windows/压缩包同步过来）：
+
+```bash
+chmod +x scripts/*.sh
+```
+
+### 模式 A：完整控制面模式（推荐长期运行与运维）
+
+一键完成 **源码构建镜像 → 启动 `control-api`（SQLite WAL）→ 渲染并静态校验策略配置 → 提交 `generation=1` → 启动 `trading-worker-testnet`**：
+
+```bash
+./scripts/up-testnet.sh
+```
+
+常用参数组合：
+
+```bash
+# 切换运行 s2 策略（建议同时将 .env 中 MOUNTAINSEA_RUN_ID 改为 example-btc-testnet-ewo-lambo-s2）
+./scripts/up-testnet.sh --preset s2 --no-build
+
+# 优雅停机后重新启动同一 run_id（必须递增 generation！）
+./scripts/up-testnet.sh --generation 2 --no-build
+
+# 仅执行源码镜像重新构建（升级代码后）
+./scripts/ctl.sh build
+```
+
+### 模式 B：单容器直跑冒烟模式（`venue-paper-run`，无需控制面）
+
+适合拿到模拟盘密钥后 5 分钟内快速验证连通性、对账与下单：
+
+```bash
+# 使用 smoke（1m 均线）快速冒烟
+./scripts/up-testnet.sh --direct --preset smoke
+
+# 查看实时日志
+./scripts/ctl.sh logs trading-worker-direct
+
+# 按 Ctrl-C 退出日志后，优雅停止并清理直跑容器（触发 SIGINT 撤单收尾）
+docker compose --env-file .env --profile direct stop trading-worker-direct
+```
+
+---
+
+## 4. 日常观测、控制与优雅停机
+
+所有运维操作统一通过 `./scripts/ctl.sh` 执行（自动读取 `.env` 中的 `MOUNTAINSEA_RUN_ID` 与 Token）：
+
+```bash
+# 跟踪交易 Worker 实时日志（或传 control-api 查看控制面日志）
+./scripts/ctl.sh logs
+./scripts/ctl.sh logs control-api
+
+# 查询运行状态与租约心跳
+./scripts/ctl.sh status
+
+# 查询账户净值、实时持仓、行情/K 线计数、风控拦截计数
+./scripts/ctl.sh telemetry
+
+# 查询持久化订单事件、逐笔成交、只追加审计日志
+./scripts/ctl.sh orders 50
+./scripts/ctl.sh fills 50
+./scripts/ctl.sh audit 50
+
+# 运行期热控制（不传 generation 时自动读取当前 generation）
+./scripts/ctl.sh pause          # 暂停新开仓（豁免 reduce_only 平仓）
+./scripts/ctl.sh cancel-orders  # 撤销全部模拟盘挂单
+./scripts/ctl.sh flatten        # 紧急市价平仓
+./scripts/ctl.sh resume         # 恢复开仓
+
+# 远程优雅停机（推荐：触发 StopExecutionPolicy 撤单、写回终态并退出码 0）
+./scripts/ctl.sh stop
+
+# 停止并移除全部容器（保留 control-api SQLite 持久化卷 mountainsea_control_data）
+./scripts/ctl.sh down
+```
+
+---
+
+## 5. 代码更新与滚动升级步骤
+
+1. 先向运行中的模拟盘发送优雅停机指令，等待 Worker 正常退出（状态变为 `stopped`）：
+   ```bash
+   ./scripts/ctl.sh stop
+   ./scripts/ctl.sh status
+   ```
+2. 在宿主机拉取最新代码（`/Volumes/wdata/trader/mountainsea`）：
+   ```bash
+   git -C /Volumes/wdata/trader/mountainsea pull
+   ```
+3. 重新源码构建并递增 `generation` 启动新一轮运行（例如上一次为 `1`，本次传 `--generation 2`）：
+   ```bash
+   cd /Volumes/wdata/trader/mountainsea/deploy/docker
+   ./scripts/up-testnet.sh --generation 2
+   ```
+
+---
+
+## 6. 常见问题排查
+
+| 现象 / 报错 | 原因 | 解决方法 |
+|---|---|---|
+| `source build context '...' must contain both 'mountainsea/' and 'nautilus_trader/'` | `MOUNTAINSEA_BUILD_CONTEXT` 未指向同时包含两套源码的父目录 | 确认 `/Volumes/wdata/trader/` 下同时有 `mountainsea/` 和 `nautilus_trader/`，或在 `.env` 修正 `MOUNTAINSEA_BUILD_CONTEXT` |
+| 构建阶段编译 OOM（Exit 137） | Docker 内存偏小且并发编译数过高 | 在 `.env` 将 `CARGO_BUILD_JOBS=1` 或调大 Docker Desktop 内存至 `>= 8 GB` |
+| 容器内连不上宿主机代理 `127.0.0.1:7897` | 容器内的 `127.0.0.1` 指向容器自身 | 将 `.env` 中 `MOUNTAINSEA_DATA_PROXY_URL` 改为 `http://host.docker.internal:7897`，并在宿主机代理软件开启 **Allow LAN / 允许局域网连接** |
+| `secret scope does not match request` | 密钥来自 Demo 但 `.env` 写了 `BINANCE_SIM_ENV=testnet`（或反之） | 核对发密钥的币安控制台，将 `.env` 中 `BINANCE_SIM_ENV` 改为正确值后递增 `--generation` 重启 |
+| Worker 退出提示 `generation` 冲突或未认领任务 | 上一代任务已处于 `stopped`，未提交新 `generation` | 执行 `./scripts/up-testnet.sh --generation <N+1> --no-build` |
+| `-4061 Order's position side does not match user's setting` | 币安模拟盘网页端持仓模式为双向持仓 | 在币安模拟盘网页端合约设置改为 **单向持仓（One-way Mode）** |
+| `-1021 Timestamp for this request is outside of the recvWindow` | 宿主机 / Docker VM 时钟漂移 | 重启 Docker Desktop 同步 VM 时钟或同步宿主机 NTP |
