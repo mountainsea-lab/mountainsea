@@ -1,0 +1,84 @@
+# Example offline streaming Parquet Catalog backtest (`BacktestNode`) for `native.ewo-lambo@1.0.0`
+# using the `ls_atr` preset (`s1.py` / `ls`) with full production warmup (`startup_bars = 288`).
+#
+# Compatible with canonical Nautilus Rust `ParquetDataCatalog` (`rust_canonical_only`) directories,
+# including read-only catalogs captured live by the external `catalog_capture` project (e.g.
+# `path = "file:///path/to/catalog_capture/data/binance-perp-bars"` with `5-MINUTE-LAST-EXTERNAL`
+# bars) or imported locally via `mountainsea-cli catalog import`:
+#
+#   1. Import a multi-day 5m bar CSV into a local Parquet catalog:
+#        mountainsea-cli catalog import \
+#          --csv /path/to/btcusdt-5m.csv --format bar_csv \
+#          --instrument BTCUSDT-PERP.BINANCE --bar-interval 5m \
+#          --price-precision 2 --size-precision 3 \
+#          --price-increment 0.10 --size-increment 0.001 \
+#          --catalog examples/data/binance-perp-bars-5m
+#   2. Inspect manifest, BLAKE3 checksums, active `.parquet.part` files, and capture windows:
+#        mountainsea-cli catalog inspect examples/data/binance-perp-bars-5m
+#   3. Run streaming chunked backtest (requires `--features parquet-catalog`):
+#        mountainsea-backtest-worker run-backtest \
+#          examples/binance-usdm-btc-backtest-ewo-lambo-s1-parquet.toml \
+#          --report /tmp/s1.json --fills-csv /tmp/s1.csv --html /tmp/s1.html
+#   4. Compare `s1` vs `s2` on the same catalog:
+#        mountainsea-cli diff-reports /tmp/s1.json /tmp/s2.json
+#
+# Flip `[strategy.parameters.short] enabled = true` to enable 4h MACD cross-below shorting using
+# internal zero-lookahead `5m -> 4h` bar aggregation.
+
+schema_version = 1
+run_id = "example-btc-backtest-ewo-lambo-s1-parquet"
+trading_profile = "backtest"
+
+[strategy]
+key = "native.ewo-lambo"
+version = "1.0.0"
+
+[strategy.parameters]
+preset = "ls_atr"
+base_timeframe = "5m"
+higher_timeframe = "4h"
+use_internal_bar_aggregation = true
+startup_bars = 288
+max_open_trades = 4
+close_on_stop = true
+
+[strategy.parameters.short]
+enabled = false
+
+[strategy.parameters.sizing]
+fixed_order_notional_usdt = "1000.00"
+
+[venue]
+venue = "binance"
+product = "usd_m"
+oms_type = "netting"
+account_type = "margin"
+book_type = "l1_mbp"
+starting_balance = "10000.00"
+base_currency = "USDT"
+maker_fee_bps = "2"
+taker_fee_bps = "5"
+default_leverage = "5"
+
+[instrument]
+id = "BTCUSDT-PERP.BINANCE"
+raw_symbol = "BTCUSDT"
+base_currency = "BTC"
+quote_currency = "USDT"
+settlement_currency = "USDT"
+price_precision = 2
+size_precision = 3
+price_increment = "0.10"
+size_increment = "0.001"
+margin_init = "0.05"
+margin_maint = "0.025"
+
+[data]
+format = "parquet_catalog"
+path = "file://./data/binance-perp-bars-5m"
+data_types = ["bar"]
+bar_interval = "5m"
+chunk_size = 500
+
+[risk]
+profile = "backtest-default"
