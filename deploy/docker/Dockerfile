@@ -45,22 +45,23 @@ COPY mountainsea /src/mountainsea
 
 WORKDIR /src/mountainsea
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
+RUN --mount=type=cache,id=mountainsea-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mountainsea-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=mountainsea-cargo-target,target=/src/mountainsea/target,sharing=locked \
     set -eux; \
     if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
     if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
     if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
     mkdir -p /out/bin; \
-    cargo build --release --locked \
+    cargo build --release \
         -p mountainsea-control \
         --features sqlite \
         --bin mountainsea-control-api; \
-    cargo build --release --locked \
+    cargo build --release \
         -p mountainsea-cli \
         --features binance-usdm-exec \
         --bin mountainsea-cli; \
-    cargo build --release --locked \
+    cargo build --release \
         -p mountainsea-worker \
         --no-default-features \
         --features binance-usdm-exec \
