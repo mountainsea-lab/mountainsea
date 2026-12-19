@@ -117,7 +117,7 @@ case "$WORKER_MODE" in
             --secrets-file "$SECRETS_FILE"
         ;;
     venue-paper-run)
-        PRESET="${MOUNTAINSEA_STRATEGY_PRESET:-s1}"
+        PRESET="${MOUNTAINSEA_STRATEGY_PRESET:-s2}"
         SPEC_FILE="${SECRETS_DIR}/run-spec.toml"
         /opt/mountainsea-testnet/scripts/render-run-spec.sh "$PRESET" "$SPEC_FILE"
         chmod 0600 "$SPEC_FILE"

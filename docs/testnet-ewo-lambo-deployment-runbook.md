@@ -17,8 +17,8 @@
 
 | 你的目标 | 使用的策略配置文件 | 核心特点 |
 |---|---|---|
+| **长期观察 `s2` 策略（`ls_dca`，默认推荐）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml) | 多标的 `BTCUSDT-PERP.BINANCE` + `ETHUSDT-PERP.BINANCE`，`bars:5m` + 内部聚合 `4h`，`startup_bars = 888`，首单 `100 USDT` + 3 级 DCA，默认仅做多 |
 | **长期观察 `s1` 策略（`ls_atr`）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s1.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s1.toml) | 单标的 `BTCUSDT-PERP.BINANCE`，`bars:5m` + 内部聚合 `4h`，`startup_bars = 288`，单笔固定 `200 USDT`，无 DCA，默认仅做多 |
-| **长期观察 `s2` 策略（`ls_dca`）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml) | 多标的 `BTCUSDT-PERP.BINANCE` + `ETHUSDT-PERP.BINANCE`，`bars:5m` + 内部聚合 `4h`，`startup_bars = 888`，首单 `100 USDT` + 3 级 DCA，默认仅做多 |
 | **首次连通性 / 下单极速冒烟** | [`examples/binance-usdm-btc-testnet-demo.toml`](../examples/binance-usdm-btc-testnet-demo.toml) | `native.bar-ema@1.0.0`（`bars:1m`，5/15 均线），几分钟内即可验证连接、对账、下单与平仓闭环 |
 
 > **建议顺序**：第一次拿到模拟盘密钥，建议先用 `binance-usdm-btc-testnet-demo.toml` 跑通 5 分钟确认账号/代理/持仓模式无误，再切换为 `s1` 或 `s2` 长期观察（因为 `ewo-lambo` 属于 5m 超跌反弹低频策略，可能数小时到数天才触发一次真实开仓信号）。
@@ -119,10 +119,10 @@ cargo build --offline -p mountainsea-worker --no-default-features --features bin
 
 ### 步骤 3：静态预检配置文件（零联网、不读密钥）
 
-以运行 `s1` 为例（跑 `s2` 则把文件名换为 `binance-usdm-btc-testnet-ewo-lambo-s2.toml`）：
+以默认运行 `s2` 为例（跑 `s1` 则把文件名换为 `binance-usdm-btc-testnet-ewo-lambo-s1.toml`）：
 
 ```powershell
-.\target\debug\mountainsea-cli.exe validate examples\binance-usdm-btc-testnet-ewo-lambo-s1.toml
+.\target\debug\mountainsea-cli.exe validate examples\binance-usdm-btc-testnet-ewo-lambo-s2.toml
 ```
 
 确认输出包含 `Static validation passed.` 且 `capabilities` 含有 `"binance-usdm-testnet-demo-execution"`（且**不含** `"binance-usdm-live-execution"`）。
@@ -137,9 +137,9 @@ $env:RUST_LOG = "info"
 # 清理可能残留的 BINANCE_* 环境变量，确保凭证严格来自 ScopedFileSecretProvider
 Remove-Item Env:BINANCE_API_KEY, Env:BINANCE_API_SECRET, Env:BINANCE_FUTURES_TESTNET_API_KEY, Env:BINANCE_FUTURES_TESTNET_API_SECRET, Env:BINANCE_DEMO_API_KEY, Env:BINANCE_DEMO_API_SECRET -ErrorAction SilentlyContinue
 
-# 启动 s1（或替换为 s2 / demo 策略配置路径）
+# 启动默认 s2（或替换为 s1 / demo 策略配置路径）
 .\target\debug\mountainsea-trading-worker.exe venue-paper-run `
-  examples\binance-usdm-btc-testnet-ewo-lambo-s1.toml `
+  examples\binance-usdm-btc-testnet-ewo-lambo-s2.toml `
   --secrets-file C:\temp\mountainsea-testnet-secrets.toml
 ```
 
@@ -231,25 +231,25 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ### 步骤 5：静态校验、提交运行任务并启动模拟盘 Worker
 
-以启动 **`s1`**（`run_id = example-btc-testnet-ewo-lambo-s1`）为例；若同时或单独运行 **`s2`**，将路径和 `run_id` 换为 `example-btc-testnet-ewo-lambo-s2` 即可：
+以默认启动 **`s2`**（`run_id = example-btc-testnet-ewo-lambo-s2`）为例；若同时或单独运行 **`s1`**，将路径和 `run_id` 换为 `example-btc-testnet-ewo-lambo-s1` 即可：
 
 ```bash
 export MOUNTAINSEA_CONTROL_API_TOKEN="<与 /etc/mountainsea/control-api.env 中一致的 TOKEN>"
 
 # 1. 静态校验策略配置
-/opt/mountainsea/bin/mountainsea-cli validate /etc/mountainsea-testnet/ewo-lambo-s1.toml
+/opt/mountainsea/bin/mountainsea-cli validate /etc/mountainsea-testnet/ewo-lambo-s2.toml
 
 # 2. 向控制面提交模拟盘任务（generation = 1）
 /opt/mountainsea/bin/mountainsea-cli control submit-paper \
-  /etc/mountainsea-testnet/ewo-lambo-s1.toml \
-  --idempotency-key submit-s1-gen1 \
+  /etc/mountainsea-testnet/ewo-lambo-s2.toml \
+  --idempotency-key submit-s2-gen1 \
   --api-url http://127.0.0.1:8080
 
 # 3. 启动对应的 systemd Worker 实例（实例名必须与配置中的 run_id 完全一致）
-sudo systemctl start mountainsea-trading-worker-testnet@example-btc-testnet-ewo-lambo-s1.service
+sudo systemctl start mountainsea-trading-worker-testnet@example-btc-testnet-ewo-lambo-s2.service
 
 # 4. 查看实时运行日志
-sudo journalctl -u mountainsea-trading-worker-testnet@example-btc-testnet-ewo-lambo-s1.service -f
+sudo journalctl -u mountainsea-trading-worker-testnet@example-btc-testnet-ewo-lambo-s2.service -f
 ```
 
 ---
@@ -259,7 +259,7 @@ sudo journalctl -u mountainsea-trading-worker-testnet@example-btc-testnet-ewo-la
 所有命令均可直接通过 `--api-url http://127.0.0.1:8080` 执行（前提已导出 `MOUNTAINSEA_CONTROL_API_TOKEN`）：
 
 ```bash
-RUN_ID="example-btc-testnet-ewo-lambo-s1"
+RUN_ID="example-btc-testnet-ewo-lambo-s2"
 CLI="/opt/mountainsea/bin/mountainsea-cli"
 API="--api-url http://127.0.0.1:8080"
 

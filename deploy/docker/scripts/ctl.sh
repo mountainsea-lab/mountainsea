@@ -33,7 +33,7 @@ set -a
 . "$ENV_FILE"
 set +a
 
-RUN_ID="${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s1}"
+RUN_ID="${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s2}"
 CMD="$1"
 shift
 

@@ -69,12 +69,12 @@ BINANCE_SIM_ENV=testnet
 BINANCE_SIM_API_KEY=<替换为你的模拟盘_API_KEY>
 BINANCE_SIM_API_SECRET=<替换为你的模拟盘_API_SECRET>
 
-# 2) 选择策略与运行 ID：
+# 2) 选择策略与运行 ID（默认 s2）：
+#    - s2    : native.ewo-lambo (ls_dca, BTC+ETH, 5m->4h, 3 级 DCA，默认)
 #    - s1    : native.ewo-lambo (ls_atr, BTC 单标的, 5m->4h, 无 DCA)
-#    - s2    : native.ewo-lambo (ls_dca, BTC+ETH, 5m->4h, 3 级 DCA)
 #    - smoke : native.bar-ema   (BTC 1m 均线, 几分钟快速验证下单链路)
-MOUNTAINSEA_STRATEGY_PRESET=s1
-MOUNTAINSEA_RUN_ID=example-btc-testnet-ewo-lambo-s1
+MOUNTAINSEA_STRATEGY_PRESET=s2
+MOUNTAINSEA_RUN_ID=example-btc-testnet-ewo-lambo-s2
 MOUNTAINSEA_SHORT_ENABLED=false   # 设为 true 会同步开启 4h 做空并放开 allowed_sides="both"
 
 # 3) 控制面随机鉴权 Token（执行 `openssl rand -hex 32` 生成）
@@ -111,8 +111,8 @@ chmod +x scripts/*.sh
 常用参数组合：
 
 ```bash
-# 切换运行 s2 策略（建议同时将 .env 中 MOUNTAINSEA_RUN_ID 改为 example-btc-testnet-ewo-lambo-s2）
-./scripts/up-testnet.sh --preset s2 --no-build
+# 切换运行 s1 策略（建议同时将 .env 中 MOUNTAINSEA_RUN_ID 改为 example-btc-testnet-ewo-lambo-s1）
+./scripts/up-testnet.sh --preset s1 --no-build
 
 # 优雅停机后重新启动同一 run_id（必须递增 generation！）
 ./scripts/up-testnet.sh --generation 2 --no-build

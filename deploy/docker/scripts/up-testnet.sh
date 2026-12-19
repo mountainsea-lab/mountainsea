@@ -3,7 +3,7 @@
 #
 # Usage (from `deploy/docker/`):
 #   ./scripts/up-testnet.sh                             # build + start control-api + submit gen=1 + start worker
-#   ./scripts/up-testnet.sh --preset s2 --generation 2  # switch strategy or advance generation
+#   ./scripts/up-testnet.sh --preset s1 --generation 2  # switch strategy or advance generation
 #   ./scripts/up-testnet.sh --no-build                  # reuse already-built local images
 #   ./scripts/up-testnet.sh --direct                    # standalone venue-paper-run without control-api
 set -euo pipefail
@@ -79,8 +79,8 @@ if [ -z "${BINANCE_SIM_API_SECRET:-}" ] || [[ "${BINANCE_SIM_API_SECRET}" == *RE
     exit 1
 fi
 
-PRESET="${PRESET_OVERRIDE:-${MOUNTAINSEA_STRATEGY_PRESET:-s1}}"
-RUN_ID="${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s1}"
+PRESET="${PRESET_OVERRIDE:-${MOUNTAINSEA_STRATEGY_PRESET:-s2}}"
+RUN_ID="${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s2}"
 SHORT_ENABLED="${MOUNTAINSEA_SHORT_ENABLED:-false}"
 BUILD_CTX="${MOUNTAINSEA_BUILD_CONTEXT:-../../..}"
 
