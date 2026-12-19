@@ -1,5 +1,5 @@
 # Example Binance USD-M Futures Testnet / Demo run specification for `native.ewo-lambo@1.0.0`
-# using the `ls_dca` preset (`s2.py` / `lsdca`, multi-instrument BTC + ETH).
+# using the `ls_dca` preset (`s2.py` / `lsdca`, 5-instrument BTC/ETH/BNB/LINK/XRP, long + short).
 #
 # - Zero credentials live in this file; `credential_ref` is resolved in-process via
 #   `ScopedFileSecretProvider` (see `ops/binance-testnet-secrets.example`).
@@ -10,8 +10,9 @@
 # - With `fixed_order_notional_usdt = "100.00"` and 3 DCA steps (`dca_base_multiplier = 2.0`,
 #   `volume_scale = 1.4`), worst-case per-instrument notional is 100 + 200 + 280 + 392 = 972 USDT,
 #   comfortably inside `max_order_notional_usdt = "500.00"` and `max_position_notional_usdt = "1200.00"`.
-# - Short leg is disabled by default (`short.enabled = false` + `allowed_sides = "long_only"`).
-#   To test shorting, set BOTH `short.enabled = true` and `allowed_sides = "both"`.
+# - Both long and short legs are enabled (`short.enabled = true` + `allowed_sides = "both"`).
+#   Keep Binance Futures web UI in One-way Mode to match `oms_mode = "netting"`.
+#   To restrict to long-only, set `short.enabled = false` and `allowed_sides = "long_only"`.
 
 schema_version = 1
 run_id = "example-btc-testnet-ewo-lambo-s2"
@@ -32,7 +33,7 @@ max_open_trades = 4
 close_on_stop = false
 
 [strategy.parameters.short]
-enabled = false
+enabled = true
 
 [strategy.parameters.sizing]
 fixed_order_notional_usdt = "100.00"
@@ -43,7 +44,13 @@ venue = "binance"
 product = "usd_m"
 environment = "testnet"
 market_data_profile = "public_stream"
-instruments = ["BTCUSDT-PERP.BINANCE", "ETHUSDT-PERP.BINANCE"]
+instruments = [
+  "BTCUSDT-PERP.BINANCE",
+  "ETHUSDT-PERP.BINANCE",
+  "BNBUSDT-PERP.BINANCE",
+  "LINKUSDT-PERP.BINANCE",
+  "XRPUSDT-PERP.BINANCE",
+]
 subscriptions = ["quotes", "bars:5m"]
 
 [clients.execution]
@@ -71,6 +78,6 @@ profile = "paper-conservative"
 [risk.limits]
 max_order_notional_usdt = "500.00"
 max_position_notional_usdt = "1200.00"
-max_daily_loss_usdt = "150.00"
-max_orders_per_minute = 20
-allowed_sides = "long_only"
+max_daily_loss_usdt = "250.00"
+max_orders_per_minute = 30
+allowed_sides = "both"

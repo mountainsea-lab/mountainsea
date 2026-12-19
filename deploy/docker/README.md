@@ -69,13 +69,14 @@ BINANCE_SIM_ENV=testnet
 BINANCE_SIM_API_KEY=<替换为你的模拟盘_API_KEY>
 BINANCE_SIM_API_SECRET=<替换为你的模拟盘_API_SECRET>
 
-# 2) 选择策略与运行 ID（默认 s2）：
-#    - s2    : native.ewo-lambo (ls_dca, BTC+ETH, 5m->4h, 3 级 DCA，默认)
-#    - s1    : native.ewo-lambo (ls_atr, BTC 单标的, 5m->4h, 无 DCA)
+# 2) 选择策略与运行 ID（默认 s2，监控 BTC/ETH/BNB/LINK/XRP 五币种、多空双向）：
+#    - s2    : native.ewo-lambo (ls_dca, 5 币种, 5m->4h, 3 级 DCA，默认)
+#    - s1    : native.ewo-lambo (ls_atr, 5 币种, 5m->4h, 无 DCA)
 #    - smoke : native.bar-ema   (BTC 1m 均线, 几分钟快速验证下单链路)
 MOUNTAINSEA_STRATEGY_PRESET=s2
 MOUNTAINSEA_RUN_ID=example-btc-testnet-ewo-lambo-s2
-MOUNTAINSEA_SHORT_ENABLED=false   # 设为 true 会同步开启 4h 做空并放开 allowed_sides="both"
+MOUNTAINSEA_INSTRUMENTS=          # 留空使用默认 5 币种，或填逗号分隔自定义列表
+MOUNTAINSEA_SHORT_ENABLED=true    # 默认 true（多空双向）；设为 false 切回仅做多
 
 # 3) 控制面随机鉴权 Token（执行 `openssl rand -hex 32` 生成）
 MOUNTAINSEA_CONTROL_API_TOKEN=<替换为随机_64_位十六进制_Token>

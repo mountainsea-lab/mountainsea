@@ -17,8 +17,8 @@
 
 | 你的目标 | 使用的策略配置文件 | 核心特点 |
 |---|---|---|
-| **长期观察 `s2` 策略（`ls_dca`，默认推荐）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml) | 多标的 `BTCUSDT-PERP.BINANCE` + `ETHUSDT-PERP.BINANCE`，`bars:5m` + 内部聚合 `4h`，`startup_bars = 888`，首单 `100 USDT` + 3 级 DCA，默认仅做多 |
-| **长期观察 `s1` 策略（`ls_atr`）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s1.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s1.toml) | 单标的 `BTCUSDT-PERP.BINANCE`，`bars:5m` + 内部聚合 `4h`，`startup_bars = 288`，单笔固定 `200 USDT`，无 DCA，默认仅做多 |
+| **长期观察 `s2` 策略（`ls_dca`，默认推荐）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s2.toml) | 5 币种（`BTC / ETH / BNB / LINK / XRP`），`bars:5m` + 内部聚合 `4h`，`startup_bars = 888`，首单 `100 USDT` + 3 级 DCA，默认多空双向 |
+| **长期观察 `s1` 策略（`ls_atr`）** | [`examples/binance-usdm-btc-testnet-ewo-lambo-s1.toml`](../examples/binance-usdm-btc-testnet-ewo-lambo-s1.toml) | 5 币种（`BTC / ETH / BNB / LINK / XRP`），`bars:5m` + 内部聚合 `4h`，`startup_bars = 288`，单笔固定 `200 USDT`，无 DCA，默认多空双向 |
 | **首次连通性 / 下单极速冒烟** | [`examples/binance-usdm-btc-testnet-demo.toml`](../examples/binance-usdm-btc-testnet-demo.toml) | `native.bar-ema@1.0.0`（`bars:1m`，5/15 均线），几分钟内即可验证连接、对账、下单与平仓闭环 |
 
 > **建议顺序**：第一次拿到模拟盘密钥，建议先用 `binance-usdm-btc-testnet-demo.toml` 跑通 5 分钟确认账号/代理/持仓模式无误，再切换为 `s1` 或 `s2` 长期观察（因为 `ewo-lambo` 属于 5m 超跌反弹低频策略，可能数小时到数天才触发一次真实开仓信号）。
