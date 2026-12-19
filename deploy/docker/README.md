@@ -139,31 +139,73 @@ docker compose --env-file .env --profile direct stop trading-worker-direct
 
 ---
 
-## 4. 日常观测、控制与优雅停机
+## 4. 日常观测、日志排查与运行期控制
 
-所有运维操作统一通过 `./scripts/ctl.sh` 执行（自动读取 `.env` 中的 `MOUNTAINSEA_RUN_ID` 与 Token）：
+所有运维操作统一在 `deploy/docker/` 目录下通过 `./scripts/ctl.sh` 执行（自动读取 `.env` 中的 `MOUNTAINSEA_RUN_ID` 与 Token）。
+
+### 4.1 运行状态、净值、持仓与容器健康观测
+
+```bash
+cd ~/trader/mountainsea/deploy/docker
+
+# 1. 查询运行状态、当前 generation、spec_hash 与 Worker 心跳租约（关注 observed_state=running、expired=false）
+./scripts/ctl.sh status
+
+# 2. 查询实时账户权益、各币种持仓/浮盈、行情与 K 线计数、风控状态（paused / kill_switch / denials）
+./scripts/ctl.sh telemetry
+
+# 3. 持续刷新观测（每 10 秒自动刷新一次 telemetry，按 Ctrl-C 退出）
+watch -n 10 ./scripts/ctl.sh telemetry
+
+# 4. 查看容器存活状态与 CPU/内存资源占用
+docker ps --filter "name=mountainsea-"
+docker stats --no-stream mountainsea-control-api mountainsea-trading-worker-testnet
+```
+
+### 4.2 策略信号、开平仓、历史预热与异常日志筛选
 
 ```bash
 # 跟踪交易 Worker 实时日志（或传 control-api 查看控制面日志）
 ./scripts/ctl.sh logs
 ./scripts/ctl.sh logs control-api
 
-# 查询运行状态与租约心跳
-./scripts/ctl.sh status
+# 仅筛选策略开仓 / DCA 加仓 / 平仓信号与成交日志
+docker logs mountainsea-trading-worker-testnet 2>&1 \
+  | grep -iE "native\.ewo-lambo|entering|adding|exiting|OrderFilled|PositionOpened|PositionClosed"
 
-# 查询账户净值、实时持仓、行情/K 线计数、风控拦截计数
-./scripts/ctl.sh telemetry
+# 启动后核对对账、历史 K 线预热（request_bars）与全部告警/错误
+docker logs mountainsea-trading-worker-testnet 2>&1 \
+  | grep -iE "request|bar|reconcil|warn|error" | head -n 50
 
-# 查询持久化订单事件、逐笔成交、只追加审计日志
+# 仅检查最近是否存在 WARN / ERROR / 风控拦截
+docker logs --tail 500 mountainsea-trading-worker-testnet 2>&1 \
+  | grep -iE "WARN|ERROR|platform_risk|denied|rejected"
+```
+
+### 4.3 订单、成交明细与审计轨迹查询
+
+```bash
+# 查看最近 50 条持久化订单事件（orders.jsonl / SQLite）
 ./scripts/ctl.sh orders 50
+
+# 查看最近 50 笔实际成交明细（方向、数量、成交价、手续费）
 ./scripts/ctl.sh fills 50
+
+# 查看只追加控制面审计日志（提交、认领、运行期控制、异常与停机全记录）
 ./scripts/ctl.sh audit 50
 
+# 列出控制面全部运行任务摘要
+./scripts/ctl.sh list
+```
+
+### 4.4 运行期应急控制（不停机）与优雅停机
+
+```bash
 # 运行期热控制（不传 generation 时自动读取当前 generation）
-./scripts/ctl.sh pause          # 暂停新开仓（豁免 reduce_only 平仓）
-./scripts/ctl.sh cancel-orders  # 撤销全部模拟盘挂单
-./scripts/ctl.sh flatten        # 紧急市价平仓
-./scripts/ctl.sh resume         # 恢复开仓
+./scripts/ctl.sh pause          # 暂停新开仓（豁免 reduce_only 平仓，适合行情异常时先止新增）
+./scripts/ctl.sh cancel-orders  # 撤销全部模拟盘未成交挂单
+./scripts/ctl.sh flatten        # 紧急市价全平仓
+./scripts/ctl.sh resume         # 恢复策略开仓
 
 # 远程优雅停机（推荐：触发 StopExecutionPolicy 撤单、写回终态并退出码 0）
 ./scripts/ctl.sh stop

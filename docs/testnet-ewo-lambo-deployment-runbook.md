@@ -298,6 +298,27 @@ $CLI control stop "$RUN_ID" --generation 1 --idempotency-key stop-1 --policy gra
 
 > **重要重启原则**：`mountainsea-trading-worker-testnet@.service` 默认 `Restart=no`。停机后如需重新启动，必须先通过 `mountainsea-cli control submit-paper ... --generation <下一代号>` 递增 `generation` 再次提交，再 `systemctl start` 启动新实例，避免陈旧任务重放。
 
+### Docker Compose 部署下的快捷观察命令
+
+若通过 [`deploy/docker/`](../deploy/docker/README.md) Docker Compose 运行，可在 `deploy/docker/` 目录下直接使用：
+
+```bash
+./scripts/ctl.sh status        # 运行状态与心跳租约
+./scripts/ctl.sh telemetry     # 账户净值、5 币种持仓、行情/K 线计数与风控状态
+./scripts/ctl.sh orders 50     # 持久化订单事件
+./scripts/ctl.sh fills 50      # 实际成交明细
+./scripts/ctl.sh audit 50      # 控制面审计日志
+./scripts/ctl.sh logs          # 实时跟踪 Worker 日志
+
+# 仅筛选开仓 / DCA / 平仓与成交日志
+docker logs mountainsea-trading-worker-testnet 2>&1 \
+  | grep -iE "native\.ewo-lambo|entering|adding|exiting|OrderFilled|PositionOpened|PositionClosed"
+
+# 核对启动对账、历史 K 线预热与告警/错误
+docker logs mountainsea-trading-worker-testnet 2>&1 \
+  | grep -iE "request|bar|reconcil|warn|error" | head -n 50
+```
+
 ---
 
 ## 6. 常见故障速查
