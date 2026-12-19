@@ -17,17 +17,17 @@ ARG RUNTIME_IMAGE=debian:bookworm-slim
 FROM ${RUST_IMAGE} AS builder
 
 ARG CARGO_BUILD_JOBS=2
-ARG HTTP_PROXY=""
-ARG HTTPS_PROXY=""
-ARG NO_PROXY=""
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
 
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
-    HTTP_PROXY=${HTTP_PROXY} \
-    HTTPS_PROXY=${HTTPS_PROXY} \
-    NO_PROXY=${NO_PROXY} \
     CARGO_TERM_COLOR=never
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
+    if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
+    if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
+    apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
         clang \
@@ -47,24 +47,31 @@ WORKDIR /src/mountainsea
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    mkdir -p /out/bin \
-    && cargo build --release --locked \
+    set -eux; \
+    if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
+    if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
+    if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
+    mkdir -p /out/bin; \
+    cargo build --release --locked \
         -p mountainsea-control \
         --features sqlite \
-        --bin mountainsea-control-api \
-    && cargo build --release --locked \
+        --bin mountainsea-control-api; \
+    cargo build --release --locked \
         -p mountainsea-cli \
         --features binance-usdm-exec \
-        --bin mountainsea-cli \
-    && cargo build --release --locked \
+        --bin mountainsea-cli; \
+    cargo build --release --locked \
         -p mountainsea-worker \
         --no-default-features \
         --features binance-usdm-exec \
-        --bin mountainsea-trading-worker \
-    && cp target/release/mountainsea-control-api /out/bin/ \
-    && cp target/release/mountainsea-cli /out/bin/ \
-    && cp target/release/mountainsea-trading-worker /out/bin/ \
-    && strip /out/bin/mountainsea-control-api /out/bin/mountainsea-cli /out/bin/mountainsea-trading-worker || true
+        --bin mountainsea-trading-worker; \
+    cp target/release/mountainsea-control-api /out/bin/; \
+    cp target/release/mountainsea-cli /out/bin/; \
+    cp target/release/mountainsea-trading-worker /out/bin/; \
+    (strip /out/bin/mountainsea-control-api /out/bin/mountainsea-cli /out/bin/mountainsea-trading-worker || true); \
+    test -x /out/bin/mountainsea-control-api; \
+    test -x /out/bin/mountainsea-cli; \
+    test -x /out/bin/mountainsea-trading-worker
 
 # ------------------------------------------------------------------------------
 # Runtime target 1: Control Plane HTTP API + CLI (zero Nautilus, zero exchange secrets)
