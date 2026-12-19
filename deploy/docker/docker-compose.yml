@@ -34,8 +34,8 @@ services:
       - "127.0.0.1:${MOUNTAINSEA_CONTROL_API_PORT:-8080}:8080"
     volumes:
       - mountainsea_control_data:/var/lib/mountainsea/control
-    security_opt:
-      - no-new-privileges:true
+    cap_drop:
+      - ALL
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
@@ -88,8 +88,8 @@ services:
       BINANCE_SIM_CREDENTIAL_REF: ${BINANCE_SIM_CREDENTIAL_REF:-}
       BINANCE_SIM_API_KEY: ${BINANCE_SIM_API_KEY:?Set BINANCE_SIM_API_KEY in .env}
       BINANCE_SIM_API_SECRET: ${BINANCE_SIM_API_SECRET:?Set BINANCE_SIM_API_SECRET in .env}
-    security_opt:
-      - no-new-privileges:true
+    cap_drop:
+      - ALL
     read_only: true
     tmpfs:
       - /run/mountainsea:size=2m,mode=0700,uid=10002,gid=10002,noexec,nosuid,nodev
@@ -133,8 +133,8 @@ services:
       BINANCE_SIM_CREDENTIAL_REF: ${BINANCE_SIM_CREDENTIAL_REF:-}
       BINANCE_SIM_API_KEY: ${BINANCE_SIM_API_KEY:?Set BINANCE_SIM_API_KEY in .env}
       BINANCE_SIM_API_SECRET: ${BINANCE_SIM_API_SECRET:?Set BINANCE_SIM_API_SECRET in .env}
-    security_opt:
-      - no-new-privileges:true
+    cap_drop:
+      - ALL
     read_only: true
     tmpfs:
       - /run/mountainsea:size=2m,mode=0700,uid=10002,gid=10002,noexec,nosuid,nodev

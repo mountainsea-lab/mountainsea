@@ -8,7 +8,7 @@
 >    - `.env` 已被 `.gitignore` 忽略，**严禁提交 Git**；
 >    - `control-api` 容器绝不接收币安 API Key/Secret；
 >    - `trading-worker-testnet` 容器入口脚本启动时仅在 **纯内存 `tmpfs`（`/run/mountainsea/testnet-secrets.toml`，`0600`）** 中生成作用域受限的 `ScopedFileSecretProvider` 文件，并在 `exec` 启动 Rust Worker 前立即 `unset` 所有 `BINANCE_*` 环境变量（进程环境与磁盘均不残留明文密钥）。
-> 3. **隔离与加固**：两个服务分别使用独立非 root 用户（`uid 10001` / `uid 10002`）、只读根文件系统（`read_only: true`）、`no-new-privileges:true`、`STOPSIGNAL SIGINT` 优雅停机（35s 宽限期）与 `restart: "no"`（防止交易进程盲目重启，须通过控制面递增 `generation`）。
+> 3. **隔离与加固**：两个服务分别使用独立非 root 用户（`uid 10001` / `uid 10002`）、只读根文件系统（`read_only: true`）、`cap_drop: ALL`（兼容 Ubuntu AppArmor）、`STOPSIGNAL SIGINT` 优雅停机（35s 宽限期）与 `restart: "no"`（防止交易进程盲目重启，须通过控制面递增 `generation`）。
 
 ---
 
