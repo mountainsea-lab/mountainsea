@@ -5,12 +5,12 @@
 
 use std::{collections::BTreeMap, num::NonZeroUsize, str::FromStr};
 
-use mountainsea_core::DataSubscription;
+use mountainsea_core::{BarInterval, DataSubscription};
 use nautilus_common::actor::DataActor;
 use nautilus_model::{
     accounts::Account,
-    data::{Bar, BarType},
-    enums::{OrderSide, PositionSide, TimeInForce},
+    data::{Bar, BarSpecification, BarType},
+    enums::{AggregationSource, BarAggregation, OrderSide, PositionSide, PriceType, TimeInForce},
     events::{
         OrderCanceled, OrderDenied, OrderExpired, OrderFilled, OrderRejected, PositionClosed,
     },
@@ -45,6 +45,10 @@ pub struct NativeEwoLamboStrategy {
     instruments: Vec<InstrumentId>,
     base_bar_types: Vec<BarType>,
     higher_bar_types: Vec<BarType>,
+    /// Optional read-only higher-timeframe bar types requested once on live startup when
+    /// `use_internal_bar_aggregation = true` and `short.enabled = true`, so 4h MACD is warm
+    /// immediately without subscribing to live higher-TF WebSocket streams.
+    higher_warmup_bar_types: Vec<BarType>,
     client_id: Option<ClientId>,
     params: EwoLamboParameters,
     engines: BTreeMap<InstrumentId, InstrumentEngine>,
@@ -104,6 +108,18 @@ impl NativeEwoLamboStrategy {
             )));
         }
 
+        let higher_warmup_bar_types = if params.use_internal_bar_aggregation
+            && params.short.enabled
+            && params.request_history_on_start
+        {
+            ctx.instruments
+                .iter()
+                .map(|&inst| bar_interval_to_nautilus_bar_type(inst, params.higher_timeframe))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             core: StrategyCore::new(StrategyConfig {
                 strategy_id: Some(ctx.strategy_id),
@@ -113,6 +129,7 @@ impl NativeEwoLamboStrategy {
             instruments: ctx.instruments,
             base_bar_types,
             higher_bar_types,
+            higher_warmup_bar_types,
             client_id: ctx.client_id,
             params,
             engines: BTreeMap::new(),
@@ -473,6 +490,9 @@ impl DataActor for NativeEwoLamboStrategy {
         let instruments = self.instruments.clone();
         let base_bar_types = self.base_bar_types.clone();
         let higher_bar_types = self.higher_bar_types.clone();
+        let higher_warmup_bar_types = self.higher_warmup_bar_types.clone();
+        let higher_warmup_limit =
+            (self.params.short.macd_slow + self.params.short.macd_signal + 30).max(64);
 
         for &instrument_id in &instruments {
             self.engines
@@ -500,12 +520,22 @@ impl DataActor for NativeEwoLamboStrategy {
         }
         for bar_type in &higher_bar_types {
             if self.client_id.is_some() && self.params.request_history_on_start {
-                if let Some(limit) = NonZeroUsize::new(64) {
+                if let Some(limit) = NonZeroUsize::new(higher_warmup_limit) {
                     let _ =
                         self.request_bars(*bar_type, None, None, Some(limit), self.client_id, None);
                 }
             }
             self.subscribe_bars(*bar_type, self.client_id, None);
+        }
+        // Internal-aggregation mode with short enabled: request historical higher-TF bars once
+        // for instant MACD warmup without subscribing to live higher-TF streams.
+        for bar_type in &higher_warmup_bar_types {
+            if self.client_id.is_some() {
+                if let Some(limit) = NonZeroUsize::new(higher_warmup_limit) {
+                    let _ =
+                        self.request_bars(*bar_type, None, None, Some(limit), self.client_id, None);
+                }
+            }
         }
         Ok(())
     }
@@ -541,24 +571,50 @@ impl DataActor for NativeEwoLamboStrategy {
     }
 
     fn on_historical_bars(&mut self, bars: &[Bar]) -> anyhow::Result<()> {
+        if bars.is_empty() {
+            return Ok(());
+        }
+        let mut grouped: BTreeMap<(InstrumentId, BarType), Vec<OhlcvBar>> = BTreeMap::new();
         for bar in bars {
             let instrument_id = bar.bar_type.instrument_id();
             if !self.instruments.contains(&instrument_id) {
                 continue;
             }
-            let ohlcv = OhlcvBar::from(bar);
-            let is_base = self.base_bar_types.contains(&bar.bar_type);
-            let is_higher = self.higher_bar_types.contains(&bar.bar_type);
-            let params = self.params.clone();
+            grouped
+                .entry((instrument_id, bar.bar_type))
+                .or_default()
+                .push(OhlcvBar::from(bar));
+        }
+
+        let params = self.params.clone();
+        for ((instrument_id, bar_type), batch) in grouped {
+            let is_base = self.base_bar_types.contains(&bar_type);
+            let is_higher = self.higher_bar_types.contains(&bar_type)
+                || self.higher_warmup_bar_types.contains(&bar_type);
+            if !is_base && !is_higher {
+                continue;
+            }
+            let received = batch.len();
             let engine = self
                 .engines
                 .entry(instrument_id)
                 .or_insert_with(|| InstrumentEngine::new(&params));
             if is_base {
-                engine.warmup_base_bar(&ohlcv, &params);
-            } else if is_higher {
-                engine.on_higher_bar(&ohlcv);
+                for ohlcv in &batch {
+                    engine.warmup_base_bar(ohlcv, &params);
+                }
+            } else {
+                engine.warmup_higher_bars(&batch);
             }
+            log::info!(
+                "native.ewo-lambo historical warmup: instrument={} bar_type={} received={} bars_seen={}/{} higher_tf_macd_ready={}",
+                instrument_id,
+                bar_type,
+                received,
+                engine.bars_seen(),
+                params.startup_bars,
+                engine.higher_tf_macd_initialized(),
+            );
         }
         Ok(())
     }
@@ -608,9 +664,35 @@ impl DataActor for NativeEwoLamboStrategy {
     }
 }
 
-fn bar_spec_to_nanos(spec: &nautilus_model::data::BarSpecification) -> Option<u64> {
-    use nautilus_model::enums::BarAggregation;
+fn bar_interval_to_nautilus_bar_type(
+    instrument_id: InstrumentId,
+    interval: BarInterval,
+) -> BarType {
+    let (step, aggregation) = match interval {
+        BarInterval::Minute1 => (1, BarAggregation::Minute),
+        BarInterval::Minute3 => (3, BarAggregation::Minute),
+        BarInterval::Minute5 => (5, BarAggregation::Minute),
+        BarInterval::Minute15 => (15, BarAggregation::Minute),
+        BarInterval::Minute30 => (30, BarAggregation::Minute),
+        BarInterval::Hour1 => (1, BarAggregation::Hour),
+        BarInterval::Hour2 => (2, BarAggregation::Hour),
+        BarInterval::Hour4 => (4, BarAggregation::Hour),
+        BarInterval::Hour6 => (6, BarAggregation::Hour),
+        BarInterval::Hour8 => (8, BarAggregation::Hour),
+        BarInterval::Hour12 => (12, BarAggregation::Hour),
+        BarInterval::Day1 => (1, BarAggregation::Day),
+        BarInterval::Day3 => (3, BarAggregation::Day),
+        BarInterval::Week1 => (1, BarAggregation::Week),
+        BarInterval::Month1 => (1, BarAggregation::Month),
+    };
+    BarType::new(
+        instrument_id,
+        BarSpecification::new(step, aggregation, PriceType::Last),
+        AggregationSource::External,
+    )
+}
 
+fn bar_spec_to_nanos(spec: &BarSpecification) -> Option<u64> {
     let step = u64::try_from(spec.step.get()).ok()?;
     let unit_ns = match spec.aggregation {
         BarAggregation::Minute => 60_000_000_000_u64,

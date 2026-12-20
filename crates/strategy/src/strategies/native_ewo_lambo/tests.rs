@@ -752,3 +752,84 @@ fn side_cap_and_pending_order_recovery_prevent_over_allocation_or_wedge() {
         Some(EwoLamboAction::EnterLong { .. })
     ));
 }
+
+#[test]
+fn higher_tf_historical_warmup_is_order_independent_and_prevents_double_counting() {
+    let params = EwoLamboParameters::parse_and_validate(&json!({
+        "preset": "ls_dca",
+        "base_timeframe": "5m",
+        "higher_timeframe": "4h",
+        "use_internal_bar_aggregation": true,
+        "startup_bars": 200,
+        "short": { "enabled": true }
+    }))
+    .unwrap();
+
+    const FOUR_HOURS_NS: u64 = 4 * 3_600 * 1_000_000_000;
+    const BASE_EPOCH_NS: u64 = 1_735_689_600_000_000_000; // aligned to 4h boundary
+
+    // 64 historical 4h bars covering [0 .. 64*4h]
+    let higher_bars: Vec<OhlcvBar> = (1..=64_u64)
+        .map(|k| {
+            let px = 50_000.0 - (k as f64) * 35.0;
+            OhlcvBar {
+                open: px + 20.0,
+                high: px + 50.0,
+                low: px - 50.0,
+                close: px,
+                volume: 500.0,
+                ts_event_ns: BASE_EPOCH_NS + k * FOUR_HOURS_NS,
+            }
+        })
+        .collect();
+
+    // Overlapping tail of 240 historical 5m bars (= last 5 four-hour buckets ending at 64*4h)
+    let tail_start = BASE_EPOCH_NS + 59 * FOUR_HOURS_NS;
+    let base_bars: Vec<OhlcvBar> = (1..=240_u64)
+        .map(|j| {
+            let px = 47_900.0 - (j as f64) * 0.5;
+            OhlcvBar {
+                open: px + 5.0,
+                high: px + 10.0,
+                low: px - 10.0,
+                close: px,
+                volume: 10.0,
+                ts_event_ns: tail_start + j * FIVE_MIN_NS,
+            }
+        })
+        .collect();
+
+    // Order A: 4h historical bars arrive BEFORE 5m historical bars.
+    let mut eng_a = InstrumentEngine::new(&params);
+    eng_a.warmup_higher_bars(&higher_bars);
+    assert!(eng_a.higher_tf_macd_initialized());
+    for b in &base_bars {
+        eng_a.warmup_base_bar(b, &params);
+    }
+    assert!(eng_a.higher_tf_macd_initialized());
+    assert_eq!(eng_a.bars_seen(), 240);
+
+    // Order B: 5m historical bars arrive BEFORE 4h historical bars.
+    let mut eng_b = InstrumentEngine::new(&params);
+    for b in &base_bars {
+        eng_b.warmup_base_bar(b, &params);
+    }
+    assert!(!eng_b.higher_tf_macd_initialized());
+    eng_b.warmup_higher_bars(&higher_bars);
+    assert!(eng_b.higher_tf_macd_initialized());
+    assert_eq!(eng_b.bars_seen(), 240);
+
+    // Both engines must remain seamlessly aligned and emit identical actions on subsequent live 5m bars.
+    let next_live_bar = OhlcvBar {
+        open: 47_780.0,
+        high: 47_810.0,
+        low: 47_760.0,
+        close: 47_790.0,
+        volume: 15.0,
+        ts_event_ns: BASE_EPOCH_NS + 64 * FOUR_HOURS_NS + FIVE_MIN_NS,
+    };
+    let act_a = eng_a.on_base_bar(&next_live_bar, &params, &flat_portfolio(10_000.0));
+    let act_b = eng_b.on_base_bar(&next_live_bar, &params, &flat_portfolio(10_000.0));
+    assert_eq!(act_a, act_b);
+    assert_eq!(act_a, None);
+}

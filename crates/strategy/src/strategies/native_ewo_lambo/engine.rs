@@ -113,6 +113,7 @@ pub struct InstrumentEngine {
 
     bars_seen: usize,
     prev_close: Option<f64>,
+    last_higher_bar_ts_ns: Option<u64>,
     last_higher_macd_crossed_below: bool,
 
     // Position lifecycle tracking (synced with fill callbacks)
@@ -157,6 +158,7 @@ impl InstrumentEngine {
             higher_tf_macd_cross: CrossDetector::new(),
             bars_seen: 0,
             prev_close: None,
+            last_higher_bar_ts_ns: None,
             last_higher_macd_crossed_below: false,
             entries_count: 0,
             last_entry_ts_ns: None,
@@ -185,25 +187,68 @@ impl InstrumentEngine {
         self.higher_tf_macd.initialized
     }
 
-    /// Feeds a closed higher-timeframe bar directly (used when `use_internal_bar_aggregation = false`
-    /// or during external higher-timeframe historical warmup).
+    /// Feeds a closed higher-timeframe bar directly (used when `use_internal_bar_aggregation = false`).
     pub fn on_higher_bar(&mut self, bar: &OhlcvBar) {
-        if !bar.is_valid() {
+        self.apply_higher_bar_monotonic(bar, true);
+    }
+
+    /// Replays a chronological batch of historical higher-timeframe bars to pre-warm
+    /// `higher_tf_macd` cleanly regardless of whether base-timeframe historical bars arrived
+    /// before or after this batch. Never arms an edge-triggered entry crossover from history.
+    pub fn warmup_higher_bars(&mut self, bars: &[OhlcvBar]) {
+        let valid: Vec<OhlcvBar> = bars.iter().copied().filter(OhlcvBar::is_valid).collect();
+        let Some(batch_last_ts) = valid.iter().map(|b| b.ts_event_ns).max() else {
+            return;
+        };
+        if self.higher_tf_macd.initialized
+            && self
+                .last_higher_bar_ts_ns
+                .is_some_and(|last| last >= batch_last_ts)
+        {
             return;
         }
-        self.higher_tf_macd.handle_ohlcv(bar);
-        if self.higher_tf_macd.initialized {
-            let dir = self
-                .higher_tf_macd_cross
-                .update_raw(self.higher_tf_macd.value, self.higher_tf_macd.signal);
-            self.last_higher_macd_crossed_below =
-                matches!(dir, crate::indicators::CrossDirection::Below);
+
+        let mut ordered = valid;
+        ordered.sort_by_key(|b| b.ts_event_ns);
+
+        self.higher_tf_macd.reset();
+        self.higher_tf_macd_cross.reset();
+        self.last_higher_bar_ts_ns = None;
+        self.last_higher_macd_crossed_below = false;
+
+        for hbar in &ordered {
+            self.apply_higher_bar_monotonic(hbar, false);
         }
+        self.last_higher_macd_crossed_below = false;
     }
 
     /// Feeds a historical base-timeframe bar purely to warm up indicators (never emits orders).
     pub fn warmup_base_bar(&mut self, bar: &OhlcvBar, params: &EwoLamboParameters) {
         let _ = self.update_base_indicators(bar, params);
+        self.last_higher_macd_crossed_below = false;
+    }
+
+    fn apply_higher_bar_monotonic(&mut self, bar: &OhlcvBar, record_cross: bool) {
+        if !bar.is_valid() {
+            return;
+        }
+        if self
+            .last_higher_bar_ts_ns
+            .is_some_and(|last| bar.ts_event_ns <= last)
+        {
+            return;
+        }
+        self.last_higher_bar_ts_ns = Some(bar.ts_event_ns);
+        self.higher_tf_macd.handle_ohlcv(bar);
+        if self.higher_tf_macd.initialized {
+            let dir = self
+                .higher_tf_macd_cross
+                .update_raw(self.higher_tf_macd.value, self.higher_tf_macd.signal);
+            if record_cross {
+                self.last_higher_macd_crossed_below =
+                    matches!(dir, crate::indicators::CrossDirection::Below);
+            }
+        }
     }
 
     /// Updates indicators on a newly closed base-timeframe bar and evaluates trading actions.
@@ -322,6 +367,7 @@ impl InstrumentEngine {
         self.higher_tf_macd_cross.reset();
         self.bars_seen = 0;
         self.prev_close = None;
+        self.last_higher_bar_ts_ns = None;
         self.last_higher_macd_crossed_below = false;
         self.clear_position_state();
     }
@@ -344,14 +390,7 @@ impl InstrumentEngine {
             let emitted = agg.update(bar);
             if !emitted.is_empty() {
                 for hbar in emitted {
-                    self.higher_tf_macd.handle_ohlcv(&hbar);
-                    if self.higher_tf_macd.initialized {
-                        let dir = self
-                            .higher_tf_macd_cross
-                            .update_raw(self.higher_tf_macd.value, self.higher_tf_macd.signal);
-                        self.last_higher_macd_crossed_below =
-                            matches!(dir, crate::indicators::CrossDirection::Below);
-                    }
+                    self.apply_higher_bar_monotonic(&hbar, true);
                 }
             } else {
                 // Crossover is strictly edge-triggered on the bar where the higher TF closed.
