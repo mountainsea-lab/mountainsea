@@ -2574,6 +2574,7 @@ name = "mountainsea-control"
 version = "0.1.0"
 dependencies = [
  "mountainsea-core",
+ "mountainsea-strategy",
  "rusqlite",
  "serde",
  "serde_json",

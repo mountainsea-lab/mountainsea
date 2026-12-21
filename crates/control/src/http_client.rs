@@ -203,6 +203,27 @@ impl ControlHttpClient {
         self.request_json("GET", "/healthz", None::<&()>)
     }
 
+    pub fn capabilities(&self) -> Result<serde_json::Value, ControlError> {
+        self.request_json("GET", "/v1/capabilities", None::<&()>)
+    }
+
+    pub fn list_strategies(&self) -> Result<serde_json::Value, ControlError> {
+        self.request_json("GET", "/v1/strategies", None::<&()>)
+    }
+
+    pub fn get_strategy(
+        &self,
+        key: &str,
+        version: &str,
+    ) -> Result<serde_json::Value, ControlError> {
+        let path = format!(
+            "/v1/strategies/{}/{}",
+            percent_encode_segment(key),
+            percent_encode_segment(version)
+        );
+        self.request_json("GET", &path, None::<&()>)
+    }
+
     pub fn submit_paper_run(
         &self,
         spec: &RunSpec,
@@ -1028,6 +1049,7 @@ mod tests {
             Arc::clone(&control),
             ControlHttpConfig {
                 bearer_token: Some("remote-test-token".into()),
+                ..ControlHttpConfig::default()
             },
         )
         .unwrap();

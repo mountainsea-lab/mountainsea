@@ -16,6 +16,9 @@ use std::{
 };
 
 use mountainsea_core::{BacktestRunSpec, ExecutionEnvironment, RunId, RunState, SpecHash};
+use mountainsea_strategy::{
+    STRATEGY_METADATA_SCHEMA_VERSION_V1, find_strategy_metadata, registered_strategy_catalog,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -179,9 +182,19 @@ pub struct ApiErrorResponseV1 {
 /// Configuration for [`ControlHttpServer`].
 #[derive(Clone, Default)]
 pub struct ControlHttpConfig {
-    /// Optional bearer token required on `/v1/*` routes (`Authorization: Bearer <token>`).
+    /// Optional operator bearer token required on `/v1/*` routes (`Authorization: Bearer <token>`).
+    /// Grants full read + write + runtime-control + worker protocol access.
     /// `/healthz` remains accessible for liveness checks. Never logged or echoed.
     pub bearer_token: Option<String>,
+    /// Optional read-only monitoring bearer token (`MOUNTAINSEA_CONTROL_READ_TOKEN`).
+    /// Grants strictly read-only `GET` access to observation and metadata routes
+    /// (`/v1/capabilities`, `/v1/strategies*`, `/v1/runs`, `/v1/runs/{id}`,
+    /// `/v1/runs/{id}/{telemetry,orders,fills}`, `/v1/audit`, `/v1/outbox`, `/v1/approvals`),
+    /// explicitly rejecting all `POST` mutations and internal worker endpoints with `403`.
+    /// Never logged or echoed.
+    pub read_only_token: Option<String>,
+    /// Optional storage backend label reported by `GET /v1/capabilities` (e.g. `"json"` or `"sqlite"`).
+    pub storage_backend: Option<String>,
 }
 
 impl std::fmt::Debug for ControlHttpConfig {
@@ -191,7 +204,27 @@ impl std::fmt::Debug for ControlHttpConfig {
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "read_only_token",
+                &self.read_only_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("storage_backend", &self.storage_backend)
             .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthScope {
+    Operator,
+    ReadOnly,
+}
+
+impl AuthScope {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::ReadOnly => "read_only",
+        }
     }
 }
 
@@ -649,16 +682,10 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         );
     }
 
-    if let Some(ref expected_token) = config.bearer_token
-        && !is_authorized(&request.headers, expected_token)
-    {
-        return HttpResponse::error(
-            401,
-            "Unauthorized",
-            "unauthorized",
-            "missing or invalid bearer token",
-        );
-    }
+    let auth_scope = match authenticate(&request.headers, config) {
+        Ok(scope) => scope,
+        Err(response) => return response,
+    };
 
     let segments: Vec<&str> = request
         .path
@@ -667,7 +694,20 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         .filter(|segment| !segment.is_empty())
         .collect();
 
+    if auth_scope == AuthScope::ReadOnly && !is_read_only_route(request.method.as_str(), &segments)
+    {
+        return HttpResponse::error(
+            403,
+            "Forbidden",
+            "forbidden",
+            "read-only token is not permitted to access this route or method",
+        );
+    }
+
     match (request.method.as_str(), segments.as_slice()) {
+        ("GET", ["v1", "capabilities"]) => handle_get_capabilities(auth_scope, config),
+        ("GET", ["v1", "strategies"]) => handle_list_strategies(),
+        ("GET", ["v1", "strategies", key, version]) => handle_get_strategy(key, version),
         ("POST", ["v1", "runs"]) => handle_submit_paper(request, control),
         ("POST", ["v1", "runs", "backtest"]) => handle_submit_backtest(request, control),
         ("GET", ["v1", "runs"]) => match control.list_runs() {
@@ -731,7 +771,10 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         ("POST", ["v1", "worker", "claim-live-start"]) => handle_claim_live_start(request, control),
         ("GET", ["v1", "outbox"]) => handle_list_outbox(request, control),
         ("GET", ["v1", "audit"]) => handle_list_audit(request, control),
-        (_, ["v1", "runs"])
+        (_, ["v1", "capabilities"])
+        | (_, ["v1", "strategies"])
+        | (_, ["v1", "strategies", _, _])
+        | (_, ["v1", "runs"])
         | (_, ["v1", "runs", "backtest"])
         | (_, ["v1", "runs", _])
         | (_, ["v1", "runs", _, "telemetry"])
@@ -1574,14 +1617,124 @@ fn method_not_allowed() -> HttpResponse {
     )
 }
 
-fn is_authorized(headers: &BTreeMap<String, String>, expected_token: &str) -> bool {
+fn handle_get_capabilities(scope: AuthScope, config: &ControlHttpConfig) -> HttpResponse {
+    let storage = config.storage_backend.as_deref().unwrap_or("unknown");
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "api_schema_version": API_SCHEMA_VERSION_V1,
+            "worker_protocol_version": WORKER_PROTOCOL_VERSION_V1,
+            "metadata_schema_version": STRATEGY_METADATA_SCHEMA_VERSION_V1,
+            "engine": "mountainsea",
+            "engine_version": env!("CARGO_PKG_VERSION"),
+            "storage_backend": storage,
+            "token_scope": scope.as_str(),
+            "read_only_token_configured": config.read_only_token.is_some(),
+            "supported_environments": [
+                { "profile": "backtest", "mode": "offline", "environment": "local" },
+                { "profile": "paper", "mode": "sandbox", "environment": "sandbox" },
+                { "profile": "paper", "mode": "venue", "environment": "testnet" },
+                { "profile": "paper", "mode": "venue", "environment": "demo" },
+                { "profile": "live", "mode": "venue", "environment": "live" }
+            ],
+            "features": {
+                "strategy_metadata": true,
+                "runtime_control": true,
+                "live_approvals": true,
+                "equity_history": false
+            }
+        }),
+    )
+}
+
+fn handle_list_strategies() -> HttpResponse {
+    let strategies = registered_strategy_catalog();
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "api_schema_version": API_SCHEMA_VERSION_V1,
+            "metadata_schema_version": STRATEGY_METADATA_SCHEMA_VERSION_V1,
+            "strategies": strategies,
+        }),
+    )
+}
+
+fn handle_get_strategy(key: &str, version: &str) -> HttpResponse {
+    match find_strategy_metadata(key, version) {
+        Some(metadata) => HttpResponse::json(200, "OK", &json!(metadata)),
+        None => HttpResponse::error(
+            404,
+            "Not Found",
+            "strategy_not_found",
+            format!("strategy {key}@{version} is not registered"),
+        ),
+    }
+}
+
+fn authenticate(
+    headers: &BTreeMap<String, String>,
+    config: &ControlHttpConfig,
+) -> Result<AuthScope, HttpResponse> {
+    if config.bearer_token.is_none() && config.read_only_token.is_none() {
+        return Ok(AuthScope::Operator);
+    }
     let Some(header) = headers.get("authorization") else {
-        return false;
+        return Err(HttpResponse::error(
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid bearer token",
+        ));
     };
     let Some(provided) = header.strip_prefix("Bearer ") else {
-        return false;
+        return Err(HttpResponse::error(
+            401,
+            "Unauthorized",
+            "unauthorized",
+            "missing or invalid bearer token",
+        ));
     };
-    constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+    if let Some(ref operator_token) = config.bearer_token
+        && constant_time_eq(provided.as_bytes(), operator_token.as_bytes())
+    {
+        return Ok(AuthScope::Operator);
+    }
+    if let Some(ref read_token) = config.read_only_token
+        && constant_time_eq(provided.as_bytes(), read_token.as_bytes())
+    {
+        return Ok(AuthScope::ReadOnly);
+    }
+    Err(HttpResponse::error(
+        401,
+        "Unauthorized",
+        "unauthorized",
+        "missing or invalid bearer token",
+    ))
+}
+
+/// Fail-closed positive allowlist of safe read-only observation and metadata routes.
+/// Worker-internal routes (`/v1/worker/*`, `/poll-stop`, `/runtime-commands`) and all
+/// mutating routes are intentionally excluded.
+fn is_read_only_route(method: &str, segments: &[&str]) -> bool {
+    if method != "GET" {
+        return false;
+    }
+    matches!(
+        segments,
+        ["v1", "capabilities"]
+            | ["v1", "strategies"]
+            | ["v1", "strategies", _, _]
+            | ["v1", "runs"]
+            | ["v1", "runs", _]
+            | ["v1", "runs", _, "telemetry"]
+            | ["v1", "runs", _, "orders"]
+            | ["v1", "runs", _, "fills"]
+            | ["v1", "audit"]
+            | ["v1", "outbox"]
+            | ["v1", "approvals"]
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

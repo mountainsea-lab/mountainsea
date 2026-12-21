@@ -87,24 +87,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let parsed = parse_args(args).map_err(|_| {
-        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>] [--storage <json|sqlite>]\nOptional env: MOUNTAINSEA_CONTROL_API_TOKEN (enables Bearer auth on /v1/*)"
+        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>] [--storage <json|sqlite>]\nOptional env:\n  MOUNTAINSEA_CONTROL_API_TOKEN  (operator Bearer auth on /v1/*)\n  MOUNTAINSEA_CONTROL_READ_TOKEN (read-only monitoring Bearer auth on safe GET /v1/* routes)"
     })?;
 
     let bearer_token = env::var("MOUNTAINSEA_CONTROL_API_TOKEN")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let auth_label = if bearer_token.is_some() {
-        "bearer-token-enabled (redacted)"
-    } else {
-        "unauthenticated"
+    let read_only_token = env::var("MOUNTAINSEA_CONTROL_READ_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let (Some(op), Some(ro)) = (&bearer_token, &read_only_token)
+        && op == ro
+    {
+        return Err(
+            "MOUNTAINSEA_CONTROL_READ_TOKEN must be distinct from MOUNTAINSEA_CONTROL_API_TOKEN"
+                .into(),
+        );
+    }
+    let auth_label = match (&bearer_token, &read_only_token) {
+        (Some(_), Some(_)) => "operator+read-only-enabled (redacted)",
+        (Some(_), None) => "operator-bearer-enabled (redacted)",
+        (None, Some(_)) => "read-only-bearer-enabled (redacted)",
+        (None, None) => "unauthenticated",
     };
 
     let shutdown = AtomicBool::new(false);
     match parsed.storage {
         StorageBackend::Json => {
             let control = Arc::new(LocalRunControl::in_state_dir(&parsed.state_dir));
-            let server =
-                ControlHttpServer::bind(&parsed.bind, control, ControlHttpConfig { bearer_token })?;
+            let server = ControlHttpServer::bind(
+                &parsed.bind,
+                control,
+                ControlHttpConfig {
+                    bearer_token,
+                    read_only_token,
+                    storage_backend: Some("json".into()),
+                },
+            )?;
             eprintln!(
                 "mountainsea-control-api listening on http://{} state_dir={} storage=json auth={}",
                 server.local_addr(),
@@ -120,7 +139,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let server = ControlHttpServer::bind(
                     &parsed.bind,
                     control,
-                    ControlHttpConfig { bearer_token },
+                    ControlHttpConfig {
+                        bearer_token,
+                        read_only_token,
+                        storage_backend: Some("sqlite".into()),
+                    },
                 )?;
                 eprintln!(
                     "mountainsea-control-api listening on http://{} state_dir={} storage=sqlite auth={}",

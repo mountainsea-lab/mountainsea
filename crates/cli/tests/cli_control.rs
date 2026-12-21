@@ -667,6 +667,7 @@ fn cli_control_remote_api_url_full_lifecycle_with_bearer_token_and_worker_lease(
         Arc::clone(&control),
         ControlHttpConfig {
             bearer_token: Some(token.into()),
+            ..ControlHttpConfig::default()
         },
     )
     .unwrap();
@@ -1106,6 +1107,7 @@ fn cli_control_live_approval_and_submission_enforces_binding_locally_and_over_ht
         Arc::clone(&control),
         ControlHttpConfig {
             bearer_token: Some(token.into()),
+            ..ControlHttpConfig::default()
         },
     )
     .unwrap();

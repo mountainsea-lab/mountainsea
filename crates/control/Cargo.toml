@@ -15,6 +15,7 @@ sqlite = ["dep:rusqlite"]
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+mountainsea-strategy = { path = "../strategy" }
 rusqlite = { version = "0.34", features = ["bundled"], optional = true }
 serde_json.workspace = true
 serde.workspace = true

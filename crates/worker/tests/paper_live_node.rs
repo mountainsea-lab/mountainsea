@@ -189,6 +189,7 @@ fn trading_worker_control_run_remote_api_url_handles_empty_outbox_and_lease_fenc
         Arc::clone(&control),
         ControlHttpConfig {
             bearer_token: Some(token.into()),
+            ..ControlHttpConfig::default()
         },
     )
     .unwrap();

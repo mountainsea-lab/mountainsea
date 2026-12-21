@@ -10,9 +10,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub mod indicators;
+pub mod metadata;
 #[cfg(feature = "nautilus")]
 pub mod native;
 pub mod strategies;
+
+pub use metadata::{
+    STRATEGY_METADATA_SCHEMA_VERSION_V1, StrategyChartHints, StrategyMetadataV1,
+    StrategyPresetMetadata, StrategyTimeframesMetadata, find_strategy_metadata,
+    registered_strategy_catalog,
+};
 
 #[cfg(feature = "nautilus")]
 pub use indicators::IndicatorCell;

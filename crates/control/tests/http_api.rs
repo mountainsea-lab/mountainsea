@@ -380,6 +380,7 @@ fn http_api_enforces_optional_bearer_token_and_keeps_healthz_open() {
         control,
         ControlHttpConfig {
             bearer_token: Some(token.into()),
+            ..ControlHttpConfig::default()
         },
     )
     .unwrap();
@@ -487,6 +488,155 @@ fn http_api_runtime_control_routes_enforce_idempotency_fencing_and_audit() {
     assert!(kinds.contains(&"runtime_control_requested"));
     assert!(kinds.contains(&"runtime_control_replayed"));
     assert!(kinds.contains(&"command_rejected"));
+
+    handle.shutdown();
+}
+
+#[test]
+fn http_api_exposes_capabilities_strategy_metadata_and_enforces_read_only_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(LocalRunControl::in_state_dir(dir.path()));
+    let op_token = "OPERATOR_SECRET_TOKEN_111";
+    let ro_token = "READ_ONLY_SECRET_TOKEN_222";
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        control,
+        ControlHttpConfig {
+            bearer_token: Some(op_token.into()),
+            read_only_token: Some(ro_token.into()),
+            storage_backend: Some("json".into()),
+        },
+    )
+    .unwrap();
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+
+    let op_auth = format!("Bearer {op_token}");
+    let ro_auth = format!("Bearer {ro_token}");
+
+    // 1. Operator submits a Paper run so observation routes have data.
+    let submit_body =
+        serde_json::to_string(&valid_paper_submit_body("ro-test-1", "idem-ro-1")).unwrap();
+    let (status, _) = send_http(addr, "POST", "/v1/runs", Some(&submit_body), Some(&op_auth));
+    assert_eq!(status, 201);
+
+    // 2. Capabilities reflect token scope accurately.
+    let (status, op_caps) = send_http(addr, "GET", "/v1/capabilities", None, Some(&op_auth));
+    assert_eq!(status, 200);
+    assert_eq!(op_caps["engine"], "mountainsea");
+    assert_eq!(op_caps["storage_backend"], "json");
+    assert_eq!(op_caps["token_scope"], "operator");
+    assert_eq!(op_caps["read_only_token_configured"], true);
+    assert_eq!(op_caps["features"]["strategy_metadata"], true);
+
+    let (status, ro_caps) = send_http(addr, "GET", "/v1/capabilities", None, Some(&ro_auth));
+    assert_eq!(status, 200);
+    assert_eq!(ro_caps["token_scope"], "read_only");
+
+    // 3. Strategy metadata catalog & detail routes succeed with read-only token.
+    let (status, strategies) = send_http(addr, "GET", "/v1/strategies", None, Some(&ro_auth));
+    assert_eq!(status, 200);
+    let list = strategies["strategies"].as_array().unwrap();
+    assert!(list.len() >= 4);
+    assert!(list.iter().any(|s| s["key"] == "native.ewo-lambo"));
+
+    let (status, ewo) = send_http(
+        addr,
+        "GET",
+        "/v1/strategies/native.ewo-lambo/1.0.0",
+        None,
+        Some(&ro_auth),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(ewo["key"], "native.ewo-lambo");
+    assert!(
+        ewo["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "s2" && p["preset_value"] == "ls_dca")
+    );
+
+    let (status, missing) = send_http(
+        addr,
+        "GET",
+        "/v1/strategies/unknown.strat/9.9.9",
+        None,
+        Some(&ro_auth),
+    );
+    assert_eq!(status, 404);
+    assert_eq!(missing["error_code"], "strategy_not_found");
+
+    // 4. All safe read-only observation routes succeed with read-only token.
+    for path in [
+        "/v1/runs",
+        "/v1/runs/ro-test-1",
+        "/v1/runs/ro-test-1/telemetry",
+        "/v1/runs/ro-test-1/orders",
+        "/v1/runs/ro-test-1/fills",
+        "/v1/audit?run_id=ro-test-1",
+        "/v1/outbox?run_id=ro-test-1",
+        "/v1/approvals",
+    ] {
+        let (status, body) = send_http(addr, "GET", path, None, Some(&ro_auth));
+        assert_eq!(status, 200, "read-only GET {path} failed: {body}");
+    }
+
+    // 5. Mutating routes AND internal worker GET routes are strictly denied (403) for read-only token.
+    let pause_body = serde_json::to_string(&json!({
+        "api_schema_version": 1,
+        "idempotency_key": "idem-ro-pause",
+        "expected_generation": 1
+    }))
+    .unwrap();
+    for (method, path, body) in [
+        ("POST", "/v1/runs", Some(submit_body.as_str())),
+        ("POST", "/v1/runs/backtest", Some("{}")),
+        (
+            "POST",
+            "/v1/runs/ro-test-1/pause",
+            Some(pause_body.as_str()),
+        ),
+        (
+            "POST",
+            "/v1/runs/ro-test-1/resume",
+            Some(pause_body.as_str()),
+        ),
+        (
+            "POST",
+            "/v1/runs/ro-test-1/cancel-orders",
+            Some(pause_body.as_str()),
+        ),
+        (
+            "POST",
+            "/v1/runs/ro-test-1/flatten",
+            Some(pause_body.as_str()),
+        ),
+        ("POST", "/v1/runs/ro-test-1/stop", Some(pause_body.as_str())),
+        ("POST", "/v1/worker/claim-start", Some("{}")),
+        ("GET", "/v1/runs/ro-test-1/poll-stop?generation=1", None),
+        (
+            "GET",
+            "/v1/runs/ro-test-1/runtime-commands?generation=1",
+            None,
+        ),
+    ] {
+        let (status, resp) = send_http(addr, method, path, body, Some(&ro_auth));
+        assert_eq!(
+            status, 403,
+            "expected 403 for read-only {method} {path}, got {status}: {resp}"
+        );
+        assert_eq!(resp["error_code"], "forbidden");
+        let text = resp.to_string();
+        assert!(!text.contains(op_token));
+        assert!(!text.contains(ro_token));
+    }
+
+    // 6. Invalid or missing token returns 401 without echoing secrets.
+    let (status, unauth) = send_http(addr, "GET", "/v1/strategies", None, Some("Bearer wrong"));
+    assert_eq!(status, 401);
+    assert!(!unauth.to_string().contains(op_token));
+    assert!(!unauth.to_string().contains(ro_token));
 
     handle.shutdown();
 }
