@@ -2769,6 +2769,7 @@ dependencies = [
  "log",
  "nautilus-core",
  "nautilus-model",
+ "nautilus-serialization",
  "parking_lot 0.13.0",
  "regex",
  "rmp-serde",

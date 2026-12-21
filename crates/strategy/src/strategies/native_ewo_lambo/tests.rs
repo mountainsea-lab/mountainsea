@@ -833,3 +833,43 @@ fn higher_tf_historical_warmup_is_order_independent_and_prevents_double_counting
     assert_eq!(act_a, act_b);
     assert_eq!(act_a, None);
 }
+
+#[cfg(feature = "nautilus")]
+#[test]
+fn nautilus_high_precision_accepts_large_crypto_bar_volumes_above_u64_cap() {
+    use std::str::FromStr;
+
+    use nautilus_model::{
+        data::{Bar, BarSpecification, BarType},
+        enums::{AggregationSource, BarAggregation, PriceType},
+        identifiers::InstrumentId as NautilusInstrumentId,
+        types::{Price, Quantity},
+    };
+
+    // 28.69B XRP volume exceeds 64-bit QuantityRaw (~18.44B) and requires 128-bit high-precision.
+    let qty =
+        Quantity::from_str("28693627898.6").expect("128-bit high-precision must parse 28.69B");
+    // Assert compile-time 128-bit high-precision is active (`u128` = 16 bytes vs 64-bit `u64` = 8 bytes).
+    assert_eq!(std::mem::size_of_val(&qty.raw()), 16);
+    assert!((qty.as_f64() - 28_693_627_898.6).abs() < 1.0);
+
+    let bar_type = BarType::new(
+        NautilusInstrumentId::from("XRPUSDT-PERP.BINANCE"),
+        BarSpecification::new(4, BarAggregation::Hour, PriceType::Last),
+        AggregationSource::External,
+    );
+    let ts_ns = 1_796_918_400_000_000_000_u64;
+    let bar = Bar::new(
+        bar_type,
+        Price::from("0.7800"),
+        Price::from("0.8000"),
+        Price::from("0.7700"),
+        Price::from("0.7900"),
+        qty,
+        ts_ns.into(),
+        ts_ns.into(),
+    );
+    let ohlcv = OhlcvBar::from(&bar);
+    assert!(ohlcv.is_valid());
+    assert!((ohlcv.volume - 28_693_627_898.6).abs() < 1.0);
+}
