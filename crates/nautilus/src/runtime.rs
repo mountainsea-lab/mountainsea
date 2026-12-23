@@ -439,9 +439,20 @@ impl PaperNodeCoordinator {
                     let registered = register_native_strategy(
                         &run_spec.strategy.key,
                         &run_spec.strategy.version,
-                        ctx,
+                        ctx.clone(),
                         &mut registrar,
                     )?;
+                    let registered = if registered {
+                        true
+                    } else {
+                        let mut host = crate::external::NativeRegistrarHost::Live(&mut registrar);
+                        crate::external::register_external_native_strategy(
+                            &run_spec.strategy.key,
+                            &run_spec.strategy.version,
+                            ctx,
+                            &mut host,
+                        )?
+                    };
                     if !registered {
                         anyhow::bail!("native Paper strategy is not registered");
                     }

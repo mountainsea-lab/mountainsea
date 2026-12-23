@@ -13,21 +13,24 @@ use mountainsea_core::{DataSubscription, InstrumentId as DomainInstrumentId};
 use mountainsea_strategy::{
     BarSnapshot, OrderSide as DomainOrderSide, QuoteSnapshot, SignalStrategy, StrategyIntent,
 };
-use nautilus_common::actor::{DataActor, DataActorNative};
+use nautilus_common::{
+    actor::DataActor,
+    actor::DataActorNative,
+    msgbus::{self, MStr, Pattern, TypedHandler, switchboard::get_event_position_topic},
+};
 #[cfg(feature = "paper-live-node")]
 use nautilus_common::timer::TimeEvent;
 #[cfg(feature = "paper-live-node")]
 use nautilus_core::DurationNanos;
 #[cfg(feature = "paper-live-node")]
 use nautilus_model::data::TradeTick;
-#[cfg(feature = "paper-live-node")]
 use nautilus_model::instruments::Instrument;
 use nautilus_model::{
     data::{Bar, QuoteTick},
-    enums::{OrderSide as NautilusOrderSide, TimeInForce},
+    enums::{OrderSide as NautilusOrderSide, PositionAdjustmentType, TimeInForce},
     events::{
         OrderAccepted, OrderCanceled, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted,
-        PositionChanged, PositionClosed, PositionOpened,
+        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
     },
     identifiers::{ClientId as NautilusClientId, InstrumentId, StrategyId},
     instruments::InstrumentAny,
@@ -94,7 +97,12 @@ pub struct SharedStrategyMetrics {
     quotes_received: AtomicUsize,
     bars_received: AtomicUsize,
     orders_submitted: AtomicUsize,
+    orders_denied: AtomicUsize,
+    orders_rejected: AtomicUsize,
     fills_observed: AtomicUsize,
+    funding_settlements: AtomicUsize,
+    net_funding_pnl_usdt: Mutex<f64>,
+    last_rejection_reason: Mutex<Option<String>>,
     filled_sides: Mutex<Vec<DomainOrderSide>>,
     fills: Mutex<Vec<RecordedFill>>,
     equity_points: Mutex<Vec<RecordedEquityPoint>>,
@@ -117,8 +125,39 @@ impl SharedStrategyMetrics {
     }
 
     #[must_use]
+    pub fn orders_denied(&self) -> usize {
+        self.orders_denied.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn orders_rejected(&self) -> usize {
+        self.orders_rejected.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn last_rejection_reason(&self) -> Option<String> {
+        self.last_rejection_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    #[must_use]
     pub fn fills_observed(&self) -> usize {
         self.fills_observed.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn funding_settlements(&self) -> usize {
+        self.funding_settlements.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn net_funding_pnl_usdt(&self) -> f64 {
+        self.net_funding_pnl_usdt
+            .lock()
+            .map(|v| *v)
+            .unwrap_or(0.0)
     }
 
     #[must_use]
@@ -172,6 +211,20 @@ impl SharedStrategyMetrics {
         self.orders_submitted.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub(crate) fn record_order_denied(&self, reason: String) {
+        self.orders_denied.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.last_rejection_reason.lock() {
+            *slot = Some(format!("denied: {reason}"));
+        }
+    }
+
+    pub(crate) fn record_order_rejected(&self, reason: String) {
+        self.orders_rejected.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.last_rejection_reason.lock() {
+            *slot = Some(format!("rejected: {reason}"));
+        }
+    }
+
     pub(crate) fn record_fill(&self, fill: RecordedFill) {
         let side = fill.side;
         self.fills_observed.fetch_add(1, Ordering::SeqCst);
@@ -180,6 +233,15 @@ impl SharedStrategyMetrics {
         }
         if let Ok(mut fills) = self.fills.lock() {
             fills.push(fill);
+        }
+    }
+
+    pub(crate) fn record_funding_settlement(&self, pnl_usdt: f64) {
+        self.funding_settlements.fetch_add(1, Ordering::SeqCst);
+        if pnl_usdt.is_finite()
+            && let Ok(mut total) = self.net_funding_pnl_usdt.lock()
+        {
+            *total += pnl_usdt;
         }
     }
 }
@@ -201,6 +263,7 @@ pub struct NautilusSharedStrategy {
     telemetry: Option<PaperTelemetrySink>,
     risk_guard: Option<SharedRiskGuard>,
     equity_tracking: Option<(f64, String)>,
+    funding_subscription: Option<(MStr<Pattern>, TypedHandler<PositionEvent>)>,
     #[cfg(feature = "paper-live-node")]
     runtime_control: Option<RuntimeControlHandle>,
     #[cfg(feature = "paper-live-node")]
@@ -250,6 +313,7 @@ impl NautilusSharedStrategy {
             telemetry: None,
             risk_guard: None,
             equity_tracking: None,
+            funding_subscription: None,
             #[cfg(feature = "paper-live-node")]
             runtime_control: None,
             #[cfg(feature = "paper-live-node")]
@@ -510,8 +574,28 @@ impl NautilusSharedStrategy {
                 let target_id = InstrumentId::from_str(&instrument_id.0).map_err(|_| {
                     anyhow::anyhow!("shared strategy emitted invalid instrument ID")
                 })?;
-                let qty = Quantity::from_str(&quantity)
+                let raw_qty = Quantity::from_str(&quantity)
                     .map_err(|_| anyhow::anyhow!("shared strategy emitted invalid quantity"))?;
+                let qty = {
+                    let cache = self.cache();
+                    if let Some(inst) = cache.instrument(&target_id)
+                        && raw_qty.precision > inst.size_precision()
+                    {
+                        let quantized = inst
+                            .try_make_qty(raw_qty.as_f64(), Some(true))
+                            .map_err(|err| {
+                                anyhow::anyhow!(
+                                    "shared strategy quantity quantization failed: {err}"
+                                )
+                            })?;
+                        if quantized.is_zero() {
+                            return Ok(());
+                        }
+                        quantized
+                    } else {
+                        raw_qty
+                    }
+                };
                 let order_side = match side {
                     DomainOrderSide::Buy => NautilusOrderSide::Buy,
                     DomainOrderSide::Sell => NautilusOrderSide::Sell,
@@ -522,6 +606,56 @@ impl NautilusSharedStrategy {
                     qty,
                     Some(TimeInForce::Gtc),
                     None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                self.submit_order(order, None, None, None)?;
+                Ok(())
+            }
+            StrategyIntent::ClosePosition { instrument_id } => {
+                let target_id = InstrumentId::from_str(&instrument_id.0).map_err(|_| {
+                    anyhow::anyhow!("shared strategy emitted invalid instrument ID")
+                })?;
+                let net_pos = self.portfolio().net_position(&target_id);
+                if net_pos.is_zero() {
+                    return Ok(());
+                }
+                let closing_side = if net_pos > Decimal::ZERO {
+                    NautilusOrderSide::Sell
+                } else {
+                    NautilusOrderSide::Buy
+                };
+                let abs_pos = net_pos.abs();
+                let abs_str = abs_pos.normalize().to_string();
+                let close_qty = {
+                    let cache = self.cache();
+                    if let Some(inst) = cache.instrument(&target_id) {
+                        let parsed_f64 = abs_str.parse::<f64>().unwrap_or(0.0);
+                        let q = inst
+                            .try_make_qty(parsed_f64, Some(false))
+                            .or_else(|_| Quantity::from_str(&abs_str))
+                            .map_err(|err| {
+                                anyhow::anyhow!("shared strategy close_qty resolution failed: {err}")
+                            })?;
+                        if q.is_zero() {
+                            return Ok(());
+                        }
+                        q
+                    } else {
+                        Quantity::from_str(&abs_str).map_err(|_| {
+                            anyhow::anyhow!("shared strategy failed to parse close_qty")
+                        })?
+                    }
+                };
+                let order = self.order().market(
+                    target_id,
+                    closing_side,
+                    close_qty,
+                    Some(TimeInForce::Gtc),
+                    Some(true),
                     None,
                     None,
                     None,
@@ -576,6 +710,7 @@ nautilus_strategy!(NautilusSharedStrategy, {
     }
 
     fn on_order_denied(&mut self, event: OrderDenied) {
+        self.metrics.record_order_denied(event.reason.to_string());
         #[cfg(feature = "paper-live-node")]
         {
             if let Some(ref telemetry) = self.telemetry {
@@ -593,11 +728,10 @@ nautilus_strategy!(NautilusSharedStrategy, {
             }
             self.sync_risk_telemetry();
         }
-        #[cfg(not(feature = "paper-live-node"))]
-        let _ = event;
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.metrics.record_order_rejected(event.reason.to_string());
         #[cfg(feature = "paper-live-node")]
         if let Some(ref telemetry) = self.telemetry {
             telemetry.record_order_event(PaperOrderEvent {
@@ -612,8 +746,6 @@ nautilus_strategy!(NautilusSharedStrategy, {
                 ts_event_ns: event.ts_event.as_u64(),
             });
         }
-        #[cfg(not(feature = "paper-live-node"))]
-        let _ = event;
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
@@ -723,6 +855,25 @@ impl DataActor for NautilusSharedStrategy {
                 self.portfolio_rc(),
                 self.clock_rc(),
             );
+        }
+        if self.funding_subscription.is_none()
+            && let Some(strategy_id) = self.core.strategy_id()
+        {
+            let pattern: MStr<Pattern> = get_event_position_topic(strategy_id).into();
+            let metrics_ref = Arc::clone(&self.metrics);
+            let handler = TypedHandler::from_with_id(
+                format!("mountainsea-shared-{strategy_id}-funding"),
+                move |event: &PositionEvent| {
+                    if let PositionEvent::PositionAdjusted(adj) = event
+                        && adj.adjustment_type == PositionAdjustmentType::Funding
+                        && let Some(pnl) = adj.pnl_change
+                    {
+                        metrics_ref.record_funding_settlement(pnl.as_f64());
+                    }
+                },
+            );
+            msgbus::subscribe_position_events(pattern, handler.clone(), None);
+            self.funding_subscription = Some((pattern, handler));
         }
         #[cfg(feature = "paper-live-node")]
         if self.runtime_control.is_some() {
@@ -930,6 +1081,9 @@ impl DataActor for NautilusSharedStrategy {
     }
 
     fn on_dispose(&mut self) -> anyhow::Result<()> {
+        if let Some((pattern, handler)) = self.funding_subscription.take() {
+            msgbus::unsubscribe_position_events(pattern, &handler);
+        }
         if self.risk_guard.is_some() {
             restore_default_risk_endpoint();
         }

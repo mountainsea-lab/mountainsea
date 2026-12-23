@@ -13,6 +13,7 @@ pub mod indicators;
 pub mod metadata;
 #[cfg(feature = "nautilus")]
 pub mod native;
+pub mod provider;
 pub mod strategies;
 
 pub use metadata::{
@@ -20,6 +21,7 @@ pub use metadata::{
     StrategyPresetMetadata, StrategyTimeframesMetadata, find_strategy_metadata,
     registered_strategy_catalog,
 };
+pub use provider::{ExternalStrategyProvider, external_provider, install_external_provider};
 
 #[cfg(feature = "nautilus")]
 pub use indicators::IndicatorCell;
@@ -93,6 +95,15 @@ pub struct BarSnapshot {
     pub ts_event_ns: u64,
 }
 
+/// Runtime-independent settled perpetual funding rate snapshot (e.g. Binance 8H funding).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FundingRateSnapshot {
+    pub instrument_id: InstrumentId,
+    /// Decimal funding rate fraction (e.g. `0.0001` = `+0.01%`; longs pay when positive).
+    pub funding_rate: f64,
+    pub ts_event_ns: u64,
+}
+
 /// Runtime-independent trading intent emitted by shared strategy logic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StrategyIntent {
@@ -101,6 +112,10 @@ pub enum StrategyIntent {
         side: OrderSide,
         quantity: String,
     },
+    /// Flattens the entire open position for `instrument_id` using the venue/portfolio's exact
+    /// live net quantity with `reduce_only = true` (prevents lot-size rounding drift / zombie
+    /// opposite micro-positions across DCA and rebalance exits).
+    ClosePosition { instrument_id: InstrumentId },
 }
 
 /// Pure, deterministic, runtime-independent signal strategy contract shared identically between
@@ -445,9 +460,16 @@ pub fn static_strategy(key: &str, version: &str) -> Result<Box<dyn Strategy>, St
             Ok(Box::<EmaCrossStrategy>::default())
         }
         _ if is_native_strategy(key, version) => static_native_strategy(key, version),
-        _ => Err(StrategyError::IncompatibleRun(
-            "strategy key or version is not statically registered".into(),
-        )),
+        _ => {
+            if let Some(provider) = external_provider()
+                && let Some(strategy) = provider.static_strategy(key, version)?
+            {
+                return Ok(strategy);
+            }
+            Err(StrategyError::IncompatibleRun(
+                "strategy key or version is not statically registered".into(),
+            ))
+        }
     }
 }
 
@@ -468,9 +490,16 @@ pub fn static_signal_strategy(
             let parsed = EmaCrossParameters::parse_and_validate(parameters)?;
             Ok(Box::new(EmaCrossStrategy::new(parsed)?))
         }
-        _ => Err(StrategyError::IncompatibleRun(
-            "strategy key or version is not statically registered".into(),
-        )),
+        _ => {
+            if let Some(provider) = external_provider()
+                && let Some(strategy) = provider.static_signal_strategy(key, version, parameters)?
+            {
+                return Ok(strategy);
+            }
+            Err(StrategyError::IncompatibleRun(
+                "strategy key or version is not statically registered".into(),
+            ))
+        }
     }
 }
 
@@ -560,6 +589,7 @@ mod ema_cross_tests {
                             assert_eq!(quantity, "0.010");
                             sides.push(side);
                         }
+                        StrategyIntent::ClosePosition { .. } => {}
                     }
                 }
             }
@@ -643,6 +673,7 @@ mod ema_cross_tests {
                             assert_eq!(&instrument_id, inst);
                             out.push(side);
                         }
+                        StrategyIntent::ClosePosition { .. } => {}
                     }
                 }
             }
@@ -694,6 +725,7 @@ mod ema_cross_tests {
             for intent in strategy.on_bar(&bar) {
                 match intent {
                     StrategyIntent::SubmitMarketOrder { side, .. } => sides.push(side),
+                    StrategyIntent::ClosePosition { .. } => {}
                 }
             }
         }

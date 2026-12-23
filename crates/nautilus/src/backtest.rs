@@ -35,7 +35,7 @@ use nautilus_execution::models::{
     latency::{LatencyModelAny, StaticLatencyModel},
 };
 use nautilus_model::{
-    data::{Bar, BarType, Data, QuoteTick, order::BookOrder},
+    data::{Bar, BarType, Data, FundingRateUpdate, QuoteTick, order::BookOrder},
     enums::{AccountType, BookType, OmsType, OrderSide as NautilusOrderSide},
     identifiers::{InstrumentId, StrategyId, Symbol, TraderId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
@@ -117,7 +117,7 @@ impl Drop for EngineDisposeGuard {
     }
 }
 
-struct BacktestEngineStrategyRegistrar<'a>(&'a mut BacktestEngine);
+pub struct BacktestEngineStrategyRegistrar<'a>(pub(crate) &'a mut BacktestEngine);
 
 impl NativeStrategyRegistrar for BacktestEngineStrategyRegistrar<'_> {
     fn register_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
@@ -133,6 +133,25 @@ impl NativeStrategyRegistrar for BacktestEngineStrategyRegistrar<'_> {
     }
 }
 
+fn resolve_or_register_crypto_currency(
+    code: &str,
+    field: &'static str,
+) -> Result<Currency, BacktestEngineError> {
+    if let Ok(currency) = Currency::from_str(code) {
+        return Ok(currency);
+    }
+    let currency = Currency::new_checked(
+        code,
+        8,
+        0,
+        code,
+        nautilus_model::enums::CurrencyType::Crypto,
+    )
+    .map_err(|_| BacktestEngineError::InvalidInstrument { field })?;
+    let _ = Currency::register(currency, false);
+    Ok(currency)
+}
+
 /// Constructs a Nautilus [`InstrumentAny::CryptoPerpetual`] from a validated domain
 /// [`BacktestInstrumentSpec`].
 pub fn build_backtest_instrument(
@@ -142,11 +161,8 @@ pub fn build_backtest_instrument(
         InstrumentId::from_str(&spec.id.0).map_err(|_| BacktestEngineError::InvalidInstrument {
             field: "instrument.id",
         })?;
-    let base_currency = Currency::from_str(&spec.base_currency).map_err(|_| {
-        BacktestEngineError::InvalidInstrument {
-            field: "instrument.base_currency",
-        }
-    })?;
+    let base_currency =
+        resolve_or_register_crypto_currency(&spec.base_currency, "instrument.base_currency")?;
     let quote_currency = Currency::from_str(&spec.quote_currency).map_err(|_| {
         BacktestEngineError::InvalidInstrument {
             field: "instrument.quote_currency",
@@ -507,12 +523,22 @@ pub fn run_backtest_with_quotes(
         ));
     }
     let data: Vec<Data> = quotes.into_iter().map(Data::Quote).collect();
-    run_backtest_engine_data(spec, vec![DataSubscription::Quotes], data)
+    run_backtest_engine_data(spec, &[], vec![DataSubscription::Quotes], data)
 }
 
 /// Executes an offline deterministic backtest using in-memory [`Bar`] rows.
 pub fn run_backtest_with_bars(
     spec: &BacktestRunSpec,
+    bars: Vec<Bar>,
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    run_backtest_with_multi_instrument_bars(spec, &[], bars)
+}
+
+/// Executes an offline deterministic backtest across one primary instrument (`spec.instrument`)
+/// plus optional additional perpetual instruments using in-memory Nautilus [`Bar`] rows.
+pub fn run_backtest_with_multi_instrument_bars(
+    spec: &BacktestRunSpec,
+    extra_instruments: &[BacktestInstrumentSpec],
     bars: Vec<Bar>,
 ) -> Result<BacktestExecutionOutput, BacktestEngineError> {
     validate_backtest_static(spec)
@@ -526,21 +552,170 @@ pub fn run_backtest_with_bars(
         BacktestEngineError::InvalidSpec("bar_interval is required for bar_csv backtests".into())
     })?;
     let data: Vec<Data> = bars.into_iter().map(Data::Bar).collect();
-    run_backtest_engine_data(spec, vec![DataSubscription::Bars(interval)], data)
+    run_backtest_engine_data(
+        spec,
+        extra_instruments,
+        vec![DataSubscription::Bars(interval)],
+        data,
+    )
+}
+
+/// Converts runtime-independent [`mountainsea_strategy::BarSnapshot`] rows into precision-aligned
+/// Nautilus [`Bar`]s and executes a deterministic single- or multi-instrument `BacktestEngine` run.
+pub fn run_backtest_with_bar_snapshots(
+    spec: &BacktestRunSpec,
+    extra_instruments: &[BacktestInstrumentSpec],
+    snapshots: &[mountainsea_strategy::BarSnapshot],
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    run_backtest_with_bar_and_funding_snapshots(spec, extra_instruments, snapshots, &[])
+}
+
+/// Converts runtime-independent [`mountainsea_strategy::BarSnapshot`] and optional settled
+/// [`mountainsea_strategy::FundingRateSnapshot`] rows into Nautilus `Data::Bar` +
+/// `Data::FundingRate` events and executes a deterministic single- or multi-instrument
+/// `BacktestEngine` run with native perpetual funding settlement.
+pub fn run_backtest_with_bar_and_funding_snapshots(
+    spec: &BacktestRunSpec,
+    extra_instruments: &[BacktestInstrumentSpec],
+    snapshots: &[mountainsea_strategy::BarSnapshot],
+    funding_snapshots: &[mountainsea_strategy::FundingRateSnapshot],
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    validate_backtest_static(spec)
+        .map_err(|err| BacktestEngineError::InvalidSpec(err.to_string()))?;
+    if snapshots.is_empty() {
+        return Err(BacktestEngineError::DataLoad(
+            "at least one bar is required for backtest execution".into(),
+        ));
+    }
+    let interval = spec.data.bar_interval.ok_or_else(|| {
+        BacktestEngineError::InvalidSpec("bar_interval is required for bar_csv backtests".into())
+    })?;
+
+    let mut meta_by_id: BTreeMap<&str, (InstrumentId, BarType, u8, u8)> = BTreeMap::new();
+    for inst_spec in std::iter::once(&spec.instrument).chain(extra_instruments.iter()) {
+        let inst_id = InstrumentId::from_str(&inst_spec.id.0).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.id",
+            }
+        })?;
+        let bar_type = to_nautilus_bar_type(inst_id, interval);
+        meta_by_id.insert(
+            inst_spec.id.0.as_str(),
+            (
+                inst_id,
+                bar_type,
+                inst_spec.price_precision,
+                inst_spec.size_precision,
+            ),
+        );
+    }
+
+    let mut data: Vec<Data> = Vec::with_capacity(snapshots.len() + funding_snapshots.len());
+    let mut min_bar_ts = u64::MAX;
+    let mut max_bar_ts = 0_u64;
+    for snap in snapshots {
+        if snap.interval != interval {
+            continue;
+        }
+        let Some(&(_, bar_type, px_prec, sz_prec)) = meta_by_id.get(snap.instrument_id.0.as_str())
+        else {
+            return Err(BacktestEngineError::DataLoad(format!(
+                "bar instrument {} is not registered in backtest instrument list",
+                snap.instrument_id.0
+            )));
+        };
+        if !(snap.open.is_finite()
+            && snap.high.is_finite()
+            && snap.low.is_finite()
+            && snap.close.is_finite()
+            && snap.volume.is_finite())
+        {
+            continue;
+        }
+        min_bar_ts = min_bar_ts.min(snap.ts_event_ns);
+        max_bar_ts = max_bar_ts.max(snap.ts_event_ns);
+        let open = Price::new(snap.open, px_prec);
+        let close = Price::new(snap.close, px_prec);
+        let high = Price::new(snap.high, px_prec).max(open).max(close);
+        let low = Price::new(snap.low, px_prec).min(open).min(close);
+        let volume = Quantity::new(snap.volume.max(0.0), sz_prec);
+        let ts = UnixNanos::from(snap.ts_event_ns);
+        let bar = Bar::new_checked(bar_type, open, high, low, close, volume, ts, ts).map_err(
+            |err| {
+                BacktestEngineError::DataLoad(format!(
+                    "invalid OHLC bar for {} at {}: {err}",
+                    snap.instrument_id.0, snap.ts_event_ns
+                ))
+            },
+        )?;
+        data.push(Data::Bar(bar));
+    }
+
+    if data.is_empty() {
+        return Err(BacktestEngineError::DataLoad(
+            "at least one bar is required for backtest execution".into(),
+        ));
+    }
+
+    // Append funding updates after bars so bars sharing an exact boundary timestamp execute
+    // before settlement, matching Binance's bar-close + 8H funding boundary ordering.
+    for funding in funding_snapshots {
+        if !funding.funding_rate.is_finite()
+            || funding.ts_event_ns < min_bar_ts
+            || funding.ts_event_ns > max_bar_ts
+        {
+            continue;
+        }
+        let Some(&(inst_id, _, _, _)) = meta_by_id.get(funding.instrument_id.0.as_str()) else {
+            continue;
+        };
+        let Ok(rate_dec) = Decimal::from_str(&format!("{:.10}", funding.funding_rate)) else {
+            continue;
+        };
+        let ts = UnixNanos::from(funding.ts_event_ns);
+        let update = FundingRateUpdate::new(inst_id, rate_dec, Some(480), Some(ts), ts, ts);
+        data.push(Data::FundingRate(update));
+    }
+
+    run_backtest_engine_data(
+        spec,
+        extra_instruments,
+        vec![DataSubscription::Bars(interval)],
+        data,
+    )
 }
 
 fn run_backtest_engine_data(
     spec: &BacktestRunSpec,
+    extra_instruments: &[BacktestInstrumentSpec],
     subscriptions: Vec<DataSubscription>,
     data: Vec<Data>,
 ) -> Result<BacktestExecutionOutput, BacktestEngineError> {
     let spec_hash = canonical_backtest_spec_hash(spec);
-    let instrument = build_backtest_instrument(&spec.instrument)?;
-    let instrument_id = InstrumentId::from_str(&spec.instrument.id.0).map_err(|_| {
+    let mut instruments = Vec::with_capacity(1 + extra_instruments.len());
+    let mut instrument_ids = Vec::with_capacity(1 + extra_instruments.len());
+
+    let primary_inst = build_backtest_instrument(&spec.instrument)?;
+    let primary_id = InstrumentId::from_str(&spec.instrument.id.0).map_err(|_| {
         BacktestEngineError::InvalidInstrument {
             field: "instrument.id",
         }
     })?;
+    instruments.push(primary_inst);
+    instrument_ids.push(primary_id);
+
+    for extra in extra_instruments {
+        let extra_id = InstrumentId::from_str(&extra.id.0).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.id",
+            }
+        })?;
+        if instrument_ids.contains(&extra_id) {
+            continue;
+        }
+        instruments.push(build_backtest_instrument(extra)?);
+        instrument_ids.push(extra_id);
+    }
 
     let venue_config = build_venue_config(spec)?;
 
@@ -557,13 +732,15 @@ fn run_backtest_engine_data(
         .0
         .add_venue(venue_config)
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
-    guard
-        .0
-        .add_instrument(&instrument)
-        .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+    for inst in &instruments {
+        guard
+            .0
+            .add_instrument(inst)
+            .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
+    }
 
     let (metrics, risk_guard) =
-        attach_backtest_strategy(&mut guard.0, spec, vec![instrument_id], subscriptions)?;
+        attach_backtest_strategy(&mut guard.0, spec, instrument_ids.clone(), subscriptions)?;
 
     guard
         .0
@@ -577,7 +754,15 @@ fn run_backtest_engine_data(
         .run(start, end, Some(spec.run_id.0.clone()), false)
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
 
-    extract_backtest_output(&guard.0, spec, spec_hash, &metrics, &risk_guard)
+    let mut output = extract_backtest_output(&guard.0, spec, spec_hash, &metrics, &risk_guard)?;
+    if instrument_ids.len() > 1 {
+        output.instrument_id = instrument_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("+");
+    }
+    Ok(output)
 }
 
 pub(crate) fn attach_backtest_strategy(
@@ -652,10 +837,22 @@ pub(crate) fn attach_backtest_strategy(
         let registered = register_native_strategy(
             &spec.strategy.key,
             &spec.strategy.version,
-            ctx,
+            ctx.clone(),
             &mut registrar,
         )
         .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?;
+        let registered = if registered {
+            true
+        } else {
+            let mut host = crate::external::NativeRegistrarHost::Backtest(&mut registrar);
+            crate::external::register_external_native_strategy(
+                &spec.strategy.key,
+                &spec.strategy.version,
+                ctx,
+                &mut host,
+            )
+            .map_err(|err| BacktestEngineError::InvalidStrategy(err.to_string()))?
+        };
         if !registered {
             return Err(BacktestEngineError::InvalidStrategy(
                 "native strategy key or version is not registered".into(),
@@ -698,7 +895,32 @@ pub(crate) fn extract_backtest_output(
         .map_err(|err| BacktestEngineError::EngineExecution(err.to_string()))?;
     let canonical_result = canonical.as_value().clone();
 
-    let summary: BTreeMap<String, String> = result.summary.into_iter().collect();
+    let mut summary: BTreeMap<String, String> = result.summary.into_iter().collect();
+    if metrics.orders_denied() > 0 {
+        summary.insert(
+            "orders_denied".into(),
+            metrics.orders_denied().to_string(),
+        );
+    }
+    if metrics.orders_rejected() > 0 {
+        summary.insert(
+            "orders_rejected".into(),
+            metrics.orders_rejected().to_string(),
+        );
+    }
+    if let Some(reason) = metrics.last_rejection_reason() {
+        summary.insert("last_order_rejection".into(), reason);
+    }
+    if metrics.funding_settlements() > 0 {
+        summary.insert(
+            "funding_settlements".into(),
+            metrics.funding_settlements().to_string(),
+        );
+        summary.insert(
+            "net_funding_pnl_usdt".into(),
+            format!("{:.4}", metrics.net_funding_pnl_usdt()),
+        );
+    }
     let stats_pnls: BTreeMap<String, BTreeMap<String, f64>> = result
         .stats_pnls
         .into_iter()

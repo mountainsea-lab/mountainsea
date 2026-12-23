@@ -375,15 +375,20 @@ fn smoke_exec_tester_metadata() -> StrategyMetadataV1 {
     }
 }
 
-/// Returns metadata descriptors for all statically registered strategies in MountainSea.
+/// Returns metadata descriptors for all statically registered strategies in MountainSea,
+/// plus any external strategies registered via [`crate::install_external_provider`].
 #[must_use]
 pub fn registered_strategy_catalog() -> Vec<StrategyMetadataV1> {
-    vec![
+    let mut catalog = vec![
         native_ewo_lambo_metadata(),
         native_bar_ema_metadata(),
         ema_cross_metadata(),
         smoke_exec_tester_metadata(),
-    ]
+    ];
+    if let Some(provider) = crate::external_provider() {
+        catalog.extend(provider.metadata_catalog());
+    }
+    catalog
 }
 
 /// Resolves metadata for a specific `(key, version)` strategy, if statically registered.

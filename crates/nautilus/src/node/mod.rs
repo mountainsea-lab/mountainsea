@@ -544,10 +544,22 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         let registered = mountainsea_strategy::register_native_strategy(
             &strategy_key,
             &strategy_version,
-            ctx,
+            ctx.clone(),
             &mut DryRunNativeRegistrar,
         )
         .map_err(|err| anyhow::anyhow!("native Paper strategy validation failed: {err}"))?;
+        let registered = if registered {
+            true
+        } else {
+            let mut host = crate::external::NativeRegistrarHost::DryRun;
+            crate::external::register_external_native_strategy(
+                &strategy_key,
+                &strategy_version,
+                ctx,
+                &mut host,
+            )
+            .map_err(|err| anyhow::anyhow!("external native Paper strategy validation failed: {err}"))?
+        };
         if !registered {
             return Err(anyhow::anyhow!("native Paper strategy is not registered"));
         }

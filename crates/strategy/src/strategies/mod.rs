@@ -32,14 +32,14 @@ use crate::{Strategy, StrategyError};
 use crate::native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
 
 /// Returns `true` when `(key, version)` identifies a statically registered native Nautilus
-/// custom strategy under [`crate::strategies`].
+/// custom strategy under [`crate::strategies`] or an installed [`crate::ExternalStrategyProvider`].
 #[must_use]
 pub fn is_native_strategy(key: &str, version: &str) -> bool {
     matches!(
         (key, version),
         (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION)
             | (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION)
-    )
+    ) || crate::external_provider().is_some_and(|provider| provider.is_native_strategy(key, version))
 }
 
 /// Resolves the zero-Nautilus metadata/validation wrapper for a native custom strategy.
@@ -52,9 +52,17 @@ pub fn static_native_strategy(
         (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION) => {
             Ok(Box::<NativeEwoLamboSpec>::default())
         }
-        _ => Err(StrategyError::IncompatibleRun(
-            "native strategy key or version is not statically registered".into(),
-        )),
+        _ => {
+            if let Some(provider) = crate::external_provider()
+                && provider.is_native_strategy(key, version)
+                && let Some(spec) = provider.static_strategy(key, version)?
+            {
+                return Ok(spec);
+            }
+            Err(StrategyError::IncompatibleRun(
+                "native strategy key or version is not statically registered".into(),
+            ))
+        }
     }
 }
 

@@ -512,8 +512,14 @@ pub fn format_spec_hash_hex(hash: SpecHash) -> String {
 mod engine_runner {
     use std::{fs, path::Path};
 
-    use mountainsea_core::{BacktestRunSpec, config::parse_backtest_run_file_safe};
-    use mountainsea_nautilus::{BacktestExecutionOutput, run_backtest_from_spec};
+    use mountainsea_core::{
+        BacktestInstrumentSpec, BacktestRunSpec, config::parse_backtest_run_file_safe,
+    };
+    use mountainsea_nautilus::{
+        BacktestExecutionOutput, run_backtest_from_spec,
+        run_backtest_with_bar_and_funding_snapshots, run_backtest_with_bar_snapshots,
+    };
+    use mountainsea_strategy::{BarSnapshot, FundingRateSnapshot};
 
     use crate::{
         BACKTEST_REPORT_SCHEMA_VERSION_V1, BacktestFillRecord, BacktestOrchestrationError,
@@ -532,6 +538,35 @@ mod engine_runner {
         validate_backtest_spec(spec)?;
         let output = run_backtest_from_spec(spec, base_dir)
             .map_err(|err| BacktestOrchestrationError::Execution(err.to_string()))?;
+        Ok(report_from_output(spec, output))
+    }
+
+    /// Executes an offline deterministic single- or multi-instrument `BacktestEngine` run using
+    /// in-memory [`BarSnapshot`] rows, returning a versioned [`BacktestReportV1`].
+    pub fn execute_backtest_with_bar_snapshots(
+        spec: &BacktestRunSpec,
+        extra_instruments: &[BacktestInstrumentSpec],
+        bars: &[BarSnapshot],
+    ) -> Result<BacktestReportV1, BacktestOrchestrationError> {
+        validate_backtest_spec(spec)?;
+        let output = run_backtest_with_bar_snapshots(spec, extra_instruments, bars)
+            .map_err(|err| BacktestOrchestrationError::Execution(err.to_string()))?;
+        Ok(report_from_output(spec, output))
+    }
+
+    /// Executes an offline deterministic single- or multi-instrument `BacktestEngine` run using
+    /// in-memory [`BarSnapshot`] and settled [`FundingRateSnapshot`] rows (native 8H perpetual
+    /// funding cashflow settlement), returning a versioned [`BacktestReportV1`].
+    pub fn execute_backtest_with_bar_and_funding_snapshots(
+        spec: &BacktestRunSpec,
+        extra_instruments: &[BacktestInstrumentSpec],
+        bars: &[BarSnapshot],
+        funding: &[FundingRateSnapshot],
+    ) -> Result<BacktestReportV1, BacktestOrchestrationError> {
+        validate_backtest_spec(spec)?;
+        let output =
+            run_backtest_with_bar_and_funding_snapshots(spec, extra_instruments, bars, funding)
+                .map_err(|err| BacktestOrchestrationError::Execution(err.to_string()))?;
         Ok(report_from_output(spec, output))
     }
 
@@ -646,7 +681,10 @@ mod engine_runner {
 }
 
 #[cfg(feature = "backtest-engine")]
-pub use engine_runner::{execute_backtest_file, execute_backtest_spec};
+pub use engine_runner::{
+    execute_backtest_file, execute_backtest_spec, execute_backtest_with_bar_and_funding_snapshots,
+    execute_backtest_with_bar_snapshots,
+};
 #[cfg(feature = "parquet-catalog")]
 pub use mountainsea_nautilus::{
     CatalogError, CatalogImportRequest, import_csv_to_parquet_catalog, inspect_parquet_catalog,

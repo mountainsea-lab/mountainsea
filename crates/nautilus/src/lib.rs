@@ -8,6 +8,8 @@ mod builders;
 mod capabilities;
 #[cfg(feature = "parquet-catalog")]
 mod catalog;
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+pub mod external;
 #[cfg(feature = "paper-live-node")]
 mod node;
 #[cfg(feature = "paper-live-node")]
@@ -31,7 +33,8 @@ mod telemetry;
 pub use backtest::{
     BacktestEngineError, BacktestExecutionOutput, build_backtest_instrument, load_bars_csv,
     load_quote_ticks_csv, parse_bars_csv, parse_quote_ticks_csv, run_backtest_from_spec,
-    run_backtest_with_bars, run_backtest_with_quotes,
+    run_backtest_with_bar_and_funding_snapshots, run_backtest_with_bar_snapshots,
+    run_backtest_with_bars, run_backtest_with_multi_instrument_bars, run_backtest_with_quotes,
 };
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient, DataProxyUrl,
@@ -45,6 +48,10 @@ pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capab
 pub use catalog::{
     CatalogError, CatalogImportRequest, import_csv_to_parquet_catalog, inspect_parquet_catalog,
     run_backtest_from_parquet_catalog,
+};
+#[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
+pub use external::{
+    ExternalNativeStrategyProvider, NativeRegistrarHost, install_external_native_provider,
 };
 #[cfg(feature = "paper-live-node")]
 pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
