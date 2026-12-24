@@ -806,6 +806,12 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
             RuntimeControlAction::FlattenPositions,
             control,
         ),
+        ("POST", ["v1", "runs", run_id, "flatten-unhedged"]) => handle_runtime_control(
+            request,
+            run_id,
+            RuntimeControlAction::FlattenUnhedged,
+            control,
+        ),
         ("POST", ["v1", "runs", run_id, "heartbeat"]) => {
             handle_worker_heartbeat(request, run_id, control)
         }
@@ -845,6 +851,7 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         | (_, ["v1", "runs", _, "resume"])
         | (_, ["v1", "runs", _, "cancel-orders"])
         | (_, ["v1", "runs", _, "flatten"])
+        | (_, ["v1", "runs", _, "flatten-unhedged"])
         | (_, ["v1", "runs", _, "approve"])
         | (_, ["v1", "runs", _, "heartbeat"])
         | (_, ["v1", "runs", _, "state"])

@@ -941,6 +941,7 @@ pub(crate) fn attach_backtest_strategy(
             subscriptions,
             bar_types,
             parameters: spec.strategy_parameters.clone(),
+            metrics_sink: None,
         };
         let mut registrar = BacktestEngineStrategyRegistrar(engine);
         let registered = register_native_strategy(

@@ -419,6 +419,11 @@ impl NautilusSharedStrategy {
                 total_pnl: portfolio
                     .total_pnl(&instrument_id)
                     .map(|money| money.to_string()),
+                condition_id: crate::observer::extract_polymarket_condition_id(&instrument_id),
+                outcome: None,
+                expiration_ns: None,
+                best_bid: None,
+                best_ask: None,
             })
             .collect();
         telemetry.update_portfolio(account, positions);
@@ -553,6 +558,17 @@ impl NautilusSharedStrategy {
                                 "submitted reduce_only flatten for {flattened} open instrument(s)"
                             ),
                         ),
+                    }
+                }
+                RuntimeControlCommandKind::FlattenUnhedged => {
+                    match crate::runtime::flatten_unhedged_on_strategy(self, &instruments) {
+                        Ok(flattened) => (
+                            true,
+                            format!(
+                                "submitted unhedged-excess flatten for {flattened} instrument(s) (matched pairs preserved)"
+                            ),
+                        ),
+                        Err(err) => (false, err.to_string()),
                     }
                 }
             };

@@ -24,6 +24,16 @@ pub struct ControlPositionSnapshot {
     pub unrealized_pnl: Option<String>,
     pub realized_pnl: Option<String>,
     pub total_pnl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_bid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_ask: Option<String>,
 }
 
 /// Point-in-time venue account equity, locked balance, and PnL projection.
@@ -65,6 +75,8 @@ pub struct ControlTelemetrySummary {
     pub risk_kill_switch_tripped: bool,
     #[serde(default)]
     pub risk_denials: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_metrics: Option<serde_json::Value>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -665,5 +677,52 @@ mod tests {
         let err = store.list_fills(&TelemetryQuery::default()).unwrap_err();
         assert!(!err.to_string().contains("TELEM_SECRET_SENTINEL"));
         assert!(err.to_string().contains("line 1"));
+    }
+
+    #[test]
+    fn telemetry_summary_and_position_metadata_remain_backward_compatible() {
+        let legacy_json = serde_json::json!({
+            "quotes_received": 3,
+            "trades_received": 1,
+            "bars_received": 0,
+            "orders_submitted": 1,
+            "orders_accepted": 1,
+            "orders_rejected": 0,
+            "orders_canceled": 0,
+            "fills_observed": 1,
+            "last_quote_bid": "0.49",
+            "last_quote_ask": "0.51",
+            "last_trade_price": null,
+            "last_market_data_ts_ns": 123,
+            "account": null,
+            "positions": [{
+                "instrument_id": "BTCUSDT-PERP.BINANCE",
+                "net_position": "0.01",
+                "net_exposure": null,
+                "unrealized_pnl": null,
+                "realized_pnl": null,
+                "total_pnl": null
+            }],
+            "updated_at_unix_ms": 999
+        });
+        let decoded: ControlTelemetrySummary = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded.strategy_metrics, None);
+        assert_eq!(decoded.positions[0].condition_id, None);
+        assert_eq!(decoded.positions[0].best_bid, None);
+
+        let mut enriched = decoded;
+        enriched.strategy_metrics = Some(serde_json::json!({
+            "kind": "pair_arb",
+            "pairs_locked": 2
+        }));
+        enriched.positions[0].condition_id = Some("0xabc".into());
+        enriched.positions[0].outcome = Some("Yes".into());
+        enriched.positions[0].expiration_ns = Some(1_800_000_000_000_000_000);
+        enriched.positions[0].best_bid = Some("0.48".into());
+        enriched.positions[0].best_ask = Some("0.50".into());
+
+        let roundtrip: ControlTelemetrySummary =
+            serde_json::from_str(&serde_json::to_string(&enriched).unwrap()).unwrap();
+        assert_eq!(roundtrip, enriched);
     }
 }

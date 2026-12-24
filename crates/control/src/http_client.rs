@@ -351,6 +351,7 @@ impl ControlHttpClient {
             RuntimeControlAction::ResumeStrategy => "resume",
             RuntimeControlAction::CancelOpenOrders => "cancel-orders",
             RuntimeControlAction::FlattenPositions => "flatten",
+            RuntimeControlAction::FlattenUnhedged => "flatten-unhedged",
         };
         let path = format!(
             "/v1/runs/{}/{route_action}",

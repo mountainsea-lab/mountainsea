@@ -284,6 +284,7 @@ fn run_control(args: &[String]) -> Result<String, CliError> {
         "resume" => run_runtime_control(rest, RuntimeControlAction::ResumeStrategy),
         "cancel-orders" => run_runtime_control(rest, RuntimeControlAction::CancelOpenOrders),
         "flatten" => run_runtime_control(rest, RuntimeControlAction::FlattenPositions),
+        "flatten-unhedged" => run_runtime_control(rest, RuntimeControlAction::FlattenUnhedged),
         "record-state" => run_record_state(rest),
         "record-backtest-report" => run_record_backtest_report(rest),
         "status" => run_status(rest),

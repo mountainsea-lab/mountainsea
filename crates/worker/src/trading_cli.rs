@@ -1242,6 +1242,7 @@ fn drive_claimed_trading_run(
                 strategy_paused: delta.snapshot.strategy_paused,
                 risk_kill_switch_tripped: delta.snapshot.risk_kill_switch_tripped,
                 risk_denials: delta.snapshot.risk_denials,
+                strategy_metrics: delta.snapshot.strategy_metrics,
                 last_quote_bid: delta.snapshot.last_quote_bid,
                 last_quote_ask: delta.snapshot.last_quote_ask,
                 last_trade_price: delta.snapshot.last_trade_price,
@@ -1266,6 +1267,11 @@ fn drive_claimed_trading_run(
                         unrealized_pnl: pos.unrealized_pnl,
                         realized_pnl: pos.realized_pnl,
                         total_pnl: pos.total_pnl,
+                        condition_id: pos.condition_id,
+                        outcome: pos.outcome,
+                        expiration_ns: pos.expiration_ns,
+                        best_bid: pos.best_bid,
+                        best_ask: pos.best_ask,
                     })
                     .collect(),
                 new_orders: delta
@@ -1317,6 +1323,9 @@ fn drive_claimed_trading_run(
                         RuntimeControlAction::FlattenPositions => {
                             mountainsea_trading::RuntimeControlCommandKind::FlattenPositions
                         }
+                        RuntimeControlAction::FlattenUnhedged => {
+                            mountainsea_trading::RuntimeControlCommandKind::FlattenUnhedged
+                        }
                     };
                     handle.enqueue(cmd.command_id, kind);
                 }
@@ -1334,6 +1343,9 @@ fn drive_claimed_trading_run(
                     }
                     mountainsea_trading::RuntimeControlCommandKind::FlattenPositions => {
                         RuntimeControlAction::FlattenPositions
+                    }
+                    mountainsea_trading::RuntimeControlCommandKind::FlattenUnhedged => {
+                        RuntimeControlAction::FlattenUnhedged
                     }
                 };
                 let _ = rc_ctl.ack_runtime_command(RuntimeCommandAck {

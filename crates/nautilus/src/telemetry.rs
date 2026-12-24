@@ -44,6 +44,11 @@ pub struct PaperPositionSnapshot {
     pub unrealized_pnl: Option<String>,
     pub realized_pnl: Option<String>,
     pub total_pnl: Option<String>,
+    pub condition_id: Option<String>,
+    pub outcome: Option<String>,
+    pub expiration_ns: Option<u64>,
+    pub best_bid: Option<String>,
+    pub best_ask: Option<String>,
 }
 
 /// Point-in-time venue account equity, locked balance, and PnL snapshot.
@@ -78,6 +83,7 @@ pub struct PaperTelemetrySnapshot {
     pub strategy_paused: bool,
     pub risk_kill_switch_tripped: bool,
     pub risk_denials: u64,
+    pub strategy_metrics: Option<serde_json::Value>,
 }
 
 /// Incremental telemetry batch returned by [`PaperTelemetryHandle::drain_delta`].
@@ -130,6 +136,21 @@ impl PaperTelemetrySink {
             guard.snapshot.quotes_received = guard.snapshot.quotes_received.saturating_add(1);
             guard.snapshot.last_quote_bid = Some(bid);
             guard.snapshot.last_quote_ask = Some(ask);
+            guard.snapshot.last_market_data_ts_ns = Some(ts_event_ns);
+            guard.version = guard.version.saturating_add(1);
+        }
+    }
+
+    /// Updates top-of-book bid/ask and latest market-data timestamp from an L2 book delta without
+    /// mutating `quotes_received`.
+    pub fn record_book_top(&self, bid: Option<String>, ask: Option<String>, ts_event_ns: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(bid) = bid {
+                guard.snapshot.last_quote_bid = Some(bid);
+            }
+            if let Some(ask) = ask {
+                guard.snapshot.last_quote_ask = Some(ask);
+            }
             guard.snapshot.last_market_data_ts_ns = Some(ts_event_ns);
             guard.version = guard.version.saturating_add(1);
         }
@@ -217,6 +238,15 @@ impl PaperTelemetrySink {
             guard.snapshot.strategy_paused = strategy_paused;
             guard.snapshot.risk_kill_switch_tripped = risk_kill_switch_tripped;
             guard.snapshot.risk_denials = risk_denials;
+            guard.version = guard.version.saturating_add(1);
+        }
+    }
+
+    pub fn update_strategy_metrics(&self, metrics: Option<serde_json::Value>) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.snapshot.strategy_metrics != metrics
+        {
+            guard.snapshot.strategy_metrics = metrics;
             guard.version = guard.version.saturating_add(1);
         }
     }

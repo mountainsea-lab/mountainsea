@@ -877,6 +877,7 @@ async fn native_bar_ema_strategy_matches_between_backtest_engine_and_paper_sandb
                 subscriptions,
                 bar_types: vec![bar_type],
                 parameters: strategy_parameters,
+                metrics_sink: None,
             };
             let mut registrar = LiveNodeStrategyRegistrar::new(node);
             let registered =
@@ -1243,6 +1244,7 @@ async fn paper_sandbox_runtime_control_pause_cancel_flatten_resume_and_stop() {
                 subscriptions,
                 bar_types: vec![bar_type],
                 parameters: strategy_parameters,
+                metrics_sink: None,
             };
             let mut registrar = LiveNodeStrategyRegistrar::with_actions(node, target_actions);
             assert!(register_native_strategy(
@@ -1731,6 +1733,7 @@ async fn polymarket_native_quote_mm_backtest_and_paper_sandbox_parity() {
                 subscriptions: vec![DataSubscription::Quotes],
                 bar_types: Vec::new(),
                 parameters: strategy_params,
+                metrics_sink: None,
             };
             let mut registrar = LiveNodeStrategyRegistrar::new(node);
             let registered =

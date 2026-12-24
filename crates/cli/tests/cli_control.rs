@@ -429,7 +429,13 @@ fn cli_control_telemetry_orders_and_fills_inspect_persisted_paper_observations()
                 unrealized_pnl: Some("0.20 USDT".into()),
                 realized_pnl: Some("0.00 USDT".into()),
                 total_pnl: Some("0.20 USDT".into()),
+                condition_id: None,
+                outcome: None,
+                expiration_ns: None,
+                best_bid: None,
+                best_ask: None,
             }],
+            strategy_metrics: None,
             new_orders: vec![OrderEventInput {
                 client_order_id: "O-CLI-1".into(),
                 venue_order_id: Some("V-CLI-1".into()),
@@ -770,6 +776,7 @@ fn cli_control_remote_api_url_full_lifecycle_with_bearer_token_and_worker_lease(
                 strategy_paused: false,
                 risk_kill_switch_tripped: false,
                 risk_denials: 0,
+                strategy_metrics: None,
                 new_orders: vec![OrderEventInput {
                     client_order_id: "O-REMOTE-1".into(),
                     venue_order_id: None,

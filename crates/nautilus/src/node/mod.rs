@@ -658,6 +658,7 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
             subscriptions: data_client.subscriptions.clone(),
             bar_types,
             parameters: spec.strategy_parameters.clone(),
+            metrics_sink: None,
         };
         let registered = mountainsea_strategy::register_native_strategy(
             &strategy_key,

@@ -68,6 +68,7 @@ pub enum IdempotencyOperation {
     ResumeStrategy,
     CancelOpenOrders,
     FlattenPositions,
+    FlattenUnhedged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

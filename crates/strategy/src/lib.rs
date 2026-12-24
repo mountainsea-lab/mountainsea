@@ -27,7 +27,7 @@ pub use provider::{ExternalStrategyProvider, external_provider, install_external
 pub use indicators::IndicatorCell;
 pub use indicators::{Indicator, IndicatorError, MovingAverage, MovingAverageType, OhlcvBar};
 #[cfg(feature = "nautilus")]
-pub use native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
+pub use native::{NativeStrategyLaunchContext, NativeStrategyRegistrar, StrategyMetricsSink};
 pub use strategies::{
     EwoLamboParameters, EwoLamboPreset, NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION,
     NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION, NATIVE_POLYMARKET_QUOTE_MM_KEY,

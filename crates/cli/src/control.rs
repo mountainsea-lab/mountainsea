@@ -904,6 +904,7 @@ pub fn format_outbox_text(entries: &[CommandOutboxEntry]) -> String {
                 WorkerCommandV1::ResumeStrategy => "paper:resume",
                 WorkerCommandV1::CancelOpenOrders => "paper:cancel-orders",
                 WorkerCommandV1::FlattenPositions => "paper:flatten",
+                WorkerCommandV1::FlattenUnhedged => "paper:flatten-unhedged",
             },
             OutboxPayload::BacktestJob(_) => "backtest:start",
         };

@@ -212,6 +212,7 @@ pub enum RuntimeControlAction {
     ResumeStrategy,
     CancelOpenOrders,
     FlattenPositions,
+    FlattenUnhedged,
 }
 
 impl RuntimeControlAction {
@@ -222,6 +223,7 @@ impl RuntimeControlAction {
             Self::ResumeStrategy => "resume_strategy",
             Self::CancelOpenOrders => "cancel_open_orders",
             Self::FlattenPositions => "flatten_positions",
+            Self::FlattenUnhedged => "flatten_unhedged",
         }
     }
 
@@ -232,6 +234,7 @@ impl RuntimeControlAction {
             Self::ResumeStrategy => "paper-resume",
             Self::CancelOpenOrders => "paper-cancel-orders",
             Self::FlattenPositions => "paper-flatten",
+            Self::FlattenUnhedged => "paper-flatten-unhedged",
         }
     }
 }
@@ -263,6 +266,7 @@ pub enum WorkerCommandV1 {
     ResumeStrategy,
     CancelOpenOrders,
     FlattenPositions,
+    FlattenUnhedged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,6 +702,9 @@ pub fn map_worker_command_envelope_v1(
         },
         WorkerCommandV1::FlattenPositions => ValidatedWorkerAction::RuntimeControl {
             action: RuntimeControlAction::FlattenPositions,
+        },
+        WorkerCommandV1::FlattenUnhedged => ValidatedWorkerAction::RuntimeControl {
+            action: RuntimeControlAction::FlattenUnhedged,
         },
     };
 

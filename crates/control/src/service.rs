@@ -284,6 +284,8 @@ pub struct PaperTelemetryProjection {
     pub strategy_paused: bool,
     pub risk_kill_switch_tripped: bool,
     pub risk_denials: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_metrics: Option<serde_json::Value>,
     pub new_orders: Vec<OrderEventInput>,
     pub new_fills: Vec<FillEventInput>,
 }
@@ -3407,6 +3409,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
                 strategy_paused: telemetry.strategy_paused,
                 risk_kill_switch_tripped: telemetry.risk_kill_switch_tripped,
                 risk_denials: telemetry.risk_denials,
+                strategy_metrics: telemetry.strategy_metrics,
                 updated_at_unix_ms: now_ms,
             });
         }
@@ -3433,6 +3436,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
                                         | WorkerCommandV1::ResumeStrategy
                                         | WorkerCommandV1::CancelOpenOrders
                                         | WorkerCommandV1::FlattenPositions
+                                        | WorkerCommandV1::FlattenUnhedged
                                 )
                     )
             })
@@ -3661,6 +3665,7 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             strategy_paused: update.strategy_paused,
             risk_kill_switch_tripped: update.risk_kill_switch_tripped,
             risk_denials: update.risk_denials,
+            strategy_metrics: update.strategy_metrics,
             updated_at_unix_ms: now_ms,
         });
 
@@ -3915,6 +3920,7 @@ fn runtime_action_to_idempotency_op(action: RuntimeControlAction) -> Idempotency
         RuntimeControlAction::ResumeStrategy => IdempotencyOperation::ResumeStrategy,
         RuntimeControlAction::CancelOpenOrders => IdempotencyOperation::CancelOpenOrders,
         RuntimeControlAction::FlattenPositions => IdempotencyOperation::FlattenPositions,
+        RuntimeControlAction::FlattenUnhedged => IdempotencyOperation::FlattenUnhedged,
     }
 }
 
@@ -3924,6 +3930,7 @@ const fn runtime_action_to_worker_command(action: RuntimeControlAction) -> Worke
         RuntimeControlAction::ResumeStrategy => WorkerCommandV1::ResumeStrategy,
         RuntimeControlAction::CancelOpenOrders => WorkerCommandV1::CancelOpenOrders,
         RuntimeControlAction::FlattenPositions => WorkerCommandV1::FlattenPositions,
+        RuntimeControlAction::FlattenUnhedged => WorkerCommandV1::FlattenUnhedged,
     }
 }
 
@@ -3935,6 +3942,7 @@ const fn worker_command_to_runtime_action(
         WorkerCommandV1::ResumeStrategy => Some(RuntimeControlAction::ResumeStrategy),
         WorkerCommandV1::CancelOpenOrders => Some(RuntimeControlAction::CancelOpenOrders),
         WorkerCommandV1::FlattenPositions => Some(RuntimeControlAction::FlattenPositions),
+        WorkerCommandV1::FlattenUnhedged => Some(RuntimeControlAction::FlattenUnhedged),
         WorkerCommandV1::StartPaperRun { .. }
         | WorkerCommandV1::StartVenueRun { .. }
         | WorkerCommandV1::StopRun { .. } => None,

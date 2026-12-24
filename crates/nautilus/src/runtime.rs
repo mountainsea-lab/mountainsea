@@ -1,8 +1,10 @@
-use std::{future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration,
+};
 
 use mountainsea_core::{DataSubscription, StopExecutionPolicy};
 use mountainsea_strategy::{
-    NativeStrategyLaunchContext, NativeStrategyRegistrar, is_native_strategy,
+    NativeStrategyLaunchContext, NativeStrategyRegistrar, StrategyMetricsSink, is_native_strategy,
     register_native_strategy,
 };
 use nautilus_common::{
@@ -11,10 +13,13 @@ use nautilus_common::{
 };
 use nautilus_live::node::{LiveNode, LiveNodeBuilder, NodeRunMode};
 use nautilus_model::{
-    enums::TimeInForce,
+    enums::{OrderSide, TimeInForce},
     identifiers::{ClientId as NautilusClientId, InstrumentId as NautilusInstrumentId, StrategyId},
+    instruments::Instrument,
+    types::Quantity,
 };
 use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
+use rust_decimal::Decimal;
 use tokio::sync::watch;
 
 use crate::{
@@ -24,7 +29,7 @@ use crate::{
         DataConnectionObserver, DataConnectionOutcome, ExecutionConnectionOutcome,
         ExecutionLifecycleObserver, ReconciliationOutcome,
     },
-    observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID},
+    observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID, extract_polymarket_condition_id},
     readiness::{
         PaperPhase, PaperReadinessHandle, PaperReadinessSink, ReadinessFailure, ReadinessReport,
         StrategyReadinessReporter,
@@ -37,6 +42,157 @@ use crate::{
     smoke::NautilusSmokeStrategy,
     telemetry::{PaperTelemetryHandle, PaperTelemetrySink},
 };
+
+/// Computes ONLY the unhedged directional excess shares for Polymarket binary outcome tokens
+/// grouped by `<0x64hex condition_id>`, preserving all matched riskless `$1.00` pairs
+/// (`min(pos_a, pos_b)`).
+///
+/// Single-leg Polymarket instruments without a loaded complement report their full positive long
+/// position as unhedged excess. Non-Polymarket instruments are ignored by this helper.
+#[must_use]
+pub(crate) fn compute_polymarket_unhedged_excess(
+    positions: &[(NautilusInstrumentId, Decimal)],
+) -> Vec<(NautilusInstrumentId, Decimal)> {
+    let mut by_condition: BTreeMap<String, Vec<(NautilusInstrumentId, Decimal)>> = BTreeMap::new();
+    for &(instrument_id, raw_pos) in positions {
+        if let Some(cond) = extract_polymarket_condition_id(&instrument_id) {
+            by_condition
+                .entry(cond)
+                .or_default()
+                .push((instrument_id, raw_pos.max(Decimal::ZERO)));
+        }
+    }
+
+    let mut excess_legs = Vec::new();
+    for legs in by_condition.into_values() {
+        match legs.as_slice() {
+            [(id_a, pos_a), (id_b, pos_b)] => {
+                let matched = (*pos_a).min(*pos_b);
+                let ex_a = *pos_a - matched;
+                let ex_b = *pos_b - matched;
+                if ex_a > Decimal::ZERO {
+                    excess_legs.push((*id_a, ex_a));
+                }
+                if ex_b > Decimal::ZERO {
+                    excess_legs.push((*id_b, ex_b));
+                }
+            }
+            [(id_a, pos_a)] => {
+                if *pos_a > Decimal::ZERO {
+                    excess_legs.push((*id_a, *pos_a));
+                }
+            }
+            many => {
+                // Fallback if >2 tokens share a prefix: treat min across legs as matched.
+                let matched = many.iter().map(|(_, p)| *p).min().unwrap_or(Decimal::ZERO);
+                for &(id, pos) in many {
+                    let ex = pos - matched;
+                    if ex > Decimal::ZERO {
+                        excess_legs.push((id, ex));
+                    }
+                }
+            }
+        }
+    }
+    excess_legs
+}
+
+/// Submits IOC unwind orders for ONLY unhedged Polymarket excess (preserving matched `$1.00` pairs)
+/// and standard reduce-only `close_all_positions` for non-Polymarket instruments.
+pub(crate) fn flatten_unhedged_on_strategy<T>(
+    target: &mut T,
+    instruments: &[NautilusInstrumentId],
+) -> anyhow::Result<usize>
+where
+    T: NautilusStrategy + StrategyNative + DataActorNative,
+{
+    let mut pm_positions = Vec::new();
+    let mut other_instruments = Vec::new();
+    for &instrument_id in instruments {
+        if extract_polymarket_condition_id(&instrument_id).is_some() {
+            let net_pos = target.portfolio().net_position(&instrument_id);
+            pm_positions.push((instrument_id, net_pos));
+        } else {
+            other_instruments.push(instrument_id);
+        }
+    }
+
+    let mut count = 0usize;
+    for (instrument_id, excess_shares) in compute_polymarket_unhedged_excess(&pm_positions) {
+        let (size_prec, best_bid) = {
+            let cache = target.cache();
+            let size_prec = cache
+                .instrument(&instrument_id)
+                .map_or(6, |inst| inst.size_precision());
+            let bid = cache
+                .order_book(&instrument_id)
+                .and_then(|book| book.best_bid_price())
+                .or_else(|| cache.quote(&instrument_id).map(|q| q.bid_price));
+            (size_prec, bid)
+        };
+        let rounded = excess_shares.round_dp(u32::from(size_prec));
+        let Ok(qty) = Quantity::from_decimal_dp(rounded, size_prec) else {
+            continue;
+        };
+        if qty.is_zero() {
+            continue;
+        }
+        let order = if let Some(bid_px) = best_bid {
+            target.order().limit(
+                instrument_id,
+                OrderSide::Sell,
+                qty,
+                bid_px,
+                Some(TimeInForce::Ioc),
+                None,
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        } else {
+            target.order().market(
+                instrument_id,
+                OrderSide::Sell,
+                qty,
+                Some(TimeInForce::Ioc),
+                Some(false),
+                Some(false),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        target.submit_order(order, None, None, None)?;
+        count += 1;
+    }
+
+    for instrument_id in other_instruments {
+        let net_pos = target.portfolio().net_position(&instrument_id);
+        if !net_pos.is_zero() {
+            target.close_all_positions(
+                instrument_id,
+                None,
+                None,
+                None,
+                Some(TimeInForce::Gtc),
+                Some(true),
+                None,
+                None,
+            )?;
+            count += 1;
+        }
+    }
+
+    Ok(count)
+}
 
 /// Bridges `mountainsea-strategy`'s [`NativeStrategyRegistrar`] trait directly onto a concrete
 /// Nautilus [`LiveNode`], optionally capturing concrete-type cancel/flatten closures for
@@ -117,7 +273,16 @@ impl NativeStrategyRegistrar for LiveNodeStrategyRegistrar<'_> {
                 }
                 Ok(count)
             });
-            actions.install(cancel_fn, flatten_fn);
+            let actor_id_unhedged = strategy_id.inner();
+            let flatten_unhedged_fn = Box::new(move |instruments: &[NautilusInstrumentId]| {
+                let Some(mut target) = try_get_actor_unchecked::<T>(&actor_id_unhedged) else {
+                    anyhow::bail!(
+                        "native strategy {actor_id_unhedged} not found for flatten_unhedged"
+                    );
+                };
+                flatten_unhedged_on_strategy(&mut *target, instruments)
+            });
+            actions.install(cancel_fn, flatten_fn, flatten_unhedged_fn);
         }
         Ok(())
     }
@@ -426,6 +591,7 @@ impl PaperNodeCoordinator {
                     }
                     let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
                     let target_actions = TargetStrategyActions::new();
+                    let strategy_metrics = StrategyMetricsSink::new();
 
                     // Register platform observer BEFORE the native strategy so MessageBus
                     // order/position listeners and the hard Risk Guard interceptor are armed
@@ -440,6 +606,7 @@ impl PaperNodeCoordinator {
                     .with_dynamic_instruments(allow_dynamic_instruments)
                     .with_readiness(reporter)
                     .with_telemetry(telemetry_sink)
+                    .with_strategy_metrics(strategy_metrics.clone())
                     .with_runtime_control(runtime_control_for_strategy, target_actions.clone());
                     node.add_strategy(observer)?;
 
@@ -450,6 +617,7 @@ impl PaperNodeCoordinator {
                         subscriptions: data_client.subscriptions.clone(),
                         bar_types,
                         parameters: run_spec.strategy_parameters.clone(),
+                        metrics_sink: Some(strategy_metrics),
                     };
                     let mut registrar =
                         LiveNodeStrategyRegistrar::with_actions(node, target_actions);
@@ -1542,5 +1710,40 @@ mod tests {
         assert!(poll_count.load(Ordering::SeqCst) >= 2);
         assert!(telem_ticks.load(Ordering::SeqCst) >= 2);
         assert_eq!(disposed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn compute_polymarket_unhedged_excess_preserves_matched_pairs() {
+        use super::{Decimal, NautilusInstrumentId, compute_polymarket_unhedged_excess};
+        use std::str::FromStr;
+
+        let cond_a = "0x277d708ed19d6c1e8c8eba109c8782966a54a53ce455a7d2160a84e4b6da1628";
+        let cond_b = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422";
+        let cond_c = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+        let a_yes = NautilusInstrumentId::from_str(&format!("{cond_a}-1001.POLYMARKET")).unwrap();
+        let a_no = NautilusInstrumentId::from_str(&format!("{cond_a}-1002.POLYMARKET")).unwrap();
+        let b_yes = NautilusInstrumentId::from_str(&format!("{cond_b}-2001.POLYMARKET")).unwrap();
+        let b_no = NautilusInstrumentId::from_str(&format!("{cond_b}-2002.POLYMARKET")).unwrap();
+        let c_up = NautilusInstrumentId::from_str(&format!("{cond_c}-3001.POLYMARKET")).unwrap();
+        let perp = NautilusInstrumentId::from_str("BTCUSDT-PERP.BINANCE").unwrap();
+
+        let excess = compute_polymarket_unhedged_excess(&[
+            // Condition A: perfectly balanced 200 YES / 200 NO -> 0 sold!
+            (a_yes, Decimal::from(200)),
+            (a_no, Decimal::from(200)),
+            // Condition B: 200 YES / 180 NO -> preserve 180 matched, sell ONLY 20 YES!
+            (b_yes, Decimal::from(200)),
+            (b_no, Decimal::from(180)),
+            // Condition C: single leg 25 UP -> sell 25 UP.
+            (c_up, Decimal::from(25)),
+            // Non-Polymarket ignored here.
+            (perp, Decimal::from(5)),
+        ]);
+
+        assert_eq!(
+            excess,
+            vec![(c_up, Decimal::from(25)), (b_yes, Decimal::from(20))]
+        );
     }
 }

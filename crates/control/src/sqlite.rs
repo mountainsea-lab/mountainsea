@@ -975,6 +975,7 @@ mod tests {
                     strategy_paused: false,
                     risk_kill_switch_tripped: false,
                     risk_denials: 0,
+                    strategy_metrics: None,
                     new_orders: vec![OrderEventInput {
                         client_order_id: "O-1".into(),
                         venue_order_id: Some("V-1".into()),

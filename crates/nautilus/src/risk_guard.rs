@@ -756,6 +756,7 @@ mod runtime_control {
         ResumeStrategy,
         CancelOpenOrders,
         FlattenPositions,
+        FlattenUnhedged,
     }
 
     impl RuntimeControlCommandKind {
@@ -766,6 +767,7 @@ mod runtime_control {
                 Self::ResumeStrategy => "resume_strategy",
                 Self::CancelOpenOrders => "cancel_open_orders",
                 Self::FlattenPositions => "flatten_positions",
+                Self::FlattenUnhedged => "flatten_unhedged",
             }
         }
     }
@@ -862,12 +864,13 @@ mod runtime_control {
 
     /// Type-erased native strategy cancel/flatten closures populated at concrete registration time
     /// inside `LiveNodeStrategyRegistrar::register_strategy<T>` so `MountainSeaRuntimeObserver`
-    /// can invoke `T::cancel_all_orders` and `T::close_all_positions` directly on the target
-    /// concrete strategy without any strategy-side boilerplate.
+    /// can invoke `T::cancel_all_orders`, `T::close_all_positions`, and paired-safe unhedged
+    /// flatten directly on the target concrete strategy without any strategy-side boilerplate.
     #[derive(Clone, Default)]
     pub struct TargetStrategyActions {
         cancel_fn: Rc<RefCell<Option<StrategyActionFn>>>,
         flatten_fn: Rc<RefCell<Option<StrategyActionFn>>>,
+        flatten_unhedged_fn: Rc<RefCell<Option<StrategyActionFn>>>,
     }
 
     impl fmt::Debug for TargetStrategyActions {
@@ -875,6 +878,10 @@ mod runtime_control {
             f.debug_struct(stringify!(TargetStrategyActions))
                 .field("cancel_installed", &self.cancel_fn.borrow().is_some())
                 .field("flatten_installed", &self.flatten_fn.borrow().is_some())
+                .field(
+                    "flatten_unhedged_installed",
+                    &self.flatten_unhedged_fn.borrow().is_some(),
+                )
                 .finish()
         }
     }
@@ -885,9 +892,15 @@ mod runtime_control {
             Self::default()
         }
 
-        pub fn install(&self, cancel_fn: StrategyActionFn, flatten_fn: StrategyActionFn) {
+        pub fn install(
+            &self,
+            cancel_fn: StrategyActionFn,
+            flatten_fn: StrategyActionFn,
+            flatten_unhedged_fn: StrategyActionFn,
+        ) {
             *self.cancel_fn.borrow_mut() = Some(cancel_fn);
             *self.flatten_fn.borrow_mut() = Some(flatten_fn);
+            *self.flatten_unhedged_fn.borrow_mut() = Some(flatten_unhedged_fn);
         }
 
         pub fn cancel_open_orders(&self, instruments: &[InstrumentId]) -> anyhow::Result<usize> {
@@ -902,6 +915,14 @@ mod runtime_control {
             let guard = self.flatten_fn.borrow();
             let Some(ref func) = *guard else {
                 anyhow::bail!("target strategy flatten action is not installed");
+            };
+            func(instruments)
+        }
+
+        pub fn flatten_unhedged(&self, instruments: &[InstrumentId]) -> anyhow::Result<usize> {
+            let guard = self.flatten_unhedged_fn.borrow();
+            let Some(ref func) = *guard else {
+                anyhow::bail!("target strategy flatten_unhedged action is not installed");
             };
             func(instruments)
         }

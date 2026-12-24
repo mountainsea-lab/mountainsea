@@ -154,6 +154,11 @@ impl NautilusSmokeStrategy {
                 total_pnl: portfolio
                     .total_pnl(&instrument_id)
                     .map(|money| money.to_string()),
+                condition_id: crate::observer::extract_polymarket_condition_id(&instrument_id),
+                outcome: None,
+                expiration_ns: None,
+                best_bid: None,
+                best_ask: None,
             })
             .collect();
 

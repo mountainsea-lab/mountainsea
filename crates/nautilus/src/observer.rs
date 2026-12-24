@@ -7,10 +7,14 @@
 //! - Order and fill lifecycle events via Nautilus's public `MessageBus` (`events.order.<id>`)
 //! - Position and portfolio equity snapshots via `PortfolioApi` and `events.position.<id>`
 
+#[cfg(feature = "paper-live-node")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{str::FromStr, sync::Arc};
 
 use mountainsea_core::DataSubscription;
 use mountainsea_strategy::OrderSide as DomainOrderSide;
+#[cfg(feature = "paper-live-node")]
+use mountainsea_strategy::StrategyMetricsSink;
 #[cfg(feature = "paper-live-node")]
 use nautilus_common::timer::TimeEvent;
 use nautilus_common::{
@@ -69,6 +73,28 @@ pub const OBSERVER_STRATEGY_ID: &str = "MOUNTAINSEA-OBS";
 /// Default strategy ID assigned to the hosted native custom strategy.
 pub const NATIVE_STRATEGY_ID: &str = "NATIVE-001";
 
+/// Extracts the canonical lowercase `<0x64hex>` condition ID from a Polymarket instrument ID
+/// (`<0x64hex>-<decimal_token_id>.POLYMARKET`), returning `None` for non-Polymarket instruments.
+#[cfg(feature = "paper-live-node")]
+#[must_use]
+pub(crate) fn extract_polymarket_condition_id(instrument_id: &InstrumentId) -> Option<String> {
+    if instrument_id.venue.as_str() != "POLYMARKET" {
+        return None;
+    }
+    let symbol = instrument_id.symbol.as_str();
+    let (cond, token) = symbol.split_once('-')?;
+    let hex = cond
+        .strip_prefix("0x")
+        .or_else(|| cond.strip_prefix("0X"))?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("0x{}", hex.to_ascii_lowercase()))
+}
+
 /// Order-free sibling `Strategy` observing a native custom strategy's market data, order/fill
 /// events, and portfolio state across both `BacktestEngine` and Paper/Sandbox `LiveNode`.
 #[derive(Debug)]
@@ -83,6 +109,14 @@ pub struct MountainSeaRuntimeObserver {
     readiness: Option<StrategyReadinessReporter>,
     #[cfg(feature = "paper-live-node")]
     telemetry: Option<PaperTelemetrySink>,
+    #[cfg(feature = "paper-live-node")]
+    strategy_metrics: Option<StrategyMetricsSink>,
+    #[cfg(feature = "paper-live-node")]
+    last_strategy_metrics_version: AtomicU64,
+    #[cfg(feature = "paper-live-node")]
+    book_deltas_received: AtomicU64,
+    #[cfg(feature = "paper-live-node")]
+    control_timer_ticks: u64,
     risk_guard: Option<SharedRiskGuard>,
     equity_tracking: Option<(f64, String)>,
     dynamic_instruments: bool,
@@ -119,6 +153,14 @@ impl MountainSeaRuntimeObserver {
             readiness: None,
             #[cfg(feature = "paper-live-node")]
             telemetry: None,
+            #[cfg(feature = "paper-live-node")]
+            strategy_metrics: None,
+            #[cfg(feature = "paper-live-node")]
+            last_strategy_metrics_version: AtomicU64::new(0),
+            #[cfg(feature = "paper-live-node")]
+            book_deltas_received: AtomicU64::new(0),
+            #[cfg(feature = "paper-live-node")]
+            control_timer_ticks: 0,
             risk_guard: None,
             equity_tracking: None,
             dynamic_instruments: false,
@@ -176,6 +218,25 @@ impl MountainSeaRuntimeObserver {
     pub fn with_telemetry(mut self, telemetry: PaperTelemetrySink) -> Self {
         self.telemetry = Some(telemetry);
         self
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    #[must_use]
+    pub fn with_strategy_metrics(mut self, strategy_metrics: StrategyMetricsSink) -> Self {
+        self.strategy_metrics = Some(strategy_metrics);
+        self
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn sync_strategy_metrics(&self) {
+        if let (Some(telemetry), Some(sink)) = (&self.telemetry, &self.strategy_metrics) {
+            let mut last_seen = self.last_strategy_metrics_version.load(Ordering::Relaxed);
+            if let Some(latest) = sink.snapshot_if_changed(&mut last_seen) {
+                self.last_strategy_metrics_version
+                    .store(last_seen, Ordering::Relaxed);
+                telemetry.update_strategy_metrics(latest);
+            }
+        }
     }
 
     fn subscribe_event_handlers(&mut self) {
@@ -497,6 +558,21 @@ impl MountainSeaRuntimeObserver {
                         "target strategy flatten action is unavailable".to_owned(),
                     ),
                 },
+                RuntimeControlCommandKind::FlattenUnhedged => match &self.target_actions {
+                    Some(actions) => match actions.flatten_unhedged(&instruments) {
+                        Ok(count) => (
+                            true,
+                            format!(
+                                "submitted unhedged-excess flatten for {count} instrument(s) (matched pairs preserved)"
+                            ),
+                        ),
+                        Err(err) => (false, err.to_string()),
+                    },
+                    None => (
+                        false,
+                        "target strategy flatten_unhedged action is unavailable".to_owned(),
+                    ),
+                },
             };
             control.record_outcome(CompletedRuntimeCommand {
                 command_id: cmd.command_id,
@@ -559,26 +635,61 @@ impl MountainSeaRuntimeObserver {
         let mut sorted_instruments = self.instruments.clone();
         sorted_instruments.sort_by_key(|id| id.to_string());
         sorted_instruments.dedup();
+        let cache = self.cache();
         let positions = sorted_instruments
             .into_iter()
-            .map(|instrument_id| PaperPositionSnapshot {
-                instrument_id: instrument_id.to_string(),
-                net_position: portfolio.net_position(&instrument_id).to_string(),
-                net_exposure: portfolio
-                    .net_exposure(&instrument_id, None)
-                    .map(|money| money.to_string()),
-                unrealized_pnl: portfolio
-                    .unrealized_pnl(&instrument_id)
-                    .map(|money| money.to_string()),
-                realized_pnl: portfolio
-                    .realized_pnl(&instrument_id)
-                    .map(|money| money.to_string()),
-                total_pnl: portfolio
-                    .total_pnl(&instrument_id)
-                    .map(|money| money.to_string()),
+            .map(|instrument_id| {
+                let condition_id = extract_polymarket_condition_id(&instrument_id);
+                let (outcome, expiration_ns) = match cache.instrument(&instrument_id) {
+                    Some(InstrumentAny::BinaryOption(opt)) => (
+                        opt.outcome.map(|u| u.to_string()),
+                        Some(opt.expiration_ns.as_u64()),
+                    ),
+                    Some(other) => (None, other.expiration_ns().map(|ts| ts.as_u64())),
+                    None => (None, None),
+                };
+                let (best_bid, best_ask) = cache
+                    .order_book(&instrument_id)
+                    .and_then(|book| {
+                        let bid = book.best_bid_price().map(|p| p.to_string());
+                        let ask = book.best_ask_price().map(|p| p.to_string());
+                        if bid.is_some() || ask.is_some() {
+                            Some((bid, ask))
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        cache
+                            .quote(&instrument_id)
+                            .map(|q| (Some(q.bid_price.to_string()), Some(q.ask_price.to_string())))
+                    })
+                    .unwrap_or((None, None));
+                PaperPositionSnapshot {
+                    instrument_id: instrument_id.to_string(),
+                    net_position: portfolio.net_position(&instrument_id).to_string(),
+                    net_exposure: portfolio
+                        .net_exposure(&instrument_id, None)
+                        .map(|money| money.to_string()),
+                    unrealized_pnl: portfolio
+                        .unrealized_pnl(&instrument_id)
+                        .map(|money| money.to_string()),
+                    realized_pnl: portfolio
+                        .realized_pnl(&instrument_id)
+                        .map(|money| money.to_string()),
+                    total_pnl: portfolio
+                        .total_pnl(&instrument_id)
+                        .map(|money| money.to_string()),
+                    condition_id,
+                    outcome,
+                    expiration_ns,
+                    best_bid,
+                    best_ask,
+                }
             })
             .collect();
         telemetry.update_portfolio(account, positions);
+        self.sync_strategy_metrics();
     }
 }
 
@@ -711,6 +822,12 @@ impl DataActor for MountainSeaRuntimeObserver {
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if event.name.as_str() == RUNTIME_CONTROL_TIMER_NAME {
             self.process_runtime_control_commands();
+            self.sync_strategy_metrics();
+            self.control_timer_ticks = self.control_timer_ticks.saturating_add(1);
+            if self.control_timer_ticks % 10 == 0 {
+                self.refresh_portfolio_telemetry();
+                self.sync_risk_telemetry();
+            }
         }
         Ok(())
     }
@@ -845,8 +962,23 @@ impl DataActor for MountainSeaRuntimeObserver {
         self.evaluate_risk_pnl();
         self.sample_equity(deltas.ts_event.as_u64());
         #[cfg(feature = "paper-live-node")]
-        if let Some(readiness) = &self.readiness {
-            readiness.on_book_deltas(deltas);
+        {
+            if let Some(readiness) = &self.readiness {
+                readiness.on_book_deltas(deltas);
+            }
+            if let Some(ref telemetry) = self.telemetry {
+                let (bid, ask) = top
+                    .map(|(b, a)| (Some(b.to_string()), Some(a.to_string())))
+                    .unwrap_or((None, None));
+                telemetry.record_book_top(bid, ask, deltas.ts_event.as_u64());
+            }
+            let count = self.book_deltas_received.fetch_add(1, Ordering::Relaxed) + 1;
+            if count == 1 || count % 10 == 0 {
+                self.refresh_portfolio_telemetry();
+                self.sync_risk_telemetry();
+            } else {
+                self.sync_strategy_metrics();
+            }
         }
         Ok(())
     }

@@ -286,10 +286,16 @@ fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
                 unrealized_pnl: Some("0.50 USDT".into()),
                 realized_pnl: Some("0.00 USDT".into()),
                 total_pnl: Some("0.50 USDT".into()),
+                condition_id: None,
+                outcome: None,
+                expiration_ns: None,
+                best_bid: Some("50000.00".into()),
+                best_ask: Some("50000.10".into()),
             }],
             strategy_paused: false,
             risk_kill_switch_tripped: false,
             risk_denials: 0,
+            strategy_metrics: Some(serde_json::json!({ "kind": "smoke", "healthy": true })),
             new_orders: vec![mountainsea_control::OrderEventInput {
                 client_order_id: "O-1".into(),
                 venue_order_id: Some("V-1".into()),
@@ -321,6 +327,36 @@ fn http_api_full_paper_and_backtest_lifecycle_with_idempotency_and_fencing() {
     assert_eq!(telem["telemetry"]["quotes_received"], 25);
     assert_eq!(telem["telemetry"]["fills_observed"], 1);
     assert_eq!(telem["telemetry"]["positions"][0]["net_position"], "0.010");
+    assert_eq!(telem["telemetry"]["positions"][0]["best_bid"], "50000.00");
+    assert_eq!(telem["telemetry"]["strategy_metrics"]["kind"], "smoke");
+    assert_eq!(telem["telemetry"]["strategy_metrics"]["healthy"], true);
+
+    let flatten_unhedged_body = serde_json::to_string(&json!({
+        "api_schema_version": 1,
+        "idempotency_key": "idem-http-flatten-unhedged",
+        "expected_generation": 1,
+        "reason": "test safe flatten unhedged"
+    }))
+    .unwrap();
+    let (status, fu_resp) = send_http(
+        addr,
+        "POST",
+        "/v1/runs/http-paper-1/flatten-unhedged",
+        Some(&flatten_unhedged_body),
+        None,
+    );
+    assert_eq!(status, 202);
+    assert_eq!(fu_resp["action"], "flatten_unhedged");
+    assert_eq!(fu_resp["replayed"], false);
+    let (status_replay, fu_replay) = send_http(
+        addr,
+        "POST",
+        "/v1/runs/http-paper-1/flatten-unhedged",
+        Some(&flatten_unhedged_body),
+        None,
+    );
+    assert_eq!(status_replay, 200);
+    assert_eq!(fu_replay["replayed"], true);
 
     let (status, orders) = send_http(addr, "GET", "/v1/runs/http-paper-1/orders", None, None);
     assert_eq!(status, 200);
