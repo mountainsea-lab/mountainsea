@@ -20,6 +20,7 @@ mountainsea/ops/local/
 mountainsea/data/
 mountainsea/logs/
 mountainsea/deploy/docker/logs/
+mountainsea/deploy/docker/logs-polymarket/
 mountainsea/docs/strategy/
 
 # Exclude NautilusTrader build artifacts, VCS metadata, and non-Rust bindings/docs

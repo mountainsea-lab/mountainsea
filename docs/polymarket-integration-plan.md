@@ -1,6 +1,6 @@
 # Polymarket 交易所扩展集成设计方案与分期实施计划
 
-> **状态**：**Phase P1（领域模型 + 公共行情 + Paper/Sandbox，已实网验证 ✅，`23f56c4`）**、**Phase P2（多字段钱包凭据 + `polymarket-live-exec` + 四重实盘门禁，已 100% 离线验证 ✅，`5a6fef4`）** 与 **Phase P3（Polymarket 原生策略模板 + `BinaryOption` / `Cash (pUSD)` / `L2Mbp` 回测 + Parity 集成验证，已完成 ✅）** 均已落地；即将推进 Phase P4 部署套件与运维手册。  
+> **状态**：**Phase P1 – P4 全部工程交付已完成 ✅**（P1 公共行情/Paper Sandbox 已实网代理验证 `23f56c4`；P2 多字段钱包凭据与四重门禁 Live 执行已 100% 离线验证 `5a6fef4`；P3 原生策略 `native.polymarket-quote-mm@1.0.0` 与 `BinaryOption`/`Cash (pUSD)`/`L2Mbp` 回测与 Parity 已完成 `e02f88b`；P4 隔离 Docker/systemd 部署套件与运维验收手册已落地）。  
 > **上游基线**：`../nautilus_trader` v0.70.0 (`crates/adapters/polymarket`) — **零改上游原则**。  
 > **设计目标**：严格沿用 MountainSea 既有 Binance USDⓈ-M 集成的分层抽象、配置驱动、编译特性物理隔离、Worker 内存密钥租约与四重实盘安全门禁体系，保持多交易所扩展一致性。
 
@@ -104,7 +104,7 @@
      - `assemble_paper_node` 针对 Polymarket Live 自动配置 `timeout_disconnection_secs = 30`、`delay_post_stop_secs = 30` 与 `full_position_exit_venues = ["POLYMARKET"]`，`trading-worker` 同步将 Polymarket Live 的有界停机预算放宽至 `stop_deadline = 45s` + `finalization_grace = 10s`。
   3. `crates/trading/src/live_gates.rs`、`crates/worker` 与 `crates/cli`：广义化四重 Live 安全门禁支持 `(Binance, UsdM)` 与 `(Polymarket, Prediction)` 双向独立特性门（`binance-usdm-live-exec` vs `polymarket-live-exec`），在 Gate 3 强制要求显式白名单 `instruments` 且拒绝通过动态 `polymarket_discovery` 绕过标的白名单；新增零密钥模板 `ops/polymarket-live-policy.example.json` 与 `examples/polymarket-live.example.toml`；全程 100% 离线通过 `nautilus` / `trading` / `worker` / `cli` 特性开/关与双向隔离安全矩阵测试及严格 Clippy 验收（严禁自动连 Mainnet CLOB 发单）。
 
-### Phase P3：Polymarket 原生策略框架 + 预测市场离线回测支持（已完成 ✅）
+### Phase P3：Polymarket 原生策略框架 + 预测市场离线回测支持（已完成 ✅，`e02f88b`）
 
 - **目标**：提供贴合二元事件概率定价（`0.001..=0.999`）、盘口价差、最小下单份数（`>=5 shares`）、`quote_quantity` 市价买单及事件到期自动清仓的原生策略模板与回测闭环。
 - **关键交付物**：
@@ -113,13 +113,13 @@
   3. `crates/nautilus` 与 `crates/cli`：`backtest.rs` 与 `catalog.rs` 新增 `InstrumentAny::BinaryOption` 构建器、Cash (`pUSD`) 仿真撮合配置（`use_reduce_only: false`、`bar_execution: false`、`support_contingent_orders: false`、`allow_cash_borrowing: false`）、`L2Mbp` `OrderBookDeltas` 回测与 `ParquetDataCatalog` 流式回放、`BpsSlippageFillModel` 价格上限钳制；`observer.rs` / `readiness.rs` / `node/mod.rs` / `runtime.rs` 支持无条件 `L2Mbp` 观测与 opt-in Paper 动态发现；`mountainsea-cli catalog import` 支持规范 Polymarket 标的。
   4. 示例与验收记录：新增可复现离线样例 `examples/data/polymarket-sample-quotes.csv`、`examples/polymarket-backtest-quote-mm.toml` 与 `examples/polymarket-paper-quote-mm.toml`；通过 `polymarket_binary_option_quote_l2_and_expiry_backtest_is_deterministic`、`polymarket_parquet_catalog_l2_mbp_binary_option_backtest`、`polymarket_native_quote_mm_backtest_and_paper_sandbox_parity`（Backtest 与 Cash `pUSD` Sandbox 4 笔成交方向/数量/价格逐笔一致）、`mountainsea-backtest-worker run-backtest examples/polymarket-backtest-quote-mm.toml`（`fills=4`, `canonical_digest=blake3:1ff60ac890c728842feb7163d35e1ab22d44957dd8e210145195b276a4c1b60b`）、`cli_validate` 与全仓严格 Clippy 验收。
 
-### Phase P4：部署套件与运维验收手册
+### Phase P4：部署套件与运维验收手册（已完成 ✅）
 
-- **目标**：与既有 Binance Docker / systemd 运维体系完全对齐。
+- **目标**：与既有 Binance Docker / systemd 运维体系完全对齐，并实现与 Binance 及 Paper/Live 之间的全面物理隔离。
 - **关键交付物**：
-  1. `deploy/docker/` 扩展 Polymarket Paper / Live 独立 compose profile 与脚本（保留默认 Binance 模拟盘零破坏），密钥仅走 `.env` -> `tmpfs` `0600` 挂载，日志落盘轮转。
-  2. `deploy/systemd/` 新增隔离的 `mountainsea-trading-worker-polymarket-paper@.service` 与 `mountainsea-trading-worker-polymarket-live@.service`。
-  3. 编写 `docs/polymarket-deployment-runbook.md`（覆盖代理配置、使用上游 `polymarket-updown-markets` / `polymarket-search-markets` / `polymarket-create-api-key` / `polymarket-set-allowances` 完成开户与授权、Paper 观察、Live 灰度上线与应急止损）。
+  1. `deploy/docker/`：保留既有 Binance 模拟盘 `Dockerfile` / `docker-compose.yml` 零改动，新增物理隔离的 `Dockerfile.polymarket`（三个独立构建/运行目标：`control-api-polymarket` `uid 10001`、`trading-worker-polymarket-paper` `uid 10003` 仅编译 `paper-live-node,polymarket-data`、`trading-worker-polymarket-live` `uid 10004` 仅编译 `polymarket-live-exec` 且默认 `MOUNTAINSEA_LIVE_EXECUTION_ARMED=false`）、`Dockerfile.polymarket.dockerignore`、`docker-compose.polymarket.yml`（`paper` / `paper-direct` / `live` profile、独立端口 `18081`、独立轮转日志 `./logs-polymarket/`、Live `stop_grace_period=65s` 与 RAM-only `tmpfs /run/mountainsea` `0600`/`0440` 密钥与策略文件桥接）、零密钥模板 `.env.polymarket.example` 及全套脚本（`render-polymarket-spec.sh`、`entrypoint-polymarket-paper.sh`、`entrypoint-polymarket-live.sh`、`up-polymarket-paper.sh`、`up-polymarket-live.sh`、`ctl-polymarket.sh`）。
+  2. `deploy/systemd/` 与 `ops/`：新增物理隔离的 `mountainsea-trading-worker-polymarket-paper@.service`（`mountainsea-pm-paper`、`TimeoutStopSec=35s`、零私钥）与 `mountainsea-trading-worker-polymarket-live@.service`（`mountainsea-pm-live`、`TimeoutStopSec=60s`、默认 `ARMED=false`、`InaccessiblePaths=` 封锁 Paper/Binance/Control DB/Datasets），新增零密钥模板 `ops/trading-worker-polymarket-paper.env.example` 与 `ops/trading-worker-polymarket-live.env.example`，并同步扩展 `deploy/scripts/verify-mvp-linux.sh` 覆盖 Polymarket 模板 LF/零私钥检查与 `polymarket-data` / `polymarket-live-exec` / `binance-usdm-live-exec` 双向依赖隔离检查。
+  3. 运维手册：编写 [docs/polymarket-deployment-runbook.md](polymarket-deployment-runbook.md)（覆盖代理配置、上游 `polymarket-search-markets` / `polymarket-event-discovery` / `polymarket-updown-markets` / `polymarket-create-api-key` / `polymarket-set-allowances --features allowances` 选品开户授权、4 种签名模式选型、离线回测、Docker 与 `systemd` Paper 观察及 Live 审批上线、四级应急处置、排错表与人工验收签收表），同步更新 `docs/README.md`、`deploy/README.md` 与 `deploy/docker/README.md`。
 
 ---
 

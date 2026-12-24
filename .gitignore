@@ -9,10 +9,12 @@ target/
 .env
 .env.*
 !.env.example
+!.env.*.example
 /ops/local/
 /data/
 /logs/
 deploy/docker/logs/
+deploy/docker/logs-polymarket/
 *.pem
 *.key
 

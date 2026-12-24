@@ -1,0 +1,225 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage source build for MountainSea Polymarket Prediction Markets (Paper/Sandbox + Live).
+#
+# Build context MUST be the parent directory containing BOTH `mountainsea/` and sibling
+# `nautilus_trader/` (default `../../..` from `deploy/docker/docker-compose.polymarket.yml`),
+# because `mountainsea/Cargo.toml` references `../nautilus_trader/crates/*`.
+#
+# Security & physical feature-isolation guarantees:
+# - `trading-worker-polymarket-paper` is compiled strictly with
+#     `--no-default-features --features "paper-live-node,polymarket-data"`
+#   (`polymarket-live-exec`, `binance-usdm-exec`, and `binance-usdm-live-exec` are NEVER compiled in).
+# - `trading-worker-polymarket-live` is compiled in a SEPARATE builder stage strictly with
+#     `--no-default-features --features polymarket-live-exec`
+#   (NEVER enables `binance-usdm-exec` or `binance-usdm-live-exec`) and defaults
+#   `MOUNTAINSEA_LIVE_EXECUTION_ARMED="false"` (fail-closed behind 4 Live gates).
+# - `control-api-polymarket` contains zero Nautilus runtime execution code and never receives
+#   wallet private keys or CLOB API secrets.
+# - All runtime images run as dedicated non-root users on minimal `debian:bookworm-slim`.
+
+ARG RUST_IMAGE=rust:1.100.1-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder-base
+
+ARG CARGO_BUILD_JOBS=2
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} \
+    CARGO_TERM_COLOR=never
+
+RUN if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
+    if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
+    if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        cmake \
+        libclang-dev \
+        libssl-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Copy sibling nautilus_trader and mountainsea sources (filtered by Dockerfile.polymarket.dockerignore).
+COPY nautilus_trader /src/nautilus_trader
+COPY mountainsea /src/mountainsea
+
+WORKDIR /src/mountainsea
+
+# ------------------------------------------------------------------------------
+# Builder 1: Control Plane HTTP API + Polymarket-capable CLI (zero Live execution)
+# ------------------------------------------------------------------------------
+FROM builder-base AS builder-control-polymarket
+
+RUN --mount=type=cache,id=mountainsea-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mountainsea-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=mountainsea-pm-cargo-target,target=/src/mountainsea/target,sharing=locked \
+    set -eux; \
+    if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
+    if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
+    if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
+    mkdir -p /out/bin; \
+    cargo build --release \
+        -p mountainsea-control \
+        --features sqlite \
+        --bin mountainsea-control-api; \
+    cargo build --release \
+        -p mountainsea-cli \
+        --features "polymarket-live-exec,backtest-engine" \
+        --bin mountainsea-cli; \
+    cp target/release/mountainsea-control-api /out/bin/; \
+    cp target/release/mountainsea-cli /out/bin/; \
+    (strip /out/bin/mountainsea-control-api /out/bin/mountainsea-cli || true); \
+    test -x /out/bin/mountainsea-control-api; \
+    test -x /out/bin/mountainsea-cli
+
+# ------------------------------------------------------------------------------
+# Builder 2: Isolated Polymarket Paper/Sandbox Worker (public data ONLY, ZERO live-exec)
+# ------------------------------------------------------------------------------
+FROM builder-base AS builder-worker-polymarket-paper
+
+RUN --mount=type=cache,id=mountainsea-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mountainsea-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=mountainsea-pm-cargo-target,target=/src/mountainsea/target,sharing=locked \
+    set -eux; \
+    if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
+    if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
+    if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
+    mkdir -p /out/bin; \
+    cargo build --release \
+        -p mountainsea-worker \
+        --no-default-features \
+        --features "paper-live-node,polymarket-data" \
+        --bin mountainsea-trading-worker; \
+    cp target/release/mountainsea-trading-worker /out/bin/mountainsea-trading-worker; \
+    (strip /out/bin/mountainsea-trading-worker || true); \
+    test -x /out/bin/mountainsea-trading-worker
+
+# ------------------------------------------------------------------------------
+# Builder 3: Isolated Polymarket Mainnet Live Worker (opt-in polymarket-live-exec ONLY)
+# ------------------------------------------------------------------------------
+FROM builder-base AS builder-worker-polymarket-live
+
+RUN --mount=type=cache,id=mountainsea-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mountainsea-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=mountainsea-pm-cargo-target,target=/src/mountainsea/target,sharing=locked \
+    set -eux; \
+    if [ -z "${HTTP_PROXY:-}" ]; then unset HTTP_PROXY; fi; \
+    if [ -z "${HTTPS_PROXY:-}" ]; then unset HTTPS_PROXY; fi; \
+    if [ -z "${NO_PROXY:-}" ]; then unset NO_PROXY; fi; \
+    mkdir -p /out/bin; \
+    cargo build --release \
+        -p mountainsea-worker \
+        --no-default-features \
+        --features polymarket-live-exec \
+        --bin mountainsea-trading-worker; \
+    cp target/release/mountainsea-trading-worker /out/bin/mountainsea-trading-worker; \
+    (strip /out/bin/mountainsea-trading-worker || true); \
+    test -x /out/bin/mountainsea-trading-worker
+
+# ------------------------------------------------------------------------------
+# Runtime Target 1: Control Plane HTTP API + CLI (zero wallet secrets)
+# ------------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE} AS control-api-polymarket
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 mountainsea \
+    && useradd --system --uid 10001 --gid mountainsea --home-dir /var/lib/mountainsea --shell /usr/sbin/nologin mountainsea \
+    && install -d -o mountainsea -g mountainsea -m 0750 /var/lib/mountainsea/control /var/log/mountainsea /opt/mountainsea/bin /opt/mountainsea/examples /opt/mountainsea/scripts
+
+COPY --from=builder-control-polymarket /out/bin/mountainsea-control-api /opt/mountainsea/bin/mountainsea-control-api
+COPY --from=builder-control-polymarket /out/bin/mountainsea-cli /opt/mountainsea/bin/mountainsea-cli
+COPY mountainsea/examples/polymarket-paper-smoke.toml /opt/mountainsea/examples/
+COPY mountainsea/examples/polymarket-paper-quote-mm.toml /opt/mountainsea/examples/
+COPY mountainsea/examples/polymarket-live.example.toml /opt/mountainsea/examples/
+COPY mountainsea/deploy/docker/scripts/render-polymarket-spec.sh /opt/mountainsea/scripts/render-polymarket-spec.sh
+
+RUN chmod 0755 \
+        /opt/mountainsea/bin/mountainsea-control-api \
+        /opt/mountainsea/bin/mountainsea-cli \
+        /opt/mountainsea/scripts/render-polymarket-spec.sh
+
+ENV PATH="/opt/mountainsea/bin:${PATH}" \
+    MOUNTAINSEA_CONTROL_STORAGE="sqlite"
+
+USER mountainsea:mountainsea
+WORKDIR /var/lib/mountainsea
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["/bin/sh", "-c", "exec /opt/mountainsea/bin/mountainsea-control-api --state-dir /var/lib/mountainsea/control --storage \"${MOUNTAINSEA_CONTROL_STORAGE:-sqlite}\" --bind 0.0.0.0:8080"]
+
+# ------------------------------------------------------------------------------
+# Runtime Target 2: Isolated Polymarket Paper/Sandbox Trading Worker (zero secrets)
+# ------------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE} AS trading-worker-polymarket-paper
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10003 mountainsea-pm-paper \
+    && useradd --system --uid 10003 --gid mountainsea-pm-paper --home-dir /var/lib/mountainsea-pm-paper --shell /usr/sbin/nologin mountainsea-pm-paper \
+    && install -d -o mountainsea-pm-paper -g mountainsea-pm-paper -m 0750 /var/lib/mountainsea-pm-paper /var/log/mountainsea /opt/mountainsea-pm-paper/bin /opt/mountainsea-pm-paper/examples /opt/mountainsea-pm-paper/scripts
+
+COPY --from=builder-worker-polymarket-paper /out/bin/mountainsea-trading-worker /opt/mountainsea-pm-paper/bin/mountainsea-trading-worker
+COPY mountainsea/examples/polymarket-paper-smoke.toml /opt/mountainsea-pm-paper/examples/
+COPY mountainsea/examples/polymarket-paper-quote-mm.toml /opt/mountainsea-pm-paper/examples/
+COPY mountainsea/deploy/docker/scripts/render-polymarket-spec.sh /opt/mountainsea-pm-paper/scripts/render-polymarket-spec.sh
+COPY mountainsea/deploy/docker/scripts/entrypoint-polymarket-paper.sh /opt/mountainsea-pm-paper/scripts/entrypoint-polymarket-paper.sh
+
+RUN chmod 0755 \
+        /opt/mountainsea-pm-paper/bin/mountainsea-trading-worker \
+        /opt/mountainsea-pm-paper/scripts/render-polymarket-spec.sh \
+        /opt/mountainsea-pm-paper/scripts/entrypoint-polymarket-paper.sh
+
+ENV PATH="/opt/mountainsea-pm-paper/bin:${PATH}" \
+    RUST_LOG="info" \
+    MOUNTAINSEA_LIVE_EXECUTION_ARMED="false"
+
+USER mountainsea-pm-paper:mountainsea-pm-paper
+WORKDIR /var/lib/mountainsea-pm-paper
+
+STOPSIGNAL SIGINT
+
+ENTRYPOINT ["/opt/mountainsea-pm-paper/scripts/entrypoint-polymarket-paper.sh"]
+
+# ------------------------------------------------------------------------------
+# Runtime Target 3: Isolated Polymarket Mainnet Live Trading Worker (fail-closed)
+# ------------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE} AS trading-worker-polymarket-live
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10004 mountainsea-pm-live \
+    && useradd --system --uid 10004 --gid mountainsea-pm-live --home-dir /var/lib/mountainsea-pm-live --shell /usr/sbin/nologin mountainsea-pm-live \
+    && install -d -o mountainsea-pm-live -g mountainsea-pm-live -m 0750 /var/lib/mountainsea-pm-live /var/log/mountainsea /opt/mountainsea-pm-live/bin /opt/mountainsea-pm-live/scripts
+
+COPY --from=builder-worker-polymarket-live /out/bin/mountainsea-trading-worker /opt/mountainsea-pm-live/bin/mountainsea-trading-worker
+COPY mountainsea/deploy/docker/scripts/entrypoint-polymarket-live.sh /opt/mountainsea-pm-live/scripts/entrypoint-polymarket-live.sh
+
+RUN chmod 0755 \
+        /opt/mountainsea-pm-live/bin/mountainsea-trading-worker \
+        /opt/mountainsea-pm-live/scripts/entrypoint-polymarket-live.sh
+
+ENV PATH="/opt/mountainsea-pm-live/bin:${PATH}" \
+    RUST_LOG="info" \
+    MOUNTAINSEA_LIVE_EXECUTION_ARMED="false"
+
+USER mountainsea-pm-live:mountainsea-pm-live
+WORKDIR /var/lib/mountainsea-pm-live
+
+STOPSIGNAL SIGINT
+
+ENTRYPOINT ["/opt/mountainsea-pm-live/scripts/entrypoint-polymarket-live.sh"]

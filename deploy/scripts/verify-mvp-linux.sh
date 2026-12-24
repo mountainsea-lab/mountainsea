@@ -22,18 +22,18 @@ rustc --version
 cargo --version
 
 # Ensure Linux deployment units, scripts, and zero-secret templates use LF line endings.
-for f in deploy/systemd/*.service deploy/scripts/*.sh ops/*.example ops/*.example.json examples/*.toml; do
+for f in deploy/systemd/*.service deploy/scripts/*.sh deploy/docker/scripts/*.sh deploy/docker/.env*.example deploy/docker/docker-compose*.yml ops/*.example ops/*.example.json examples/*.toml; do
   if grep -q $'\r' "${f}"; then
     echo "ERROR: CRLF detected in ${f} (must be LF for Linux deployment)" >&2
     exit 1
   fi
 done
 # Ensure no template or unit accidentally arms Mainnet Live or embeds private key blocks.
-if grep -Eq 'BEGIN (RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY' deploy/systemd/*.service ops/*.example ops/*.example.json examples/*.toml; then
+if grep -Eq 'BEGIN (RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY' deploy/systemd/*.service deploy/docker/.env*.example ops/*.example ops/*.example.json examples/*.toml; then
   echo "ERROR: private key material detected in deployment templates or examples" >&2
   exit 1
 fi
-if grep -Eq '^MOUNTAINSEA_LIVE_EXECUTION_ARMED=true$' deploy/systemd/*.service ops/*.example; then
+if grep -Eq '^MOUNTAINSEA_LIVE_EXECUTION_ARMED=true$' deploy/systemd/*.service deploy/docker/.env*.example ops/*.example; then
   echo "ERROR: templates/systemd units must NEVER default MOUNTAINSEA_LIVE_EXECUTION_ARMED=true" >&2
   exit 1
 fi
@@ -76,8 +76,18 @@ if cargo tree -p mountainsea-worker --no-default-features --features binance-usd
   exit 1
 fi
 if cargo tree -p mountainsea-worker --no-default-features --features binance-usdm-live-exec -e features --offline \
-  | grep -Eq 'pyo3|python|nautilus-persistence|datafusion|parquet|rusqlite'; then
-  echo "ERROR: trading-worker (binance-usdm-live-exec) leaked persistence/datafusion/rusqlite dependencies" >&2
+  | grep -Eq 'pyo3|python|nautilus-persistence|datafusion|parquet|rusqlite|nautilus-polymarket|polymarket-live-exec'; then
+  echo "ERROR: trading-worker (binance-usdm-live-exec) leaked persistence/datafusion/rusqlite/polymarket dependencies" >&2
+  exit 1
+fi
+if cargo tree -p mountainsea-worker --no-default-features --features "paper-live-node,polymarket-data" -e features --offline \
+  | grep -Eq 'pyo3|python|nautilus-persistence|datafusion|parquet|rusqlite|binance-usdm-exec|binance-usdm-live-exec|polymarket-live-exec'; then
+  echo "ERROR: trading-worker (polymarket-data) leaked persistence/rusqlite/venue-exec/live-exec dependencies" >&2
+  exit 1
+fi
+if cargo tree -p mountainsea-worker --no-default-features --features polymarket-live-exec -e features --offline \
+  | grep -Eq 'pyo3|python|nautilus-persistence|datafusion|parquet|rusqlite|binance-usdm-exec|binance-usdm-live-exec'; then
+  echo "ERROR: trading-worker (polymarket-live-exec) leaked persistence/rusqlite/binance-exec dependencies" >&2
   exit 1
 fi
 echo "DEPENDENCY_ISOLATION_OK"

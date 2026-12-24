@@ -1,0 +1,37 @@
+# BuildKit Dockerfile-specific ignore file for `deploy/docker/Dockerfile.polymarket`.
+# Because build context is the parent directory containing sibling `mountainsea/` and
+# `nautilus_trader/`, whitelist only those two repos and strip build artifacts, git metadata,
+# local `.env` secrets, runtime logs, and non-Rust folders so the build context stays small
+# and completely secret-free.
+
+*
+!mountainsea/
+!nautilus_trader/
+
+# Exclude MountainSea build artifacts, VCS metadata, local secrets, runtime state, and reference drafts
+mountainsea/target/
+mountainsea/.git/
+mountainsea/.idea/
+mountainsea/.vscode/
+mountainsea/.env
+mountainsea/.env.*
+mountainsea/deploy/docker/.env
+mountainsea/deploy/docker/.env.*
+mountainsea/ops/local/
+mountainsea/data/
+mountainsea/logs/
+mountainsea/deploy/docker/logs/
+mountainsea/deploy/docker/logs-polymarket/
+mountainsea/docs/strategy/
+
+# Exclude NautilusTrader build artifacts, VCS metadata, and non-Rust bindings/docs
+nautilus_trader/target/
+nautilus_trader/.git/
+nautilus_trader/.idea/
+nautilus_trader/.venv/
+nautilus_trader/python/
+nautilus_trader/nautilus_trader/
+nautilus_trader/tests/
+nautilus_trader/docs/
+nautilus_trader/examples/
+nautilus_trader/scripts/

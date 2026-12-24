@@ -1,0 +1,54 @@
+[Unit]
+Description=MountainSea Polymarket Mainnet Live Trading Worker (run_id=%i)
+Documentation=file:///opt/mountainsea/docs/polymarket-deployment-runbook.md
+After=network-online.target mountainsea-control-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mountainsea-pm-live
+Group=mountainsea-pm-live
+WorkingDirectory=/var/lib/mountainsea-pm-live
+# Safety default: permanently disarmed unless explicitly set to `true` in trading-worker-polymarket-live.env
+# after completing the manual approval and Polymarket deployment runbook checklist.
+Environment=MOUNTAINSEA_LIVE_EXECUTION_ARMED=false
+Environment=MOUNTAINSEA_CONTROL_API_URL=http://127.0.0.1:8080
+Environment=MOUNTAINSEA_WORKER_LEASE_TTL_MS=15000
+# Copy ops/trading-worker-polymarket-live.env.example to /etc/mountainsea-pm-live/trading-worker-polymarket-live.env (0640).
+# Copy ops/polymarket-live-policy.example.json to /etc/mountainsea-pm-live/polymarket-live-policy.json (0440).
+# Copy ops/polymarket-live-secrets.example to /etc/mountainsea-pm-live/polymarket-live-secrets.toml (0600).
+EnvironmentFile=/etc/mountainsea-pm-live/trading-worker-polymarket-live.env
+# Dedicated Live binary built explicitly with `--no-default-features --features polymarket-live-exec`
+# (NEVER mixed with Paper, Backtest, or Binance binaries).
+ExecStart=/opt/mountainsea-pm-live/bin/mountainsea-trading-worker \
+  live-control-run \
+  --api-url ${MOUNTAINSEA_CONTROL_API_URL} \
+  --live-policy-file /etc/mountainsea-pm-live/polymarket-live-policy.json \
+  --secrets-file /etc/mountainsea-pm-live/polymarket-live-secrets.toml \
+  --run-id %i \
+  --poll-ms 250 \
+  --worker-id pm-live-%i \
+  --lease-ttl-ms ${MOUNTAINSEA_WORKER_LEASE_TTL_MS}
+
+# Never automatically restart a real-capital Live worker; operators must inspect state & re-approve.
+Restart=no
+KillSignal=SIGINT
+# Exceeds Polymarket Live bounded shutdown budget (45s stop_deadline + 10s finalization_grace = 55s),
+# matching upstream Nautilus Polymarket 30s disconnection + 30s post-stop settlement guidance.
+TimeoutStopSec=60s
+
+# Process and filesystem hardening + strict cross-environment & cross-venue isolation
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/etc/mountainsea-pm-live
+ReadWritePaths=/var/lib/mountainsea-pm-live
+InaccessiblePaths=-/etc/mountainsea-pm-paper -/var/lib/mountainsea-pm-paper -/opt/mountainsea-pm-paper -/etc/mountainsea-live -/var/lib/mountainsea-live -/opt/mountainsea-live -/etc/mountainsea-testnet -/var/lib/mountainsea-testnet -/opt/mountainsea-testnet -/var/lib/mountainsea/control -/var/lib/mountainsea/datasets
+
+[Install]
+WantedBy=multi-user.target

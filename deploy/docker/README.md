@@ -1,5 +1,7 @@
 # MountainSea Docker Compose 模拟盘（Testnet / Demo）源码构建与部署指南
 
+> **Polymarket 预测市场 Docker 部署**：同目录已提供完全隔离的 Polymarket Docker 套件（`Dockerfile.polymarket`、`docker-compose.polymarket.yml`、`.env.polymarket.example`、`scripts/up-polymarket-paper.sh`、`scripts/up-polymarket-live.sh`、`scripts/ctl-polymarket.sh`，默认端口 `127.0.0.1:18081`，可与本 Binance 模拟盘栈同时运行零冲突），详见 [Polymarket 部署、钱包开户授权与运维验收手册](../../docs/polymarket-deployment-runbook.md)。
+>
 > **目录位置**：`deploy/docker/`（例如 macOS 下 `/Volumes/wdata/trader/mountainsea/deploy/docker`，Linux 下 `/opt/src/mountainsea/deploy/docker`）。
 >
 > **核心特性与安全设计**：

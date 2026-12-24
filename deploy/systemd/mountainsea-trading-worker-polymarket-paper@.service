@@ -1,0 +1,48 @@
+[Unit]
+Description=MountainSea Polymarket Paper/Sandbox Trading Worker (run_id=%i)
+Documentation=file:///opt/mountainsea/docs/polymarket-deployment-runbook.md
+After=network-online.target mountainsea-control-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mountainsea-pm-paper
+Group=mountainsea-pm-paper
+WorkingDirectory=/var/lib/mountainsea-pm-paper
+# Defaults keep Mainnet Live permanently disarmed; Paper uses anonymous public Gamma/CLOB streams only.
+Environment=MOUNTAINSEA_LIVE_EXECUTION_ARMED=false
+Environment=MOUNTAINSEA_CONTROL_API_URL=http://127.0.0.1:8080
+Environment=MOUNTAINSEA_WORKER_LEASE_TTL_MS=15000
+# Copy ops/trading-worker-polymarket-paper.env.example to /etc/mountainsea-pm-paper/trading-worker-polymarket-paper.env (0640).
+# NEVER place wallet private keys or Polymarket CLOB API secrets in Paper worker environment or files.
+EnvironmentFile=/etc/mountainsea-pm-paper/trading-worker-polymarket-paper.env
+# Binary in /opt/mountainsea-pm-paper/bin MUST be built with
+# `--no-default-features --features "paper-live-node,polymarket-data"` (NEVER `polymarket-live-exec`).
+ExecStart=/opt/mountainsea-pm-paper/bin/mountainsea-trading-worker \
+  control-run \
+  --api-url ${MOUNTAINSEA_CONTROL_API_URL} \
+  --run-id %i \
+  --poll-ms 250 \
+  --worker-id pm-paper-%i \
+  --lease-ttl-ms ${MOUNTAINSEA_WORKER_LEASE_TTL_MS}
+
+# Never blindly restart a trading worker; new attempts must advance generation via control plane.
+Restart=no
+KillSignal=SIGINT
+TimeoutStopSec=35s
+
+# Process and filesystem hardening + cross-environment & cross-venue isolation
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/etc/mountainsea-pm-paper
+ReadWritePaths=/var/lib/mountainsea-pm-paper
+InaccessiblePaths=-/etc/mountainsea-pm-live -/var/lib/mountainsea-pm-live -/opt/mountainsea-pm-live -/etc/mountainsea-live -/var/lib/mountainsea-live -/opt/mountainsea-live -/etc/mountainsea-testnet -/var/lib/mountainsea-testnet -/opt/mountainsea-testnet -/var/lib/mountainsea/control -/var/lib/mountainsea/datasets
+
+[Install]
+WantedBy=multi-user.target
