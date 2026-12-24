@@ -606,6 +606,17 @@ pub fn run_backtest_with_order_book_deltas(
     spec: &BacktestRunSpec,
     deltas: Vec<OrderBookDeltas>,
 ) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    run_backtest_with_multi_instrument_order_book_deltas(spec, &[], deltas)
+}
+
+/// Executes an offline deterministic backtest across one primary instrument (`spec.instrument`)
+/// plus optional additional instruments (e.g. paired Polymarket YES/NO `BinaryOption` outcomes)
+/// using in-memory L2 [`OrderBookDeltas`] batches.
+pub fn run_backtest_with_multi_instrument_order_book_deltas(
+    spec: &BacktestRunSpec,
+    extra_instruments: &[BacktestInstrumentSpec],
+    deltas: Vec<OrderBookDeltas>,
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
     validate_backtest_static(spec)
         .map_err(|err| BacktestEngineError::InvalidSpec(err.to_string()))?;
     if deltas.is_empty() {
@@ -617,7 +628,12 @@ pub fn run_backtest_with_order_book_deltas(
         .into_iter()
         .map(|batch| Data::BookDeltas(Box::new(batch)))
         .collect();
-    run_backtest_engine_data(spec, &[], vec![DataSubscription::BookDeltas], data)
+    run_backtest_engine_data(
+        spec,
+        extra_instruments,
+        vec![DataSubscription::BookDeltas],
+        data,
+    )
 }
 
 /// Executes an offline deterministic backtest using in-memory [`Bar`] rows.
@@ -2086,5 +2102,94 @@ mod tests {
             vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
         );
         assert!(!l2_out.equity_points.is_empty());
+
+        // 3. Multi-instrument paired YES/NO BinaryOption L2_MBP OrderBookDeltas replay.
+        const PAIRED_NO_PM_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-99999999999999999999999999999999999999999999999999999999999999999999999999999.POLYMARKET";
+        let no_spec = BacktestInstrumentSpec {
+            id: mountainsea_core::InstrumentId(PAIRED_NO_PM_ID.into()),
+            raw_symbol:
+                "99999999999999999999999999999999999999999999999999999999999999999999999999999"
+                    .into(),
+            outcome: Some("No".into()),
+            ..l2_spec.instrument.clone()
+        };
+        let no_id = InstrumentId::from(PAIRED_NO_PM_ID);
+        let make_l2_for = |inst: InstrumentId, min: u64, seq: u64, bid: &str, ask: &str| {
+            let ts = UnixNanos::from(base_ts + min * step_ns);
+            let clear = OrderBookDelta::clear(inst, seq, ts, ts);
+            let add_bid = OrderBookDelta::new(
+                inst,
+                BookAction::Add,
+                BookOrder::new(
+                    NautilusOrderSide::Buy,
+                    Price::from(bid),
+                    Quantity::from("100.000000"),
+                    1,
+                ),
+                0,
+                seq + 1,
+                ts,
+                ts,
+            );
+            let add_ask = OrderBookDelta::new(
+                inst,
+                BookAction::Add,
+                BookOrder::new(
+                    NautilusOrderSide::Sell,
+                    Price::from(ask),
+                    Quantity::from("100.000000"),
+                    2,
+                ),
+                RecordFlag::F_LAST as u8,
+                seq + 2,
+                ts,
+                ts,
+            );
+            OrderBookDeltas::new(inst, vec![clear, add_bid, add_ask])
+        };
+
+        let paired_batches = vec![
+            make_l2_for(id, 1, 1, "0.3800", "0.4000"),
+            make_l2_for(no_id, 2, 10, "0.3600", "0.3800"),
+            make_l2_for(id, 3, 20, "0.6200", "0.6400"),
+            make_l2_for(no_id, 4, 30, "0.6100", "0.6300"),
+        ];
+        let mut paired_spec = l2_spec;
+        paired_spec.run_id = RunId("unit-bt-polymarket-l2-paired".into());
+        let paired_first = run_backtest_with_multi_instrument_order_book_deltas(
+            &paired_spec,
+            std::slice::from_ref(&no_spec),
+            paired_batches.clone(),
+        )
+        .unwrap();
+        let paired_second = run_backtest_with_multi_instrument_order_book_deltas(
+            &paired_spec,
+            std::slice::from_ref(&no_spec),
+            paired_batches,
+        )
+        .unwrap();
+        assert_eq!(paired_first.risk_denials, 0);
+        assert_eq!(
+            paired_first.instrument_id,
+            format!("{SAMPLE_PM_ID}+{PAIRED_NO_PM_ID}")
+        );
+        assert_eq!(paired_first.fills_observed, 4);
+        assert!(
+            paired_first
+                .fills
+                .iter()
+                .any(|f| f.instrument_id == SAMPLE_PM_ID)
+        );
+        assert!(
+            paired_first
+                .fills
+                .iter()
+                .any(|f| f.instrument_id == PAIRED_NO_PM_ID)
+        );
+        assert_eq!(paired_first.fills, paired_second.fills);
+        assert_eq!(
+            paired_first.canonical_result_digest,
+            paired_second.canonical_result_digest
+        );
     }
 }

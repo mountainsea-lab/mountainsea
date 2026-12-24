@@ -125,6 +125,9 @@ pub struct RiskOrderCheck {
     pub reference_price: Option<Decimal>,
     pub current_net_position: Decimal,
     pub is_reduce_only: bool,
+    /// `true` when `quantity` is denominated in quote currency (e.g. Polymarket `pUSD` market
+    /// buys) rather than base asset / outcome shares.
+    pub is_quote_quantity: bool,
     pub ts_now_ns: u64,
     pub total_pnl_usdt: Option<Decimal>,
 }
@@ -207,8 +210,11 @@ impl PlatformRiskGuard {
 
     /// Evaluates a candidate order submission against all configured platform hard risk rules.
     ///
-    /// `reduce_only` orders are unconditionally exempt so position flattening and exits are never
-    /// blocked by Pause, Kill Switch, or opening exposure caps.
+    /// Explicit `reduce_only` orders are unconditionally exempt. Orders that strictly reduce an
+    /// existing net position without crossing zero (including Polymarket Cash sells where
+    /// `reduce_only = true` is disallowed by the venue) are also exempt from Pause, Daily-Loss
+    /// Kill Switch, direction, and opening notional caps so stop-losses and expiry flattens are
+    /// never trapped; during normal operation they still count against `max_orders_per_minute`.
     pub fn check_order(&mut self, check: RiskOrderCheck) -> Result<(), RiskDenial> {
         if let Some(total_pnl) = check.total_pnl_usdt {
             let _ = self.evaluate_daily_pnl(total_pnl);
@@ -216,6 +222,39 @@ impl PlatformRiskGuard {
 
         if check.is_reduce_only {
             return Ok(());
+        }
+
+        let abs_qty = check.quantity.abs();
+        let ref_px = check.reference_price.filter(|&px| px > Decimal::ZERO);
+        let base_qty = if check.is_quote_quantity {
+            ref_px.map(|px| abs_qty / px)
+        } else {
+            Some(abs_qty)
+        };
+        let order_notional = if check.is_quote_quantity {
+            Some(abs_qty)
+        } else {
+            ref_px.map(|px| abs_qty * px)
+        };
+
+        let is_position_reducing = match base_qty {
+            Some(qty) if qty > Decimal::ZERO => match check.side {
+                OrderSide::Sell => {
+                    check.current_net_position > Decimal::ZERO && qty <= check.current_net_position
+                }
+                OrderSide::Buy => {
+                    check.current_net_position < Decimal::ZERO
+                        && qty <= check.current_net_position.abs()
+                }
+            },
+            _ => false,
+        };
+
+        if is_position_reducing {
+            if self.paused || self.kill_switch_tripped {
+                return Ok(());
+            }
+            return self.check_rate_limit(check.ts_now_ns);
         }
 
         if self.paused {
@@ -226,46 +265,62 @@ impl PlatformRiskGuard {
             return self.deny(RiskDenial::DailyLossKillSwitch);
         }
 
-        let signed_qty = match check.side {
-            OrderSide::Buy => check.quantity,
-            OrderSide::Sell => -check.quantity,
-        };
-        let projected_net = check.current_net_position + signed_qty;
+        let projected_net = base_qty.map(|qty| {
+            let signed_qty = match check.side {
+                OrderSide::Buy => qty,
+                OrderSide::Sell => -qty,
+            };
+            check.current_net_position + signed_qty
+        });
 
         match self.limits.allowed_sides {
             AllowedSides::Both => {}
             AllowedSides::LongOnly => {
-                if projected_net < Decimal::ZERO {
+                let violates = match projected_net {
+                    Some(net) => net < Decimal::ZERO,
+                    None => check.side == OrderSide::Sell,
+                };
+                if violates {
                     return self.deny(RiskDenial::SideNotAllowed);
                 }
             }
             AllowedSides::ShortOnly => {
-                if projected_net > Decimal::ZERO {
+                let violates = match projected_net {
+                    Some(net) => net > Decimal::ZERO,
+                    None => check.side == OrderSide::Buy,
+                };
+                if violates {
                     return self.deny(RiskDenial::SideNotAllowed);
                 }
             }
         }
 
-        if let Some(ref_px) = check.reference_price {
-            if let Some(max_order_notional) = self.limits.max_order_notional_usdt {
-                let order_notional = check.quantity.abs() * ref_px;
-                if order_notional > max_order_notional {
-                    return self.deny(RiskDenial::MaxOrderNotionalExceeded);
-                }
-            }
+        if let Some(max_order_notional) = self.limits.max_order_notional_usdt
+            && let Some(notional) = order_notional
+            && notional > max_order_notional
+        {
+            return self.deny(RiskDenial::MaxOrderNotionalExceeded);
+        }
 
-            if let Some(max_pos_notional) = self.limits.max_position_notional_usdt
-                && projected_net.abs() > check.current_net_position.abs()
-            {
-                let projected_notional = projected_net.abs() * ref_px;
-                if projected_notional > max_pos_notional {
-                    return self.deny(RiskDenial::MaxPositionNotionalExceeded);
+        if let Some(max_pos_notional) = self.limits.max_position_notional_usdt {
+            if let (Some(px), Some(net)) = (ref_px, projected_net) {
+                if net.abs() > check.current_net_position.abs() {
+                    let projected_notional = net.abs() * px;
+                    if projected_notional > max_pos_notional {
+                        return self.deny(RiskDenial::MaxPositionNotionalExceeded);
+                    }
                 }
+            } else if check.is_quote_quantity && abs_qty > max_pos_notional {
+                return self.deny(RiskDenial::MaxPositionNotionalExceeded);
             }
         }
 
+        self.check_rate_limit(check.ts_now_ns)
+    }
+
+    fn check_rate_limit(&mut self, ts_now_ns: u64) -> Result<(), RiskDenial> {
         if let Some(max_per_min) = self.limits.max_orders_per_minute {
-            let cutoff = check.ts_now_ns.saturating_sub(RATE_LIMIT_WINDOW_NS);
+            let cutoff = ts_now_ns.saturating_sub(RATE_LIMIT_WINDOW_NS);
             while self
                 .order_timestamps_ns
                 .front()
@@ -276,9 +331,8 @@ impl PlatformRiskGuard {
             if self.order_timestamps_ns.len() >= max_per_min as usize {
                 return self.deny(RiskDenial::RateLimitExceeded);
             }
-            self.order_timestamps_ns.push_back(check.ts_now_ns);
+            self.order_timestamps_ns.push_back(ts_now_ns);
         }
-
         Ok(())
     }
 
@@ -558,8 +612,14 @@ fn evaluate_order_against_guard(
         let total_pnl = extract_usd_total_pnl(&mut pf, instrument_id.venue);
         (net_pos, total_pnl)
     };
-    let same_side_pending =
-        active_same_side_leaves_qty(cache, guard, &instrument_id, side, order.client_order_id());
+    let same_side_pending = active_same_side_leaves_qty(
+        cache,
+        guard,
+        &instrument_id,
+        side,
+        order.client_order_id(),
+        reference_price,
+    );
     let effective_net_position = match side {
         OrderSide::Buy => net_pos + same_side_pending,
         OrderSide::Sell => net_pos - same_side_pending,
@@ -573,6 +633,7 @@ fn evaluate_order_against_guard(
             reference_price,
             current_net_position: effective_net_position,
             is_reduce_only: order.is_reduce_only(),
+            is_quote_quantity: order.is_quote_quantity(),
             ts_now_ns,
             total_pnl_usdt,
         })
@@ -585,6 +646,7 @@ fn active_same_side_leaves_qty(
     instrument_id: &InstrumentId,
     side: OrderSide,
     exclude_order_id: ClientOrderId,
+    reference_price: Option<Decimal>,
 ) -> Decimal {
     let cache_ref = cache.borrow();
     let mut seen = HashSet::new();
@@ -608,8 +670,16 @@ fn active_same_side_leaves_qty(
         if candidate.is_closed() || guard.is_order_denied(&cid) {
             continue;
         }
-        let leaves =
+        let raw_leaves =
             Decimal::from_str(&candidate.leaves_qty().to_string()).unwrap_or(Decimal::ZERO);
+        let leaves = if candidate.is_quote_quantity() {
+            match reference_price {
+                Some(px) if px > Decimal::ZERO => raw_leaves / px,
+                _ => raw_leaves,
+            }
+        } else {
+            raw_leaves
+        };
         if leaves > Decimal::ZERO {
             total += leaves;
         }
@@ -865,6 +935,7 @@ mod tests {
             reference_price: Some(dec(px)),
             current_net_position: dec(net_pos),
             is_reduce_only: false,
+            is_quote_quantity: false,
             ts_now_ns: ts_sec * 1_000_000_000,
             total_pnl_usdt: Some(Decimal::ZERO),
         }
@@ -980,5 +1051,107 @@ mod tests {
         );
         assert_eq!(guard.check_order(reduce_close), Ok(()));
         assert_eq!(guard.snapshot().denials_count, 3);
+    }
+
+    #[test]
+    fn polymarket_non_reduce_only_sells_bypass_pause_kill_switch_and_order_cap_without_flipping_short()
+     {
+        let mut guard = PlatformRiskGuard::new(PlatformRiskLimits {
+            max_order_notional_usdt: Some(dec("25.00")),
+            max_position_notional_usdt: Some(dec("100.00")),
+            max_daily_loss_usdt: Some(dec("20.00")),
+            max_orders_per_minute: Some(2),
+            allowed_sides: AllowedSides::LongOnly,
+        });
+
+        // During normal running, flattening 200 shares @ 0.50 ($100 > $25 order cap) with
+        // `reduce_only = false` (Polymarket Cash rule) is allowed because it strictly reduces long.
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Sell, "200", "0.50", "200", 1)),
+            Ok(())
+        );
+
+        // Overselling 205 shares from +200 would flip short -> must NOT get exit exemption.
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Sell, "205", "0.50", "200", 2)),
+            Err(RiskDenial::SideNotAllowed)
+        );
+
+        // Under Pause, strictly risk-reducing sell passes even with `reduce_only = false`, while
+        // overselling or new buys remain blocked.
+        guard.set_paused(true);
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Sell, "50", "0.40", "100", 3)),
+            Ok(())
+        );
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Sell, "101", "0.40", "100", 4)),
+            Err(RiskDenial::StrategyPaused)
+        );
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Buy, "10", "0.40", "100", 5)),
+            Err(RiskDenial::StrategyPaused)
+        );
+
+        // Under Daily-Loss Kill-Switch (even after rate-limit window filled), risk-reducing sell
+        // still passes while new buys are denied.
+        assert_eq!(guard.try_resume(), Ok(()));
+        let mut trip = base_check(OrderSide::Buy, "10", "0.40", "0", 6);
+        trip.total_pnl_usdt = Some(dec("-25.00"));
+        assert_eq!(
+            guard.check_order(trip),
+            Err(RiskDenial::DailyLossKillSwitch)
+        );
+        assert!(guard.snapshot().kill_switch_tripped);
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Sell, "100", "0.35", "100", 7)),
+            Ok(())
+        );
+        assert_eq!(
+            guard.check_order(base_check(OrderSide::Sell, "105", "0.35", "100", 8)),
+            Err(RiskDenial::DailyLossKillSwitch)
+        );
+    }
+
+    #[test]
+    fn quote_quantity_orders_enforce_exact_usd_order_and_position_notional_limits() {
+        let mut guard = PlatformRiskGuard::new(PlatformRiskLimits {
+            max_order_notional_usdt: Some(dec("25.00")),
+            max_position_notional_usdt: Some(dec("60.00")),
+            allowed_sides: AllowedSides::LongOnly,
+            ..Default::default()
+        });
+
+        let quote_buy = |usd: &str, px: Option<&str>, net_shares: &str, ts: u64| RiskOrderCheck {
+            side: OrderSide::Buy,
+            quantity: dec(usd),
+            reference_price: px.map(dec),
+            current_net_position: dec(net_shares),
+            is_reduce_only: false,
+            is_quote_quantity: true,
+            ts_now_ns: ts * 1_000_000_000,
+            total_pnl_usdt: Some(Decimal::ZERO),
+        };
+
+        // $30 pUSD market buy @ 0.40 must NOT be underestimated as 30 * 0.40 = $12; denied > $25!
+        assert_eq!(
+            guard.check_order(quote_buy("30.00", Some("0.40"), "0", 1)),
+            Err(RiskDenial::MaxOrderNotionalExceeded)
+        );
+        // Even without reference price, $30 quote_quantity order exceeds $25 order cap.
+        assert_eq!(
+            guard.check_order(quote_buy("30.00", None, "0", 2)),
+            Err(RiskDenial::MaxOrderNotionalExceeded)
+        );
+        // Holding 100 shares @ 0.40 ($40 notional) + $25 pUSD buy = $65 > $60 position cap!
+        assert_eq!(
+            guard.check_order(quote_buy("25.00", Some("0.40"), "100", 3)),
+            Err(RiskDenial::MaxPositionNotionalExceeded)
+        );
+        // Holding 100 shares @ 0.40 ($40 notional) + $20 pUSD buy = $60 <= $60 -> allowed!
+        assert_eq!(
+            guard.check_order(quote_buy("20.00", Some("0.40"), "100", 4)),
+            Ok(())
+        );
     }
 }

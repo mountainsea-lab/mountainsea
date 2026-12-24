@@ -5,9 +5,7 @@
 
 use std::{fmt::Debug, sync::OnceLock};
 
-use mountainsea_strategy::{
-    NativeStrategyLaunchContext, NativeStrategyRegistrar, StrategyError,
-};
+use mountainsea_strategy::{NativeStrategyLaunchContext, NativeStrategyRegistrar, StrategyError};
 use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
 

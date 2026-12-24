@@ -37,7 +37,8 @@ pub use backtest::{
     load_quote_ticks_csv, parse_bars_csv, parse_quote_ticks_csv, run_backtest_from_spec,
     run_backtest_with_bar_and_funding_snapshots, run_backtest_with_bar_snapshots,
     run_backtest_with_bars, run_backtest_with_multi_instrument_bars,
-    run_backtest_with_order_book_deltas, run_backtest_with_quotes,
+    run_backtest_with_multi_instrument_order_book_deltas, run_backtest_with_order_book_deltas,
+    run_backtest_with_quotes,
 };
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient, DataProxyUrl,
@@ -63,6 +64,8 @@ pub use external::{
 pub use logging::RuntimeLoggingOptions;
 #[cfg(feature = "paper-live-node")]
 pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
+#[cfg(feature = "backtest-engine")]
+pub use nautilus_model::data::OrderBookDeltas;
 #[cfg(feature = "paper-live-node")]
 pub use node::{
     PaperClientBuild, PaperNodeRegistrations, TradingNodeRegistrations, assemble_paper_node,

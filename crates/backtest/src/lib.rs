@@ -516,8 +516,9 @@ mod engine_runner {
         BacktestInstrumentSpec, BacktestRunSpec, config::parse_backtest_run_file_safe,
     };
     use mountainsea_nautilus::{
-        BacktestExecutionOutput, run_backtest_from_spec,
+        BacktestExecutionOutput, OrderBookDeltas, run_backtest_from_spec,
         run_backtest_with_bar_and_funding_snapshots, run_backtest_with_bar_snapshots,
+        run_backtest_with_multi_instrument_order_book_deltas,
     };
     use mountainsea_strategy::{BarSnapshot, FundingRateSnapshot};
 
@@ -566,6 +567,21 @@ mod engine_runner {
         validate_backtest_spec(spec)?;
         let output =
             run_backtest_with_bar_and_funding_snapshots(spec, extra_instruments, bars, funding)
+                .map_err(|err| BacktestOrchestrationError::Execution(err.to_string()))?;
+        Ok(report_from_output(spec, output))
+    }
+
+    /// Executes an offline deterministic single- or multi-instrument `BacktestEngine` run using
+    /// in-memory L2 [`OrderBookDeltas`] batches (e.g. paired Polymarket `BinaryOption` outcomes),
+    /// returning a versioned [`BacktestReportV1`].
+    pub fn execute_backtest_with_order_book_deltas(
+        spec: &BacktestRunSpec,
+        extra_instruments: &[BacktestInstrumentSpec],
+        deltas: Vec<OrderBookDeltas>,
+    ) -> Result<BacktestReportV1, BacktestOrchestrationError> {
+        validate_backtest_spec(spec)?;
+        let output =
+            run_backtest_with_multi_instrument_order_book_deltas(spec, extra_instruments, deltas)
                 .map_err(|err| BacktestOrchestrationError::Execution(err.to_string()))?;
         Ok(report_from_output(spec, output))
     }
@@ -683,8 +699,10 @@ mod engine_runner {
 #[cfg(feature = "backtest-engine")]
 pub use engine_runner::{
     execute_backtest_file, execute_backtest_spec, execute_backtest_with_bar_and_funding_snapshots,
-    execute_backtest_with_bar_snapshots,
+    execute_backtest_with_bar_snapshots, execute_backtest_with_order_book_deltas,
 };
+#[cfg(feature = "backtest-engine")]
+pub use mountainsea_nautilus::OrderBookDeltas;
 #[cfg(feature = "parquet-catalog")]
 pub use mountainsea_nautilus::{
     CatalogError, CatalogImportRequest, import_csv_to_parquet_catalog, inspect_parquet_catalog,
