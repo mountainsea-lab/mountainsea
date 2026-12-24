@@ -19,7 +19,8 @@ pub use run_spec::RunSpec;
 pub use run_spec::{
     AccountBinding, AllowedSides, ApprovalRef, BarInterval, ClientId, DataClientSpec,
     DataEnvironment, DataSubscription, ExecutionEnvironment, ExecutionMarginMode, ExecutionMode,
-    ExecutionOmsMode, ExecutionSpec, InstrumentId, MarketDataProfile, Product, ReconciliationSpec,
-    RiskLimitsSpec, RunKind, SecretRef, SpecHash, StopExecutionPolicy, Venue,
-    empty_strategy_parameters, is_canonical_binance_usdm_instrument, resolve_risk_limits,
+    ExecutionOmsMode, ExecutionSpec, InstrumentId, MarketDataProfile, PolymarketDiscoverySpec,
+    PolymarketUpDownSpec, Product, ReconciliationSpec, RiskLimitsSpec, RunKind, SecretRef,
+    SpecHash, StopExecutionPolicy, Venue, empty_strategy_parameters,
+    is_canonical_binance_usdm_instrument, is_canonical_polymarket_instrument, resolve_risk_limits,
 };

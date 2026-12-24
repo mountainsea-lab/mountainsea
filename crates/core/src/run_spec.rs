@@ -21,6 +21,7 @@ pub enum RunKind {
 #[serde(rename_all = "snake_case")]
 pub enum Venue {
     Binance,
+    Polymarket,
 }
 
 /// Market used by both data and execution clients.
@@ -29,6 +30,7 @@ pub enum Venue {
 pub enum Product {
     UsdM,
     Spot,
+    Prediction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -167,16 +169,19 @@ impl BarInterval {
 pub enum DataSubscription {
     Quotes,
     Trades,
+    BookDeltas,
     Bars(BarInterval),
 }
 
 impl DataSubscription {
-    /// Parses a TOML / wire subscription label such as `"quotes"`, `"trades"`, or `"bars:1m"`.
+    /// Parses a TOML / wire subscription label such as `"quotes"`, `"trades"`, `"book_deltas"`,
+    /// or `"bars:1m"`.
     #[must_use]
     pub fn parse_wire_label(raw: &str) -> Option<Self> {
         match raw {
             "quotes" => Some(Self::Quotes),
             "trades" => Some(Self::Trades),
+            "book_deltas" => Some(Self::BookDeltas),
             other => other
                 .strip_prefix("bars:")
                 .and_then(BarInterval::parse_label)
@@ -190,10 +195,15 @@ impl DataSubscription {
         match self {
             Self::Quotes => "quotes".to_owned(),
             Self::Trades => "trades".to_owned(),
+            Self::BookDeltas => "book_deltas".to_owned(),
             Self::Bars(interval) => format!("bars:{}", interval.as_str()),
         }
     }
 }
+
+/// Maximum unsigned 256-bit integer formatted in base-10 (`2^256 - 1`).
+const U256_MAX_DECIMAL: &str =
+    "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 
 /// Validates that an instrument ID matches Binance USD-M USDT-margined perpetual canonical syntax
 /// (`<BASE>USDT-PERP.BINANCE`, e.g. `BTCUSDT-PERP.BINANCE`, `ETHUSDT-PERP.BINANCE`).
@@ -207,6 +217,76 @@ pub fn is_canonical_binance_usdm_instrument(id: &str) -> bool {
         && base
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
+/// Validates that an instrument ID matches Polymarket's canonical Nautilus syntax:
+/// `<0x-prefixed 64-hex condition_id>-<decimal uint256 token_id>.POLYMARKET`.
+#[must_use]
+pub fn is_canonical_polymarket_instrument(id: &str) -> bool {
+    let Some(symbol) = id.strip_suffix(".POLYMARKET") else {
+        return false;
+    };
+    let Some((condition_id, token_id)) = symbol.rsplit_once('-') else {
+        return false;
+    };
+    let Some(hex_body) = condition_id.strip_prefix("0x") else {
+        return false;
+    };
+    if hex_body.len() != 64 || !hex_body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    if token_id.is_empty()
+        || token_id.len() > 80
+        || !token_id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let trimmed = token_id.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.len().cmp(&U256_MAX_DECIMAL.len()) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Equal => trimmed <= U256_MAX_DECIMAL,
+        std::cmp::Ordering::Greater => false,
+    }
+}
+
+/// Rolling short-horizon Up/Down event slug generator config for Polymarket
+/// (maps 1:1 to upstream `PolymarketUpDownEventSlugConfig`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolymarketUpDownSpec {
+    pub assets: Vec<String>,
+    pub interval_mins: u64,
+    pub periods: u64,
+    #[serde(default)]
+    pub start_offset_periods: i64,
+}
+
+/// Explicit and/or rolling market discovery scope for Polymarket Gamma bootstrap
+/// (maps to upstream `PolymarketInstrumentProviderConfig` with `load_all = false`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolymarketDiscoverySpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_slugs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub market_slugs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updown: Option<PolymarketUpDownSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series_ids: Vec<u64>,
+}
+
+impl PolymarketDiscoverySpec {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.event_slugs.is_empty()
+            && self.market_slugs.is_empty()
+            && self.updown.is_none()
+            && self.series_ids.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -440,6 +520,8 @@ pub struct DataClientSpec {
     pub instruments: Vec<InstrumentId>,
     pub subscriptions: Vec<DataSubscription>,
     pub credential_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polymarket_discovery: Option<PolymarketDiscoverySpec>,
 }
 
 /// Execution intent is separate from market-data credentials and routing.
@@ -683,7 +765,10 @@ const fn decode_hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BarInterval, DataSubscription, SpecHash, is_canonical_binance_usdm_instrument};
+    use super::{
+        BarInterval, DataSubscription, SpecHash, is_canonical_binance_usdm_instrument,
+        is_canonical_polymarket_instrument,
+    };
 
     #[test]
     fn spec_hash_hex_roundtrip_and_invalid_input_rejection() {
@@ -702,6 +787,11 @@ mod tests {
             DataSubscription::parse_wire_label("quotes"),
             Some(DataSubscription::Quotes)
         );
+        assert_eq!(
+            DataSubscription::parse_wire_label("book_deltas"),
+            Some(DataSubscription::BookDeltas)
+        );
+        assert_eq!(DataSubscription::BookDeltas.to_wire_label(), "book_deltas");
         assert_eq!(
             DataSubscription::parse_wire_label("bars:1m"),
             Some(DataSubscription::Bars(BarInterval::Minute1))
@@ -727,5 +817,27 @@ mod tests {
         assert!(!is_canonical_binance_usdm_instrument(
             "btcusdt-PERP.BINANCE"
         ));
+    }
+
+    #[test]
+    fn polymarket_instrument_validation_enforces_condition_and_uint256_token_syntax() {
+        let valid = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+        assert!(is_canonical_polymarket_instrument(valid));
+        // Exact U256::MAX passes; U256::MAX + 1 fails.
+        let cond = "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_canonical_polymarket_instrument(&format!(
+            "{cond}-115792089237316195423570985008687907853269984665640564039457584007913129639935.POLYMARKET"
+        )));
+        assert!(!is_canonical_polymarket_instrument(&format!(
+            "{cond}-115792089237316195423570985008687907853269984665640564039457584007913129639936.POLYMARKET"
+        )));
+        assert!(!is_canonical_polymarket_instrument("BTCUSDT-PERP.BINANCE"));
+        assert!(!is_canonical_polymarket_instrument(&format!(
+            "{cond}-abc.POLYMARKET"
+        )));
+        assert!(!is_canonical_polymarket_instrument("0x1234-999.POLYMARKET"));
+        assert!(!is_canonical_polymarket_instrument(&format!(
+            "{cond}-12345.BINANCE"
+        )));
     }
 }

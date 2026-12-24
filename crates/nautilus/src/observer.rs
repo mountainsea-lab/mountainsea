@@ -22,14 +22,17 @@ use nautilus_common::{
 };
 #[cfg(feature = "paper-live-node")]
 use nautilus_core::DurationNanos;
-#[cfg(feature = "paper-live-node")]
-use nautilus_model::{data::TradeTick, instruments::Instrument};
 use nautilus_model::{
     data::{Bar, QuoteTick},
-    enums::OrderSide as NautilusOrderSide,
+    enums::{BookType, OrderSide as NautilusOrderSide},
     events::{OrderEventAny, PositionEvent},
     identifiers::{ClientId as NautilusClientId, InstrumentId, StrategyId},
     instruments::InstrumentAny,
+};
+#[cfg(feature = "paper-live-node")]
+use nautilus_model::{
+    data::{OrderBookDeltas, TradeTick},
+    instruments::Instrument,
 };
 #[cfg(feature = "paper-live-node")]
 use nautilus_trading::strategy::Strategy;
@@ -42,7 +45,7 @@ use rust_decimal::Decimal;
 use crate::{
     builders::to_nautilus_bar_type,
     risk_guard::{
-        SharedRiskGuard, extract_usdt_total_pnl, install_risk_interceptor,
+        SharedRiskGuard, extract_usd_total_pnl, install_risk_interceptor,
         restore_default_risk_endpoint,
     },
     shared_strategy::{RecordedFill, SharedStrategyMetrics},
@@ -399,7 +402,7 @@ impl MountainSeaRuntimeObserver {
         };
         let portfolio_rc = self.portfolio_rc();
         if let Ok(mut pf) = portfolio_rc.try_borrow_mut()
-            && let Some(total_pnl) = extract_usdt_total_pnl(&mut pf, first_instrument.venue)
+            && let Some(total_pnl) = extract_usd_total_pnl(&mut pf, first_instrument.venue)
         {
             let _ = risk_guard.evaluate_daily_pnl(total_pnl);
         }
@@ -631,6 +634,16 @@ impl DataActor for MountainSeaRuntimeObserver {
                     DataSubscription::Trades => {
                         self.subscribe_trades(instrument_id, self.client_id, None);
                     }
+                    DataSubscription::BookDeltas => {
+                        self.subscribe_book_deltas(
+                            instrument_id,
+                            BookType::L2_MBP,
+                            None,
+                            self.client_id,
+                            true,
+                            None,
+                        );
+                    }
                     DataSubscription::Bars(interval) => {
                         let bar_type = to_nautilus_bar_type(instrument_id, *interval);
                         self.subscribe_bars(bar_type, self.client_id, None);
@@ -661,6 +674,9 @@ impl DataActor for MountainSeaRuntimeObserver {
                     }
                     DataSubscription::Trades => {
                         self.unsubscribe_trades(instrument_id, self.client_id, None);
+                    }
+                    DataSubscription::BookDeltas => {
+                        self.unsubscribe_book_deltas(instrument_id, self.client_id, None);
                     }
                     DataSubscription::Bars(interval) => {
                         let bar_type = to_nautilus_bar_type(instrument_id, *interval);
@@ -756,6 +772,17 @@ impl DataActor for MountainSeaRuntimeObserver {
         }
         if let Some(ref telemetry) = self.telemetry {
             telemetry.record_trade(trade.price.to_string(), trade.ts_event.as_u64());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        if !self.instruments.contains(&deltas.instrument_id) {
+            return Ok(());
+        }
+        if let Some(readiness) = &self.readiness {
+            readiness.on_book_deltas(deltas);
         }
         Ok(())
     }

@@ -555,7 +555,7 @@ fn evaluate_order_against_guard(
     let (net_pos, total_pnl_usdt) = {
         let mut pf = portfolio.borrow_mut();
         let net_pos = pf.net_position(&instrument_id);
-        let total_pnl = extract_usdt_total_pnl(&mut pf, instrument_id.venue);
+        let total_pnl = extract_usd_total_pnl(&mut pf, instrument_id.venue);
         (net_pos, total_pnl)
     };
     let same_side_pending =
@@ -648,13 +648,13 @@ fn resolve_reference_price(
     guard.last_price(&instrument_id.to_string())
 }
 
-pub(crate) fn extract_usdt_total_pnl(
+pub(crate) fn extract_usd_total_pnl(
     portfolio: &mut Portfolio,
     venue: nautilus_model::identifiers::Venue,
 ) -> Option<Decimal> {
     let pnls = portfolio.total_pnls(&venue, None, None)?;
     for (currency, money) in pnls {
-        if currency.code.as_str() == "USDT" {
+        if matches!(currency.code.as_str(), "USDT" | "pUSD" | "USDC" | "USD") {
             return Some(money.as_decimal());
         }
     }

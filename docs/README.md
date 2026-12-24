@@ -14,6 +14,7 @@
 - [MVP v1 Linux 部署与运维手册](mvp-v1-linux-deployment-runbook.md)（`deploy/systemd/` 模板、`ops/*.env.example`、`deploy/scripts/verify-mvp-linux.sh` 与 `VM-0-14-ubuntu` 签收表）
 - [M4 开发任务规划：策略、数据与风控产品化](m4-strategy-data-risk-plan.md)（M4.1–M4.5 全部完成 ✅：多标的与 Bar 管线、原生 Nautilus 自定义策略模块与观测宿主、硬风控与运行期控制命令、Parquet Catalog 流式回测与 `catalog_capture` 对接、增强绩效指标与独立 SVG HTML 报告）
 - [M5 开发任务规划：交易所执行客户端（模拟盘 / 正式盘）与控制面生产化](m5-execution-and-control-plane-plan.md)（M5.1–M5.5 本地工程交付已全部完成 ✅：M5.1 多环境执行模型与 `ScopedFileSecretProvider`、M5.2 Testnet/Demo 执行客户端与实网手册、M5.4 心跳租约/SQLite WAL/远程 HTTP CLI、M5.3 正式盘 `binance-usdm-live-exec` 四重门禁与上线手册、M5.5 Testnet/Live 隔离 systemd 模板与 7 阶段 `verify-mvp-linux.sh`；待人工执行 Testnet/Demo 代理实网验证及 `VM-0-14-ubuntu` Linux 宿主机签收）
+- [Polymarket 交易所扩展集成设计方案与分期实施计划](polymarket-integration-plan.md)（基于上游 `nautilus-polymarket` v0.70.0 零改上游封装；覆盖 Phase P1 领域模型/公共行情/Paper Sandbox、P2 钱包多字段凭据与四重门禁 Live 执行、P3 预测市场原生策略与回测、P4 Docker/systemd 部署与运维手册）
 - [Paper Readiness 生命周期接线设计](superpowers/specs/2026-12-14-paper-readiness-wiring-design.md)（TASK7 V6 纯 MountainSea 零改上游设计）
 - [TASK1–TASK3 伪代码实现草案](data-execution-clients/config-driven-client-builders-tasks-1-3-pseudocode.md)（历史审查草案）
 

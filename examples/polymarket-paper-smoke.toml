@@ -1,0 +1,46 @@
+# MountainSea Polymarket Prediction Market Paper Smoke Configuration (Zero Secrets)
+#
+# Uses anonymous public Polymarket Gamma/CLOB market data with local Sandbox Cash (pUSD) matching.
+# Static validation:
+#   cargo run -p mountainsea-cli --features polymarket-data -- validate examples/polymarket-paper-smoke.toml
+# Local Paper run (requires network access or MOUNTAINSEA_DATA_PROXY_URL=http://127.0.0.1:7897):
+#   cargo run -p mountainsea-worker --features "paper-live-node,polymarket-data" --bin mountainsea-trading-worker -- paper-run examples/polymarket-paper-smoke.toml
+
+schema_version = 1
+run_id = "example-polymarket-paper-smoke"
+trading_profile = "paper"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+market_data_profile = "public_stream"
+# Canonical Nautilus Polymarket instrument ID: <0x64-hex-condition_id>-<decimal-uint256-token_id>.POLYMARKET
+instruments = ["0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"]
+subscriptions = ["quotes", "trades", "book_deltas"]
+
+# Explicit Gamma market discovery scope (never uses load_all = true).
+[clients.data.polymarket_discovery]
+event_slugs = ["presidential-election-winner-2028"]
+
+# Optional rolling short-horizon Up/Down discovery (maps to PolymarketUpDownEventSlugConfig):
+# [clients.data.polymarket_discovery.updown]
+# assets = ["btc", "eth"]
+# interval_mins = 5
+# periods = 3
+# start_offset_periods = 0
+
+[clients.execution]
+id = "polymarket-paper"
+mode = "sandbox"
+venue = "polymarket"
+product = "prediction"
+account_binding = "paper:polymarket"
+
+[risk]
+profile = "paper-conservative"

@@ -391,3 +391,239 @@ fn rejects_invalid_multi_environment_execution_combinations() {
         Err(ConfigError::UnsupportedProfileCombination { .. })
     ));
 }
+
+const POLYMARKET_PAPER_TOML: &str = r#"
+schema_version = 1
+run_id = "paper-polymarket-smoke"
+trading_profile = "paper"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+instruments = ["0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"]
+subscriptions = ["quotes", "trades", "book_deltas"]
+
+[clients.data.polymarket_discovery]
+event_slugs = ["presidential-election-winner-2028"]
+market_slugs = ["will-jd-vance-win-the-2028-us-presidential-election"]
+series_ids = [10192]
+
+[clients.data.polymarket_discovery.updown]
+assets = ["btc", "eth"]
+interval_mins = 5
+periods = 3
+start_offset_periods = 0
+
+[clients.execution]
+id = "polymarket-paper"
+mode = "sandbox"
+venue = "polymarket"
+product = "prediction"
+account_binding = "paper:polymarket"
+
+[risk]
+profile = "paper-conservative"
+"#;
+
+#[test]
+fn parses_polymarket_paper_toml_and_normalizes_discovery_for_spec_hash() {
+    use crate::{DataSubscription, Product, Venue};
+
+    let spec = parse_local_run_file(POLYMARKET_PAPER_TOML).unwrap();
+    assert_eq!(spec.data_clients[0].venue, Venue::Polymarket);
+    assert_eq!(spec.data_clients[0].product, Product::Prediction);
+    assert_eq!(spec.execution.venue, Venue::Polymarket);
+    assert_eq!(spec.execution.product, Product::Prediction);
+    assert!(
+        spec.data_clients[0]
+            .subscriptions
+            .contains(&DataSubscription::BookDeltas)
+    );
+    let discovery = spec.data_clients[0]
+        .polymarket_discovery
+        .as_ref()
+        .expect("discovery parsed");
+    assert_eq!(discovery.event_slugs, ["presidential-election-winner-2028"]);
+    assert_eq!(discovery.updown.as_ref().unwrap().assets, ["btc", "eth"]);
+
+    // Order-insensitive hashing for discovery assets/slugs/subscriptions.
+    let mut reordered = spec.clone();
+    reordered.data_clients[0].subscriptions.reverse();
+    let disc = reordered.data_clients[0]
+        .polymarket_discovery
+        .as_mut()
+        .unwrap();
+    disc.updown.as_mut().unwrap().assets = vec!["ETH".into(), "BTC".into()];
+    assert_eq!(canonical_spec_hash(&spec), canonical_spec_hash(&reordered));
+
+    // Existing Binance Paper spec omits `polymarket_discovery` in canonical JSON.
+    let binance = parse_local_run_file(PAPER_TOML).unwrap();
+    let binance_json = serde_json::to_string(&binance.data_clients[0]).unwrap();
+    assert!(!binance_json.contains("polymarket_discovery"));
+
+    // Pure rolling Up/Down discovery with omitted `instruments` is valid in core domain model.
+    let pure_discovery_toml = r#"
+schema_version = 1
+run_id = "paper-polymarket-updown"
+trading_profile = "paper"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+subscriptions = ["quotes", "book_deltas"]
+
+[clients.data.polymarket_discovery.updown]
+assets = ["btc"]
+interval_mins = 15
+periods = 2
+
+[clients.execution]
+id = "polymarket-paper"
+mode = "sandbox"
+venue = "polymarket"
+product = "prediction"
+account_binding = "paper:polymarket"
+
+[risk]
+profile = "paper-conservative"
+"#;
+    let pure = parse_local_run_file(pure_discovery_toml).unwrap();
+    assert!(pure.data_clients[0].instruments.is_empty());
+    assert!(pure.data_clients[0].polymarket_discovery.is_some());
+}
+
+#[test]
+fn rejects_invalid_polymarket_configurations() {
+    // 1. Bars are unsupported on Polymarket.
+    let with_bars = POLYMARKET_PAPER_TOML.replace(
+        "subscriptions = [\"quotes\", \"trades\", \"book_deltas\"]",
+        "subscriptions = [\"quotes\", \"bars:5m\"]",
+    );
+    assert!(matches!(
+        parse_local_run_file(&with_bars),
+        Err(ConfigError::UnsupportedProfileCombination { path, .. })
+            if path == "clients.data.subscriptions"
+    ));
+
+    // 2. Non-canonical instrument ID rejected.
+    let bad_instrument = POLYMARKET_PAPER_TOML.replace(
+        "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET",
+        "BTCUSDT-PERP.POLYMARKET",
+    );
+    assert!(matches!(
+        parse_local_run_file(&bad_instrument),
+        Err(ConfigError::UnsupportedProfileCombination { path, .. })
+            if path == "clients.data.instruments"
+    ));
+
+    // 3. Testnet/Demo not supported on Polymarket (neither data nor Paper Venue).
+    let testnet_data =
+        POLYMARKET_PAPER_TOML.replace("environment = \"live\"", "environment = \"testnet\"");
+    assert!(matches!(
+        parse_local_run_file(&testnet_data),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    // 4. Polymarket Paper Venue mode is rejected (no official Testnet/Demo CLOB).
+    let paper_venue = POLYMARKET_PAPER_TOML.replace(
+        "mode = \"sandbox\"",
+        "mode = \"venue\"\nenvironment = \"testnet\"\ncredential_ref = \"secret:pm:test\"",
+    );
+    assert!(matches!(
+        parse_local_run_file(&paper_venue),
+        Err(ConfigError::UnsupportedProfileCombination { .. })
+    ));
+
+    // 5. Polymarket with empty instruments and no discovery rejected (never unscoped load_all).
+    let unscoped = r#"
+schema_version = 1
+run_id = "paper-pm-unscoped"
+trading_profile = "paper"
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+instruments = []
+subscriptions = ["quotes"]
+[clients.execution]
+id = "polymarket-paper"
+mode = "sandbox"
+venue = "polymarket"
+product = "prediction"
+account_binding = "paper:polymarket"
+[risk]
+profile = "paper-conservative"
+"#;
+    assert!(matches!(
+        parse_local_run_file(unscoped),
+        Err(ConfigError::UnsupportedProfileCombination { path, .. }) if path == "clients.data"
+    ));
+
+    // 6. Binance rejects polymarket_discovery.
+    let binance_with_pm_disc =
+        format!("{PAPER_TOML}\n[clients.data.polymarket_discovery]\nevent_slugs = [\"bad\"]\n");
+    assert!(parse_local_run_file(&binance_with_pm_disc).is_err());
+
+    // 7. Polymarket Live rejects futures-only default_leverage / margin_mode / hedging.
+    let pm_live_with_leverage = r#"
+schema_version = 1
+run_id = "live-pm-bad-lev"
+trading_profile = "live"
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+instruments = ["0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"]
+subscriptions = ["quotes"]
+[clients.execution]
+id = "polymarket-live"
+mode = "venue"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+account_binding = "live:polymarket-main"
+credential_ref = "secret:polymarket:live:main"
+live_approval_ref = "approval:pm-001"
+default_leverage = 2
+[risk]
+profile = "live-strict"
+[risk.limits]
+max_order_notional_usdt = "50.00"
+max_position_notional_usdt = "200.00"
+max_daily_loss_usdt = "50.00"
+max_orders_per_minute = 5
+"#;
+    assert!(matches!(
+        parse_local_run_file(pm_live_with_leverage),
+        Err(ConfigError::UnsupportedProfileCombination { path, .. })
+            if path == "clients.execution.default_leverage"
+    ));
+
+    // 8. Duplicate or invalid updown assets/interval rejected.
+    let bad_updown = POLYMARKET_PAPER_TOML.replace("interval_mins = 5", "interval_mins = 0");
+    assert!(matches!(
+        parse_local_run_file(&bad_updown),
+        Err(ConfigError::UnsupportedProfileCombination { path, .. })
+            if path == "clients.data.polymarket_discovery.updown.interval_mins"
+    ));
+}

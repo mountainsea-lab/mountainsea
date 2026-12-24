@@ -158,6 +158,7 @@ fn sample_run_spec(subscriptions: Vec<DataSubscription>) -> RunSpec {
             instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
             subscriptions,
             credential_ref: None,
+            polymarket_discovery: None,
         }],
         execution: ExecutionSpec::sandbox(
             ClientId("paper".into()),

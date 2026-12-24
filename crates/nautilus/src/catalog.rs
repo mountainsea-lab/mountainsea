@@ -528,6 +528,7 @@ fn build_node_venue_config(
 ) -> Result<BacktestVenueConfig, BacktestEngineError> {
     let venue_name = match spec.venue.venue {
         DomainVenue::Binance => Ustr::from("BINANCE"),
+        DomainVenue::Polymarket => Ustr::from("POLYMARKET"),
     };
     let oms_type = match spec.venue.oms_type {
         BacktestOmsType::Netting => OmsType::Netting,

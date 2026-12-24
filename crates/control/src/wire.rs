@@ -3,8 +3,9 @@
 use mountainsea_core::{
     AccountBinding, ApprovalRef, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
     ExecutionEnvironment, ExecutionMarginMode, ExecutionMode, ExecutionOmsMode, ExecutionSpec,
-    InstrumentId, MarketDataProfile, Product, ReconciliationSpec, RiskLimitsSpec, RunId, RunKind,
-    RunSpec, SecretRef, SpecHash, StopExecutionPolicy, StrategyRef, TradingProfile, Venue,
+    InstrumentId, MarketDataProfile, PolymarketDiscoverySpec, Product, ReconciliationSpec,
+    RiskLimitsSpec, RunId, RunKind, RunSpec, SecretRef, SpecHash, StopExecutionPolicy, StrategyRef,
+    TradingProfile, Venue,
     config::{ConfigError, canonical_spec_hash, validate_static},
     empty_strategy_parameters,
 };
@@ -79,9 +80,12 @@ pub struct ApiDataClientInputV1 {
     pub product: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,
+    #[serde(default)]
     pub instruments: Vec<String>,
     pub subscriptions: Vec<String>,
     pub credential_reference_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polymarket_discovery: Option<PolymarketDiscoverySpec>,
 }
 
 /// Type alias clarifying that v1 execution wire inputs support both Sandbox and Venue modes.
@@ -483,6 +487,10 @@ impl WorkerRunSpecV1 {
                         .map(|subscription| subscription_to_wire(*subscription))
                         .collect(),
                     credential_reference_id,
+                    polymarket_discovery: client
+                        .polymarket_discovery
+                        .clone()
+                        .filter(|discovery| !discovery.is_empty()),
                 })
             })
             .collect::<Result<Vec<_>, WireMappingError>>()?;
@@ -793,6 +801,9 @@ fn map_data_client_input(input: ApiDataClientInputV1) -> Result<DataClientSpec, 
         instruments,
         subscriptions,
         credential_ref,
+        polymarket_discovery: input
+            .polymarket_discovery
+            .filter(|discovery| !discovery.is_empty()),
     })
 }
 
@@ -898,6 +909,7 @@ fn validate_authorization_refs(refs: &[String]) -> Result<(), WireMappingError> 
 fn parse_venue(value: &str, path: &'static str) -> Result<Venue, WireMappingError> {
     match value {
         "binance" => Ok(Venue::Binance),
+        "polymarket" => Ok(Venue::Polymarket),
         _ => Err(WireMappingError::InvalidField { path }),
     }
 }
@@ -906,6 +918,7 @@ fn parse_product(value: &str, path: &'static str) -> Result<Product, WireMapping
     match value {
         "usd_m" => Ok(Product::UsdM),
         "spot" => Ok(Product::Spot),
+        "prediction" => Ok(Product::Prediction),
         _ => Err(WireMappingError::InvalidField { path }),
     }
 }
@@ -927,6 +940,7 @@ fn parse_execution_mode(
 const fn venue_to_wire(venue: Venue) -> &'static str {
     match venue {
         Venue::Binance => "binance",
+        Venue::Polymarket => "polymarket",
     }
 }
 
@@ -934,6 +948,7 @@ const fn product_to_wire(product: Product) -> &'static str {
     match product {
         Product::UsdM => "usd_m",
         Product::Spot => "spot",
+        Product::Prediction => "prediction",
     }
 }
 
@@ -970,6 +985,7 @@ mod tests {
                     instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
                     subscriptions: vec!["quotes".into(), "trades".into()],
                     credential_reference_id: None,
+                    polymarket_discovery: None,
                 }],
                 execution: ApiPaperExecutionInputV1 {
                     client_id: "binance-paper".into(),
@@ -1486,5 +1502,67 @@ mod tests {
             ),
             Err(LiveApprovalValidationError::Expired)
         );
+    }
+
+    #[test]
+    fn polymarket_paper_wire_roundtrip_preserves_discovery_and_book_deltas() {
+        use mountainsea_core::PolymarketUpDownSpec;
+
+        let binance_json = serde_json::to_string(&valid_api_request()).unwrap();
+        assert!(!binance_json.contains("polymarket_discovery"));
+
+        let mut req = valid_api_request();
+        req.requested_run.run_id = "paper-pm-wire".into();
+        req.requested_run.data_clients = vec![ApiDataClientInputV1 {
+            client_id: "polymarket-md".into(),
+            venue: "polymarket".into(),
+            product: "prediction".into(),
+            environment: None,
+            instruments: vec!["0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET".into()],
+            subscriptions: vec!["quotes".into(), "trades".into(), "book_deltas".into()],
+            credential_reference_id: None,
+            polymarket_discovery: Some(PolymarketDiscoverySpec {
+                event_slugs: vec!["presidential-election-winner-2028".into()],
+                market_slugs: Vec::new(),
+                updown: Some(PolymarketUpDownSpec {
+                    assets: vec!["btc".into()],
+                    interval_mins: 5,
+                    periods: 3,
+                    start_offset_periods: 0,
+                }),
+                series_ids: vec![10192],
+            }),
+        }];
+        req.requested_run.execution.client_id = "polymarket-paper".into();
+        req.requested_run.execution.venue = "polymarket".into();
+        req.requested_run.execution.product = "prediction".into();
+        req.requested_run.execution.account_binding_id = "paper:polymarket".into();
+
+        let submission = req.into_validated_submission().unwrap();
+        assert_eq!(submission.spec.data_clients[0].venue, Venue::Polymarket);
+        assert_eq!(submission.spec.data_clients[0].product, Product::Prediction);
+        assert!(
+            submission.spec.data_clients[0]
+                .subscriptions
+                .contains(&DataSubscription::BookDeltas)
+        );
+        let envelope = submission
+            .to_worker_start_envelope("cmd-pm-1", 1, 9_999, Vec::new())
+            .unwrap();
+        let validated = envelope.into_validated_command().unwrap();
+        match validated.action {
+            ValidatedWorkerAction::StartPaperRun { spec, .. } => {
+                assert_eq!(spec.data_clients[0].venue, Venue::Polymarket);
+                assert_eq!(
+                    spec.data_clients[0]
+                        .polymarket_discovery
+                        .as_ref()
+                        .unwrap()
+                        .event_slugs,
+                    ["presidential-election-winner-2028"]
+                );
+            }
+            other => panic!("expected StartPaperRun, got {other:?}"),
+        }
     }
 }

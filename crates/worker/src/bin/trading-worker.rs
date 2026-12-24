@@ -24,6 +24,9 @@ use mountainsea_worker::secrets::{
 const DEFAULT_POLL_MS: u64 = 250;
 const DEFAULT_SECRET_LEASE_TTL_SECS: u64 = 300;
 const LIVE_ARMED_ENV_VAR: &str = "MOUNTAINSEA_LIVE_EXECUTION_ARMED";
+// Windows defaults to a 1 MiB main-thread stack, which is too small for unoptimized Nautilus
+// LiveNode + Polymarket async connect futures; run the worker entry point on a 16 MiB stack.
+const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ControlEndpoint {
@@ -353,9 +356,30 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'sta
 }
 
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("mountainsea trading worker: {error}");
-        std::process::exit(2);
+    let builder = std::thread::Builder::new()
+        .name("mountainsea-trading-worker".into())
+        .stack_size(WORKER_THREAD_STACK_BYTES);
+    let exit_code = match builder.spawn(|| match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("mountainsea trading worker: {error}");
+            2
+        }
+    }) {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("mountainsea trading worker: worker thread panicked");
+                2
+            }
+        },
+        Err(error) => {
+            eprintln!("mountainsea trading worker: failed to spawn worker thread: {error}");
+            2
+        }
+    };
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }
 

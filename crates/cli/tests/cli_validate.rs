@@ -313,3 +313,77 @@ fn catalog_commands_and_parquet_spec_validation_report_required_parquet_catalog_
         assert!(String::from_utf8_lossy(&validate.stderr).contains("parquet-catalog"));
     }
 }
+
+const VALID_POLYMARKET_PAPER_TOML: &str = r#"
+schema_version = 1
+run_id = "paper-polymarket-cli"
+trading_profile = "paper"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = ["0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"]
+subscriptions = ["quotes", "trades", "book_deltas"]
+
+[clients.data.polymarket_discovery]
+event_slugs = ["presidential-election-winner-2028"]
+
+[clients.data.polymarket_discovery.updown]
+assets = ["btc", "eth"]
+interval_mins = 5
+periods = 3
+start_offset_periods = 0
+
+[clients.execution]
+id = "polymarket-paper"
+mode = "sandbox"
+venue = "polymarket"
+product = "prediction"
+account_binding = "paper:polymarket"
+
+[risk]
+profile = "paper-conservative"
+"#;
+
+#[cfg(feature = "polymarket-data")]
+#[test]
+fn validate_polymarket_paper_command_passes_when_polymarket_data_feature_enabled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("polymarket-paper.toml");
+    fs::write(&path, VALID_POLYMARKET_PAPER_TOML).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("polymarket-public-data"));
+    assert!(stdout.contains("static validation only"));
+}
+
+#[cfg(not(feature = "polymarket-data"))]
+#[test]
+fn validate_polymarket_paper_without_feature_reports_required_polymarket_data_feature() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("polymarket-paper.toml");
+    fs::write(&path, VALID_POLYMARKET_PAPER_TOML).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("polymarket-data"));
+}

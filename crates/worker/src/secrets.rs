@@ -475,6 +475,7 @@ impl ScopedFileSecretProvider {
                 })?;
             let allowed_venue = match raw_entry.allowed_venue.as_str() {
                 "binance" => Venue::Binance,
+                "polymarket" => Venue::Polymarket,
                 _ => {
                     return Err(SecretError::PolicyViolation {
                         path: "secrets_file.allowed_venue",
@@ -485,6 +486,7 @@ impl ScopedFileSecretProvider {
             let allowed_product = match raw_entry.allowed_product.as_str() {
                 "usd_m" => Product::UsdM,
                 "spot" => Product::Spot,
+                "prediction" => Product::Prediction,
                 _ => {
                     return Err(SecretError::PolicyViolation {
                         path: "secrets_file.allowed_product",
@@ -1052,6 +1054,7 @@ allowed_account_binding = "live:btc-main"
                 instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
                 subscriptions: vec![DataSubscription::Quotes],
                 credential_ref: None,
+                polymarket_discovery: None,
             }],
             execution: ExecutionSpec {
                 id: ClientId("binance-exec".into()),

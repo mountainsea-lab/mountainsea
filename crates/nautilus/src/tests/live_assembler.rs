@@ -25,6 +25,7 @@ fn paper_spec() -> RunSpec {
             instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
             subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
             credential_ref: None,
+            polymarket_discovery: None,
         }],
         execution: ExecutionSpec::sandbox(
             ClientId("binance-paper".into()),
@@ -251,5 +252,49 @@ fn venue_paper_assembler_registers_binance_testnet_and_demo_exec_without_buildin
         registrations.venue_execution_client_ids(),
         ["binance-demo-exec"]
     );
+    assert!(!registrations.is_built());
+}
+
+#[cfg(feature = "polymarket-data")]
+#[test]
+fn polymarket_paper_assembler_registers_data_and_cash_sandbox_without_starting_node() {
+    use mountainsea_core::PolymarketDiscoverySpec;
+
+    let sample_id = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    let mut spec = paper_spec();
+    spec.run_id = RunId("paper-polymarket-smoke".into());
+    spec.data_clients = vec![DataClientSpec {
+        id: ClientId("polymarket-md".into()),
+        venue: Venue::Polymarket,
+        product: Product::Prediction,
+        environment: DataEnvironment::Live,
+        market_data_profile: MarketDataProfile::PublicStream,
+        instruments: vec![InstrumentId(sample_id.into())],
+        subscriptions: vec![
+            DataSubscription::Quotes,
+            DataSubscription::Trades,
+            DataSubscription::BookDeltas,
+        ],
+        credential_ref: None,
+        polymarket_discovery: Some(PolymarketDiscoverySpec {
+            event_slugs: vec!["presidential-election-winner-2028".into()],
+            ..Default::default()
+        }),
+    }];
+    spec.execution = ExecutionSpec::sandbox(
+        ClientId("polymarket-paper".into()),
+        Venue::Polymarket,
+        Product::Prediction,
+        AccountBinding("paper:polymarket".into()),
+    );
+
+    let plan = build_paper_clients(&spec).unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.data_client_ids(), ["polymarket-md"]);
+    assert_eq!(
+        registrations.simulated_execution_client_ids(),
+        ["polymarket-paper"]
+    );
+    assert_eq!(registrations.strategy_key(), "smoke.exec-tester");
     assert!(!registrations.is_built());
 }

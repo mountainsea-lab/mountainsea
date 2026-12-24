@@ -165,7 +165,15 @@ pub fn build_paper_clients_with_transport(
             path: "strategy.parameters",
             value: "strategy parameters or profile are incompatible",
         })?;
-    if spec.strategy.key != mountainsea_strategy::SMOKE_STRATEGY_KEY {
+    if spec.strategy.key == mountainsea_strategy::SMOKE_STRATEGY_KEY {
+        let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
+        if total_instruments == 0 {
+            return Err(BuilderError::Unsupported {
+                path: "clients.data.instruments",
+                value: "smoke.exec-tester requires at least one explicit instrument ID",
+            });
+        }
+    } else {
         if mountainsea_strategy::is_native_strategy(&spec.strategy.key, &spec.strategy.version) {
             mountainsea_strategy::validate_native_strategy_parameters(
                 &spec.strategy.key,
@@ -332,7 +340,15 @@ fn validate_common_trading_spec(spec: &RunSpec) -> Result<(), BuilderError> {
             path: "strategy.parameters",
             value: "strategy parameters or profile are incompatible",
         })?;
-    if spec.strategy.key != mountainsea_strategy::SMOKE_STRATEGY_KEY {
+    if spec.strategy.key == mountainsea_strategy::SMOKE_STRATEGY_KEY {
+        let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
+        if total_instruments == 0 {
+            return Err(BuilderError::Unsupported {
+                path: "clients.data.instruments",
+                value: "smoke.exec-tester requires at least one explicit instrument ID",
+            });
+        }
+    } else {
         if mountainsea_strategy::is_native_strategy(&spec.strategy.key, &spec.strategy.version) {
             mountainsea_strategy::validate_native_strategy_parameters(
                 &spec.strategy.key,
@@ -564,7 +580,9 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
                 ctx,
                 &mut host,
             )
-            .map_err(|err| anyhow::anyhow!("external native Paper strategy validation failed: {err}"))?
+            .map_err(|err| {
+                anyhow::anyhow!("external native Paper strategy validation failed: {err}")
+            })?
         };
         if !registered {
             return Err(anyhow::anyhow!("native Paper strategy is not registered"));

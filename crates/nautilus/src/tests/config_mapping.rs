@@ -1,4 +1,4 @@
-#[cfg(feature = "binance-usdm-data")]
+#[cfg(any(feature = "binance-usdm-data", feature = "polymarket-data"))]
 use crate::build_data_client_with_transport;
 use crate::{
     BuilderError, Capability, DataProxyUrl, DataTransportOptions, build_data_client,
@@ -19,6 +19,7 @@ fn data_spec() -> DataClientSpec {
         instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
         subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
         credential_ref: None,
+        polymarket_discovery: None,
     }
 }
 
@@ -48,6 +49,11 @@ fn capabilities_match_compiled_builders_without_claiming_live_execution_support(
     #[cfg(not(feature = "binance-usdm-live-exec"))]
     assert!(!capabilities.contains(Capability::BinanceUsdmLiveExecution));
     assert!(!capabilities.contains(Capability::BinanceVenueExecution));
+    #[cfg(feature = "polymarket-data")]
+    assert!(capabilities.contains(Capability::PolymarketPublicData));
+    #[cfg(not(feature = "polymarket-data"))]
+    assert!(!capabilities.contains(Capability::PolymarketPublicData));
+    assert!(!capabilities.contains(Capability::PolymarketLiveExecution));
 }
 
 #[cfg(feature = "binance-usdm-data")]
@@ -511,5 +517,166 @@ fn venue_execution_builder_enforces_feature_gate_demo_ws_default_redaction_and_l
                 ..
             })
         ));
+    }
+}
+
+#[test]
+fn polymarket_data_and_sandbox_builders_enforce_cash_pusd_discovery_proxy_and_feature_gate() {
+    use mountainsea_core::{PolymarketDiscoverySpec, PolymarketUpDownSpec};
+
+    let sample_id = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    let pm_data = DataClientSpec {
+        id: ClientId("polymarket-md".into()),
+        venue: Venue::Polymarket,
+        product: Product::Prediction,
+        environment: DataEnvironment::Live,
+        market_data_profile: MarketDataProfile::PublicStream,
+        instruments: vec![InstrumentId(sample_id.into())],
+        subscriptions: vec![
+            DataSubscription::Quotes,
+            DataSubscription::Trades,
+            DataSubscription::BookDeltas,
+        ],
+        credential_ref: None,
+        polymarket_discovery: Some(PolymarketDiscoverySpec {
+            event_slugs: vec!["presidential-election-winner-2028".into()],
+            market_slugs: vec!["will-jd-vance-win-the-2028-us-presidential-election".into()],
+            updown: Some(PolymarketUpDownSpec {
+                assets: vec!["btc".into(), "eth".into()],
+                interval_mins: 5,
+                periods: 3,
+                start_offset_periods: 0,
+            }),
+            series_ids: vec![10192],
+        }),
+    };
+
+    // Sandbox Cash (pUSD) execution client builds unconditionally without network/secrets.
+    let pm_exec = ExecutionSpec::sandbox(
+        ClientId("polymarket-paper".into()),
+        Venue::Polymarket,
+        Product::Prediction,
+        AccountBinding("paper:polymarket".into()),
+    );
+    let built_exec = build_paper_execution_client(&pm_exec).unwrap();
+    let sandbox_cfg = built_exec
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_sandbox::config::SandboxExecutionClientConfig>()
+        .unwrap();
+    assert_eq!(sandbox_cfg.account_id.to_string(), "POLYMARKET-PAPER");
+    assert_eq!(sandbox_cfg.venue.as_str(), "POLYMARKET");
+    assert_eq!(
+        sandbox_cfg.account_type,
+        nautilus_model::enums::AccountType::Cash
+    );
+    assert_eq!(
+        sandbox_cfg.oms_type,
+        nautilus_model::enums::OmsType::Netting
+    );
+    assert_eq!(
+        sandbox_cfg.starting_balances[0].currency,
+        nautilus_model::types::Currency::pUSD()
+    );
+    assert_eq!(
+        sandbox_cfg.base_currency,
+        Some(nautilus_model::types::Currency::pUSD())
+    );
+    assert!(!sandbox_cfg.use_reduce_only);
+    assert!(!sandbox_cfg.bar_execution);
+
+    // Wrong account_binding for Polymarket Sandbox is rejected.
+    let mut bad_binding = pm_exec;
+    bad_binding.account_binding = AccountBinding("paper:btc".into());
+    assert!(matches!(
+        build_paper_execution_client(&bad_binding),
+        Err(BuilderError::Unsupported {
+            path: "account_binding",
+            ..
+        })
+    ));
+
+    // Bars subscription is rejected statically for Polymarket data builder.
+    let mut with_bars = pm_data.clone();
+    with_bars.subscriptions = vec![DataSubscription::Bars(
+        mountainsea_core::BarInterval::Minute5,
+    )];
+    assert!(matches!(
+        build_data_client(&with_bars),
+        Err(BuilderError::Unsupported {
+            path: "subscriptions",
+            ..
+        })
+    ));
+
+    // Testnet environment is rejected statically for Polymarket data builder.
+    let mut testnet_pm = pm_data.clone();
+    testnet_pm.environment = DataEnvironment::Testnet;
+    assert!(matches!(
+        build_data_client(&testnet_pm),
+        Err(BuilderError::Unsupported {
+            path: "environment",
+            ..
+        })
+    ));
+
+    #[cfg(not(feature = "polymarket-data"))]
+    assert!(matches!(
+        build_data_client(&pm_data),
+        Err(BuilderError::FeatureUnavailable {
+            required_feature: "polymarket-data",
+            ..
+        })
+    ));
+
+    #[cfg(feature = "polymarket-data")]
+    {
+        let proxy = DataProxyUrl::parse("http://user:PM_PROXY_SECRET@127.0.0.1:7897").unwrap();
+        let built =
+            build_data_client_with_transport(&pm_data, &DataTransportOptions::with_proxy(proxy))
+                .unwrap();
+        let cfg = built
+            .config
+            .as_any()
+            .downcast_ref::<nautilus_polymarket::config::PolymarketDataClientConfig>()
+            .unwrap();
+        assert!(cfg.api_key.is_none());
+        assert!(cfg.api_secret.is_none());
+        assert!(cfg.passphrase.is_none());
+        assert_eq!(
+            cfg.proxy_url.as_ref().map(|secret| secret.expose_secret()),
+            Some("http://user:PM_PROXY_SECRET@127.0.0.1:7897")
+        );
+        assert!(!format!("{cfg:?}").contains("PM_PROXY_SECRET"));
+        let provider = cfg.instrument_config.as_ref().unwrap();
+        assert!(!provider.load_all);
+        assert_eq!(provider.load_ids.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            provider.event_slugs.as_deref(),
+            Some(["presidential-election-winner-2028".to_owned()].as_slice())
+        );
+        assert_eq!(
+            provider.market_slugs.as_deref(),
+            Some(["will-jd-vance-win-the-2028-us-presidential-election".to_owned()].as_slice())
+        );
+        assert_eq!(provider.series_ids.as_deref(), Some([10192_u64].as_slice()));
+        let updown = provider.event_slug_builder.as_ref().unwrap();
+        assert_eq!(updown.assets, ["btc", "eth"]);
+        assert_eq!(updown.interval_mins, 5);
+        assert_eq!(updown.periods, 3);
+
+        // Pure rolling Up/Down discovery with empty explicit `instruments` also builds cleanly.
+        let mut pure_updown = pm_data.clone();
+        pure_updown.instruments.clear();
+        let pure_built = build_data_client(&pure_updown).unwrap();
+        let pure_cfg = pure_built
+            .config
+            .as_any()
+            .downcast_ref::<nautilus_polymarket::config::PolymarketDataClientConfig>()
+            .unwrap();
+        let pure_provider = pure_cfg.instrument_config.as_ref().unwrap();
+        assert!(!pure_provider.load_all);
+        assert!(pure_provider.load_ids.is_none());
+        assert!(pure_provider.event_slug_builder.is_some());
     }
 }

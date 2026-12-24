@@ -48,12 +48,31 @@ fn normalize_client(client: &mut DataClientSpec) {
     client.instruments.dedup();
     client.subscriptions.sort_by_key(subscription_order);
     client.subscriptions.dedup();
+    if let Some(ref mut discovery) = client.polymarket_discovery {
+        discovery.event_slugs.sort();
+        discovery.event_slugs.dedup();
+        discovery.market_slugs.sort();
+        discovery.market_slugs.dedup();
+        discovery.series_ids.sort_unstable();
+        discovery.series_ids.dedup();
+        if let Some(ref mut updown) = discovery.updown {
+            for asset in &mut updown.assets {
+                *asset = asset.trim().to_ascii_lowercase();
+            }
+            updown.assets.sort();
+            updown.assets.dedup();
+        }
+        if discovery.is_empty() {
+            client.polymarket_discovery = None;
+        }
+    }
 }
 
 fn subscription_order(value: &DataSubscription) -> u8 {
     match value {
         DataSubscription::Quotes => 0,
         DataSubscription::Trades => 1,
-        DataSubscription::Bars(interval) => 2 + interval.sort_order(),
+        DataSubscription::BookDeltas => 2,
+        DataSubscription::Bars(interval) => 3 + interval.sort_order(),
     }
 }

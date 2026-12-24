@@ -4,6 +4,8 @@ use mountainsea_core::{DataEnvironment, ExecutionMode, Product, Venue};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Capability {
     BinanceUsdmPublicData,
+    /// Polymarket public Gamma/CLOB market data (`polymarket-data` feature).
+    PolymarketPublicData,
     SandboxExecution,
     BacktestEngine,
     ParquetCatalog,
@@ -11,6 +13,8 @@ pub enum Capability {
     BinanceUsdmTestnetDemoExecution,
     /// Reserved for Binance USD-M Mainnet Live execution (`binance-usdm-live-exec` feature).
     BinanceUsdmLiveExecution,
+    /// Reserved for Polymarket Mainnet Live execution (`polymarket-live-exec` feature).
+    PolymarketLiveExecution,
     /// Legacy umbrella marker kept for explicit reporting that live venue execution is not enabled.
     BinanceVenueExecution,
 }
@@ -74,6 +78,20 @@ pub fn compiled_capabilities() -> CapabilitySet {
             data_environment: Some(DataEnvironment::Live),
             execution_mode: None,
             required_feature: Some("binance-usdm-data"),
+        });
+        entries
+    };
+
+    #[cfg(feature = "polymarket-data")]
+    let entries = {
+        let mut entries = entries;
+        entries.push(CapabilityInfo {
+            capability: Capability::PolymarketPublicData,
+            venue: Some(Venue::Polymarket),
+            product: Some(Product::Prediction),
+            data_environment: Some(DataEnvironment::Live),
+            execution_mode: None,
+            required_feature: Some("polymarket-data"),
         });
         entries
     };

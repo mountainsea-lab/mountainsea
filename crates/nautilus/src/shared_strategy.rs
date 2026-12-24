@@ -13,21 +13,21 @@ use mountainsea_core::{DataSubscription, InstrumentId as DomainInstrumentId};
 use mountainsea_strategy::{
     BarSnapshot, OrderSide as DomainOrderSide, QuoteSnapshot, SignalStrategy, StrategyIntent,
 };
+#[cfg(feature = "paper-live-node")]
+use nautilus_common::timer::TimeEvent;
 use nautilus_common::{
     actor::DataActor,
     actor::DataActorNative,
     msgbus::{self, MStr, Pattern, TypedHandler, switchboard::get_event_position_topic},
 };
 #[cfg(feature = "paper-live-node")]
-use nautilus_common::timer::TimeEvent;
-#[cfg(feature = "paper-live-node")]
 use nautilus_core::DurationNanos;
 #[cfg(feature = "paper-live-node")]
-use nautilus_model::data::TradeTick;
+use nautilus_model::data::{OrderBookDeltas, TradeTick};
 use nautilus_model::instruments::Instrument;
 use nautilus_model::{
     data::{Bar, QuoteTick},
-    enums::{OrderSide as NautilusOrderSide, PositionAdjustmentType, TimeInForce},
+    enums::{BookType, OrderSide as NautilusOrderSide, PositionAdjustmentType, TimeInForce},
     events::{
         OrderAccepted, OrderCanceled, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted,
         PositionChanged, PositionClosed, PositionEvent, PositionOpened,
@@ -45,7 +45,7 @@ use rust_decimal::Decimal;
 use crate::{
     builders::{from_nautilus_bar_specification, to_nautilus_bar_type},
     risk_guard::{
-        SharedRiskGuard, extract_usdt_total_pnl, install_risk_interceptor,
+        SharedRiskGuard, extract_usd_total_pnl, install_risk_interceptor,
         restore_default_risk_endpoint,
     },
 };
@@ -154,10 +154,7 @@ impl SharedStrategyMetrics {
 
     #[must_use]
     pub fn net_funding_pnl_usdt(&self) -> f64 {
-        self.net_funding_pnl_usdt
-            .lock()
-            .map(|v| *v)
-            .unwrap_or(0.0)
+        self.net_funding_pnl_usdt.lock().map(|v| *v).unwrap_or(0.0)
     }
 
     #[must_use]
@@ -436,7 +433,7 @@ impl NautilusSharedStrategy {
         };
         let portfolio_rc = self.portfolio_rc();
         if let Ok(mut pf) = portfolio_rc.try_borrow_mut()
-            && let Some(total_pnl) = extract_usdt_total_pnl(&mut pf, first_instrument.venue)
+            && let Some(total_pnl) = extract_usd_total_pnl(&mut pf, first_instrument.venue)
         {
             let _ = risk_guard.evaluate_daily_pnl(total_pnl);
         }
@@ -526,13 +523,19 @@ impl NautilusSharedStrategy {
                     for &instrument_id in &instruments {
                         let net_pos = self.portfolio().net_position(&instrument_id);
                         if !net_pos.is_zero() {
+                            let (tif, reduce_only) = if instrument_id.venue.as_str() == "POLYMARKET"
+                            {
+                                (Some(TimeInForce::Ioc), Some(false))
+                            } else {
+                                (Some(TimeInForce::Gtc), Some(true))
+                            };
                             if let Err(err) = self.close_all_positions(
                                 instrument_id,
                                 None,
                                 None,
                                 None,
-                                Some(TimeInForce::Gtc),
-                                Some(true),
+                                tif,
+                                reduce_only,
                                 None,
                                 None,
                             ) {
@@ -581,13 +584,13 @@ impl NautilusSharedStrategy {
                     if let Some(inst) = cache.instrument(&target_id)
                         && raw_qty.precision > inst.size_precision()
                     {
-                        let quantized = inst
-                            .try_make_qty(raw_qty.as_f64(), Some(true))
-                            .map_err(|err| {
-                                anyhow::anyhow!(
-                                    "shared strategy quantity quantization failed: {err}"
-                                )
-                            })?;
+                        let quantized =
+                            inst.try_make_qty(raw_qty.as_f64(), Some(true))
+                                .map_err(|err| {
+                                    anyhow::anyhow!(
+                                        "shared strategy quantity quantization failed: {err}"
+                                    )
+                                })?;
                         if quantized.is_zero() {
                             return Ok(());
                         }
@@ -638,7 +641,9 @@ impl NautilusSharedStrategy {
                             .try_make_qty(parsed_f64, Some(false))
                             .or_else(|_| Quantity::from_str(&abs_str))
                             .map_err(|err| {
-                                anyhow::anyhow!("shared strategy close_qty resolution failed: {err}")
+                                anyhow::anyhow!(
+                                    "shared strategy close_qty resolution failed: {err}"
+                                )
                             })?;
                         if q.is_zero() {
                             return Ok(());
@@ -650,12 +655,17 @@ impl NautilusSharedStrategy {
                         })?
                     }
                 };
+                let (tif, reduce_only) = if target_id.venue.as_str() == "POLYMARKET" {
+                    (Some(TimeInForce::Ioc), Some(false))
+                } else {
+                    (Some(TimeInForce::Gtc), Some(true))
+                };
                 let order = self.order().market(
                     target_id,
                     closing_side,
                     close_qty,
-                    Some(TimeInForce::Gtc),
-                    Some(true),
+                    tif,
+                    reduce_only,
                     None,
                     None,
                     None,
@@ -916,6 +926,16 @@ impl DataActor for NautilusSharedStrategy {
                     DataSubscription::Trades => {
                         self.subscribe_trades(instrument_id, self.client_id, None);
                     }
+                    DataSubscription::BookDeltas => {
+                        self.subscribe_book_deltas(
+                            instrument_id,
+                            BookType::L2_MBP,
+                            None,
+                            self.client_id,
+                            true,
+                            None,
+                        );
+                    }
                     DataSubscription::Bars(interval) => {
                         let bar_type = to_nautilus_bar_type(instrument_id, *interval);
                         self.subscribe_bars(bar_type, self.client_id, None);
@@ -947,6 +967,9 @@ impl DataActor for NautilusSharedStrategy {
                     }
                     DataSubscription::Trades => {
                         self.unsubscribe_trades(instrument_id, self.client_id, None);
+                    }
+                    DataSubscription::BookDeltas => {
+                        self.unsubscribe_book_deltas(instrument_id, self.client_id, None);
                     }
                     DataSubscription::Bars(interval) => {
                         let bar_type = to_nautilus_bar_type(instrument_id, *interval);
@@ -1028,6 +1051,17 @@ impl DataActor for NautilusSharedStrategy {
         }
         if let Some(ref telemetry) = self.telemetry {
             telemetry.record_trade(trade.price.to_string(), trade.ts_event.as_u64());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "paper-live-node")]
+    fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        if !self.instruments.contains(&deltas.instrument_id) {
+            return Ok(());
+        }
+        if let Some(readiness) = &self.readiness {
+            readiness.on_book_deltas(deltas);
         }
         Ok(())
     }

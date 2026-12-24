@@ -471,6 +471,7 @@ mod tests {
                 instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
                 subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
                 credential_ref: None,
+                polymarket_discovery: None,
             }],
             execution: ExecutionSpec {
                 id: ClientId("binance-live-exec".into()),

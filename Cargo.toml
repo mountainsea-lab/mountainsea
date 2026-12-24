@@ -31,6 +31,7 @@ nautilus-common = { path = "../nautilus_trader/crates/common", default-features 
 nautilus-core = { path = "../nautilus_trader/crates/core", default-features = false }
 nautilus-model = { path = "../nautilus_trader/crates/model", default-features = false, features = ["high-precision"] }
 nautilus-binance = { path = "../nautilus_trader/crates/adapters/binance", default-features = false, features = ["high-precision"] }
+nautilus-polymarket = { path = "../nautilus_trader/crates/adapters/polymarket", default-features = false, features = ["high-precision"] }
 nautilus-sandbox = { path = "../nautilus_trader/crates/adapters/sandbox", default-features = false, features = ["high-precision"] }
 nautilus-live = { path = "../nautilus_trader/crates/live", default-features = false }
 nautilus-backtest = { path = "../nautilus_trader/crates/backtest", default-features = false, features = ["high-precision"] }

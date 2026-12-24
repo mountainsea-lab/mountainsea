@@ -48,6 +48,7 @@ fn paper_spec(profile: MarketDataProfile, credential_ref: Option<SecretRef>) -> 
             instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
             subscriptions: vec![DataSubscription::Quotes],
             credential_ref,
+            polymarket_discovery: None,
         }],
         execution: ExecutionSpec::sandbox(
             ClientId("paper-exec".into()),

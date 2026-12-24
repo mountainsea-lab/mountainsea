@@ -640,14 +640,13 @@ pub fn run_backtest_with_bar_and_funding_snapshots(
         let low = Price::new(snap.low, px_prec).min(open).min(close);
         let volume = Quantity::new(snap.volume.max(0.0), sz_prec);
         let ts = UnixNanos::from(snap.ts_event_ns);
-        let bar = Bar::new_checked(bar_type, open, high, low, close, volume, ts, ts).map_err(
-            |err| {
+        let bar =
+            Bar::new_checked(bar_type, open, high, low, close, volume, ts, ts).map_err(|err| {
                 BacktestEngineError::DataLoad(format!(
                     "invalid OHLC bar for {} at {}: {err}",
                     snap.instrument_id.0, snap.ts_event_ns
                 ))
-            },
-        )?;
+            })?;
         data.push(Data::Bar(bar));
     }
 
@@ -897,10 +896,7 @@ pub(crate) fn extract_backtest_output(
 
     let mut summary: BTreeMap<String, String> = result.summary.into_iter().collect();
     if metrics.orders_denied() > 0 {
-        summary.insert(
-            "orders_denied".into(),
-            metrics.orders_denied().to_string(),
-        );
+        summary.insert("orders_denied".into(), metrics.orders_denied().to_string());
     }
     if metrics.orders_rejected() > 0 {
         summary.insert(
@@ -950,6 +946,7 @@ pub(crate) fn extract_backtest_output(
     let starting_balance_f64 = spec.venue.starting_balance.parse::<f64>().unwrap_or(0.0);
     let venue_id = match spec.venue.venue {
         DomainVenue::Binance => Venue::from("BINANCE"),
+        DomainVenue::Polymarket => Venue::from("POLYMARKET"),
     };
     let final_total_pnl = engine
         .kernel()
@@ -1014,6 +1011,7 @@ pub(crate) fn extract_backtest_output(
 fn build_venue_config(spec: &BacktestRunSpec) -> Result<SimulatedVenueConfig, BacktestEngineError> {
     let venue = match spec.venue.venue {
         DomainVenue::Binance => Venue::from("BINANCE"),
+        DomainVenue::Polymarket => Venue::from("POLYMARKET"),
     };
     let oms_type = match spec.venue.oms_type {
         BacktestOmsType::Netting => OmsType::Netting,

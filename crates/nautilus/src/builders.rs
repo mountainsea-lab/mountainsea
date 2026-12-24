@@ -1,13 +1,15 @@
 //! Pure, local mappings from validated domain client specs to Nautilus config/factory pairs.
 #[cfg(feature = "binance-usdm-exec")]
 use std::collections::HashMap;
-#[cfg(feature = "binance-usdm-data")]
+#[cfg(any(feature = "binance-usdm-data", feature = "polymarket-data"))]
 use std::str::FromStr;
 #[cfg(feature = "binance-usdm-live-exec")]
 use std::sync::Arc;
 
 #[cfg(feature = "binance-usdm-data")]
 use mountainsea_core::is_canonical_binance_usdm_instrument;
+#[cfg(feature = "polymarket-data")]
+use mountainsea_core::is_canonical_polymarket_instrument;
 use mountainsea_core::{
     AccountBinding, BarInterval, DataClientSpec, DataEnvironment, DataSubscription,
     ExecutionEnvironment, ExecutionMode, ExecutionSpec, InstrumentId as DomainInstrumentId,
@@ -43,6 +45,14 @@ use nautilus_binance::{
     common::enums::{BinanceEnvironment, BinanceProductType},
     config::{BinanceDataClientConfig, BinanceInstrumentProviderConfig},
     factories::BinanceDataClientFactory,
+};
+#[cfg(feature = "polymarket-data")]
+use nautilus_polymarket::{
+    config::{
+        PolymarketDataClientConfig, PolymarketInstrumentProviderConfig,
+        PolymarketUpDownEventSlugConfig,
+    },
+    factories::PolymarketDataClientFactory,
 };
 use nautilus_sandbox::{SandboxExecutionClientConfig, SandboxExecutionClientFactory};
 
@@ -197,7 +207,7 @@ impl DataProxyUrl {
         Ok(Self(raw))
     }
 
-    #[cfg(feature = "binance-usdm-data")]
+    #[cfg(any(feature = "binance-usdm-data", feature = "polymarket-data"))]
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -233,7 +243,7 @@ impl DataTransportOptions {
         self.proxy_url.is_some()
     }
 
-    #[cfg(feature = "binance-usdm-data")]
+    #[cfg(any(feature = "binance-usdm-data", feature = "polymarket-data"))]
     pub(crate) fn proxy_url(&self) -> Option<&DataProxyUrl> {
         self.proxy_url.as_ref()
     }
@@ -315,8 +325,9 @@ pub fn build_data_client(spec: &DataClientSpec) -> Result<BuiltDataClient, Build
     build_data_client_with_transport(spec, &DataTransportOptions::new())
 }
 
-/// Constructs a Binance USD-M public data client config with explicit worker-deployment transport
-/// options (such as an HTTP/HTTPS `CONNECT` proxy) without starting a client or touching the network.
+/// Constructs a public market-data client config (Binance USD-M or Polymarket Prediction) with
+/// explicit worker-deployment transport options (such as an HTTP/HTTPS `CONNECT` proxy) without
+/// starting a client or touching the network.
 ///
 /// # Errors
 ///
@@ -331,33 +342,6 @@ pub fn build_data_client_with_transport(
         return Err(BuilderError::Unsupported {
             path: "id",
             value: "client ID must not be empty",
-        });
-    }
-    if spec.venue != Venue::Binance {
-        return Err(BuilderError::Unsupported {
-            path: "venue",
-            value: "unsupported venue",
-        });
-    }
-    if spec.product != Product::UsdM {
-        return Err(BuilderError::Unsupported {
-            path: "product",
-            value: "unsupported product",
-        });
-    }
-    if !matches!(
-        spec.environment,
-        DataEnvironment::Live | DataEnvironment::Testnet | DataEnvironment::Demo
-    ) {
-        return Err(BuilderError::Unsupported {
-            path: "environment",
-            value: "unsupported data environment",
-        });
-    }
-    if spec.instruments.is_empty() {
-        return Err(BuilderError::Unsupported {
-            path: "instruments",
-            value: "at least one instrument is required",
         });
     }
     if spec.subscriptions.is_empty() {
@@ -394,7 +378,46 @@ pub fn build_data_client_with_transport(
     {
         return Err(BuilderError::Unsupported {
             path: "market_data_profile",
-            value: "TASK4 supports anonymous public stream only",
+            value: "data builder supports anonymous public stream only",
+        });
+    }
+
+    match (spec.venue, spec.product) {
+        (Venue::Binance, Product::UsdM) => build_binance_usdm_data_client(spec, transport),
+        (Venue::Polymarket, Product::Prediction) => {
+            build_polymarket_prediction_data_client(spec, transport)
+        }
+        (Venue::Binance, _) | (Venue::Polymarket, _) => Err(BuilderError::Unsupported {
+            path: "product",
+            value: "unsupported product",
+        }),
+    }
+}
+
+#[allow(clippy::needless_return)]
+fn build_binance_usdm_data_client(
+    spec: &DataClientSpec,
+    #[allow(unused_variables)] transport: &DataTransportOptions,
+) -> Result<BuiltDataClient, BuilderError> {
+    if !matches!(
+        spec.environment,
+        DataEnvironment::Live | DataEnvironment::Testnet | DataEnvironment::Demo
+    ) {
+        return Err(BuilderError::Unsupported {
+            path: "environment",
+            value: "unsupported data environment",
+        });
+    }
+    if spec.instruments.is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "instruments",
+            value: "at least one instrument is required",
+        });
+    }
+    if spec.polymarket_discovery.is_some() {
+        return Err(BuilderError::Unsupported {
+            path: "polymarket_discovery",
+            value: "polymarket_discovery is only supported for Polymarket",
         });
     }
     if !compiled_capabilities().contains(Capability::BinanceUsdmPublicData) {
@@ -466,6 +489,131 @@ pub fn build_data_client_with_transport(
     })
 }
 
+#[allow(clippy::needless_return)]
+fn build_polymarket_prediction_data_client(
+    spec: &DataClientSpec,
+    #[allow(unused_variables)] transport: &DataTransportOptions,
+) -> Result<BuiltDataClient, BuilderError> {
+    if spec.environment != DataEnvironment::Live {
+        return Err(BuilderError::Unsupported {
+            path: "environment",
+            value: "Polymarket only supports live data environment",
+        });
+    }
+    if spec
+        .subscriptions
+        .iter()
+        .any(|sub| matches!(sub, DataSubscription::Bars(_)))
+    {
+        return Err(BuilderError::Unsupported {
+            path: "subscriptions",
+            value: "Polymarket does not support native bar subscriptions",
+        });
+    }
+    let has_discovery = spec
+        .polymarket_discovery
+        .as_ref()
+        .is_some_and(|discovery| !discovery.is_empty());
+    if spec.instruments.is_empty() && !has_discovery {
+        return Err(BuilderError::Unsupported {
+            path: "instruments",
+            value: "Polymarket requires non-empty instruments or polymarket_discovery",
+        });
+    }
+    if !compiled_capabilities().contains(Capability::PolymarketPublicData) {
+        return Err(BuilderError::FeatureUnavailable {
+            capability: "Polymarket public data",
+            required_feature: "polymarket-data",
+        });
+    }
+
+    #[cfg(feature = "polymarket-data")]
+    {
+        let mut parsed_load_ids = Vec::with_capacity(spec.instruments.len());
+        for instrument in &spec.instruments {
+            if !is_canonical_polymarket_instrument(&instrument.0) {
+                return Err(BuilderError::Unsupported {
+                    path: "instruments",
+                    value: "Polymarket requires canonical <0x64-hex-condition_id>-<decimal-token_id>.POLYMARKET instrument IDs",
+                });
+            }
+            let nautilus_id = NautilusInstrumentId::from_str(&instrument.0).map_err(|_| {
+                BuilderError::InvalidInstrument {
+                    client_id: spec.id.0.clone(),
+                }
+            })?;
+            parsed_load_ids.push(nautilus_id);
+        }
+        let load_ids = (!parsed_load_ids.is_empty()).then_some(parsed_load_ids);
+
+        let (event_slugs, market_slugs, event_slug_builder, series_ids) =
+            if let Some(ref discovery) = spec.polymarket_discovery {
+                let event_slugs =
+                    (!discovery.event_slugs.is_empty()).then(|| discovery.event_slugs.clone());
+                let market_slugs =
+                    (!discovery.market_slugs.is_empty()).then(|| discovery.market_slugs.clone());
+                let series_ids =
+                    (!discovery.series_ids.is_empty()).then(|| discovery.series_ids.clone());
+                let event_slug_builder =
+                    discovery
+                        .updown
+                        .as_ref()
+                        .map(|updown| PolymarketUpDownEventSlugConfig {
+                            assets: updown.assets.clone(),
+                            interval_mins: updown.interval_mins,
+                            periods: updown.periods,
+                            start_offset_periods: updown.start_offset_periods,
+                        });
+                (event_slugs, market_slugs, event_slug_builder, series_ids)
+            } else {
+                (None, None, None, None)
+            };
+
+        let instrument_config = PolymarketInstrumentProviderConfig {
+            load_all: false,
+            load_ids,
+            event_slugs,
+            market_slugs,
+            event_slug_builder,
+            series_ids,
+            ..Default::default()
+        };
+
+        let config = PolymarketDataClientConfig {
+            instrument_config: Some(instrument_config),
+            api_key: None,
+            api_secret: None,
+            passphrase: None,
+            proxy_url: transport
+                .proxy_url()
+                .map(|proxy| proxy.expose().to_owned().into()),
+            ..Default::default()
+        };
+        config
+            .validate()
+            .map_err(|_| BuilderError::InvalidAdapterConfig {
+                client_id: spec.id.0.clone(),
+                adapter: "polymarket data",
+            })?;
+        let _ = config
+            .validated_proxy_url()
+            .map_err(|_| BuilderError::InvalidProxyUrl)?;
+
+        Ok(BuiltDataClient {
+            client_id: spec.id.0.clone(),
+            subscriptions: spec.subscriptions.clone(),
+            factory: Box::new(PolymarketDataClientFactory),
+            config: Box::new(config),
+        })
+    }
+
+    #[cfg(not(feature = "polymarket-data"))]
+    Err(BuilderError::FeatureUnavailable {
+        capability: "Polymarket public data",
+        required_feature: "polymarket-data",
+    })
+}
+
 /// Constructs a local Sandbox simulated execution config. It has no venue credential input.
 ///
 /// # Errors
@@ -487,49 +635,89 @@ pub fn build_paper_execution_client(
             value: "Paper requires Sandbox",
         });
     }
-    if spec.venue != Venue::Binance || spec.product != Product::UsdM {
-        return Err(BuilderError::Unsupported {
-            path: "venue/product",
-            value: "TASK4 supports Binance USD-M Paper",
-        });
-    }
-    if spec.account_binding.0 != "paper:btc" {
-        return Err(BuilderError::Unsupported {
-            path: "account_binding",
-            value: "no approved Paper account mapping exists",
-        });
-    }
-
-    // AccountBinding is a logical reference. The reviewed V1 binding maps explicitly to a stable
-    // Sandbox account ID; it is never parsed as a Nautilus AccountId or treated as a credential.
-    let account_id = AccountId::from("BINANCE-PAPER");
-    let usdt = Currency::USDT();
-    let config = SandboxExecutionClientConfig {
-        account_id,
-        venue: NautilusVenue::new("BINANCE"),
-        starting_balances: vec![Money::new(10_000.0, usdt)],
-        base_currency: Some(usdt),
-        oms_type: OmsType::Netting,
-        account_type: AccountType::Margin,
-        default_leverage: Decimal::ONE,
-        fee_model: Some(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero())),
-        frozen_account: false,
-        bar_execution: true,
-        trade_execution: true,
-        reject_stop_orders: true,
-        support_gtd_orders: true,
-        support_contingent_orders: true,
-        use_position_ids: true,
-        use_random_ids: false,
-        use_reduce_only: true,
-        queue_position: false,
-        liquidity_consumption: false,
-        bar_adaptive_high_low_ordering: false,
-        use_market_order_acks: false,
-        oto_full_trigger: false,
-        price_protection_points: 0,
-        order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
-        ..Default::default()
+    let config = match (spec.venue, spec.product) {
+        (Venue::Binance, Product::UsdM) => {
+            if spec.account_binding.0 != "paper:btc" {
+                return Err(BuilderError::Unsupported {
+                    path: "account_binding",
+                    value: "no approved Paper account mapping exists",
+                });
+            }
+            // AccountBinding is a logical reference. The reviewed V1 binding maps explicitly to a
+            // stable Sandbox account ID; it is never parsed as a Nautilus AccountId or credential.
+            let account_id = AccountId::from("BINANCE-PAPER");
+            let usdt = Currency::USDT();
+            SandboxExecutionClientConfig {
+                account_id,
+                venue: NautilusVenue::new("BINANCE"),
+                starting_balances: vec![Money::new(10_000.0, usdt)],
+                base_currency: Some(usdt),
+                oms_type: OmsType::Netting,
+                account_type: AccountType::Margin,
+                default_leverage: Decimal::ONE,
+                fee_model: Some(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero())),
+                frozen_account: false,
+                bar_execution: true,
+                trade_execution: true,
+                reject_stop_orders: true,
+                support_gtd_orders: true,
+                support_contingent_orders: true,
+                use_position_ids: true,
+                use_random_ids: false,
+                use_reduce_only: true,
+                queue_position: false,
+                liquidity_consumption: false,
+                bar_adaptive_high_low_ordering: false,
+                use_market_order_acks: false,
+                oto_full_trigger: false,
+                price_protection_points: 0,
+                order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+                ..Default::default()
+            }
+        }
+        (Venue::Polymarket, Product::Prediction) => {
+            if spec.account_binding.0 != "paper:polymarket" {
+                return Err(BuilderError::Unsupported {
+                    path: "account_binding",
+                    value: "no approved Polymarket Paper account mapping exists",
+                });
+            }
+            let account_id = AccountId::from("POLYMARKET-PAPER");
+            let pusd = Currency::pUSD();
+            SandboxExecutionClientConfig {
+                account_id,
+                venue: NautilusVenue::new("POLYMARKET"),
+                starting_balances: vec![Money::new(10_000.0, pusd)],
+                base_currency: Some(pusd),
+                oms_type: OmsType::Netting,
+                account_type: AccountType::Cash,
+                default_leverage: Decimal::ONE,
+                fee_model: Some(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero())),
+                frozen_account: false,
+                bar_execution: false,
+                trade_execution: true,
+                reject_stop_orders: true,
+                support_gtd_orders: true,
+                support_contingent_orders: false,
+                use_position_ids: true,
+                use_random_ids: false,
+                use_reduce_only: false,
+                queue_position: false,
+                liquidity_consumption: false,
+                bar_adaptive_high_low_ordering: false,
+                use_market_order_acks: false,
+                oto_full_trigger: false,
+                price_protection_points: 0,
+                order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
+                ..Default::default()
+            }
+        }
+        _ => {
+            return Err(BuilderError::Unsupported {
+                path: "venue/product",
+                value: "Paper Sandbox supports Binance USD-M and Polymarket Prediction",
+            });
+        }
     };
     config
         .validate()

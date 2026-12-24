@@ -282,8 +282,7 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
         if data.market_data_profile == MarketDataProfile::AuthenticatedStream {
             return Err(CliError::DomainValidation {
                 path: "clients.data.market_data_profile".into(),
-                reason: "authenticated stream is not supported by the current Binance builder"
-                    .into(),
+                reason: "authenticated stream is not supported by the current data builders".into(),
             });
         }
         if data.venue == Venue::Binance
@@ -300,6 +299,17 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
                 required_feature: "binance-usdm-data",
             });
         }
+        if data.venue == Venue::Polymarket
+            && data.product == Product::Prediction
+            && data.environment == DataEnvironment::Live
+            && data.market_data_profile == MarketDataProfile::PublicStream
+            && !capabilities.contains(Capability::PolymarketPublicData)
+        {
+            return Err(CliError::FeatureUnavailable {
+                capability: "Polymarket public data",
+                required_feature: "polymarket-data",
+            });
+        }
     }
     match spec.execution.mode {
         ExecutionMode::Sandbox => {
@@ -310,8 +320,8 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
                 });
             }
         }
-        ExecutionMode::Venue => match spec.execution.environment {
-            Some(ExecutionEnvironment::Testnet | ExecutionEnvironment::Demo) => {
+        ExecutionMode::Venue => match (spec.execution.venue, spec.execution.environment) {
+            (Venue::Binance, Some(ExecutionEnvironment::Testnet | ExecutionEnvironment::Demo)) => {
                 if !capabilities.contains(Capability::BinanceUsdmTestnetDemoExecution) {
                     return Err(CliError::FeatureUnavailable {
                         capability: "Binance USD-M Testnet/Demo execution",
@@ -319,7 +329,7 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
                     });
                 }
             }
-            Some(ExecutionEnvironment::Live) => {
+            (Venue::Binance, Some(ExecutionEnvironment::Live)) => {
                 if !capabilities.contains(Capability::BinanceUsdmLiveExecution) {
                     return Err(CliError::FeatureUnavailable {
                         capability: "Binance USD-M Live execution",
@@ -327,7 +337,15 @@ fn validate_capabilities(spec: &RunSpec, capabilities: &CapabilitySet) -> Result
                     });
                 }
             }
-            None => return Err(CliError::UnsupportedConfiguration),
+            (Venue::Polymarket, Some(ExecutionEnvironment::Live)) => {
+                if !capabilities.contains(Capability::PolymarketLiveExecution) {
+                    return Err(CliError::FeatureUnavailable {
+                        capability: "Polymarket Live execution",
+                        required_feature: "polymarket-live-exec",
+                    });
+                }
+            }
+            _ => return Err(CliError::UnsupportedConfiguration),
         },
     }
     Ok(())
@@ -339,11 +357,13 @@ fn capability_labels(capabilities: &CapabilitySet) -> Vec<&'static str> {
         .iter()
         .map(|entry| match entry.capability {
             Capability::BinanceUsdmPublicData => "binance-usdm-public-data",
+            Capability::PolymarketPublicData => "polymarket-public-data",
             Capability::SandboxExecution => "sandbox-execution",
             Capability::BacktestEngine => "backtest-engine",
             Capability::ParquetCatalog => "parquet-catalog",
             Capability::BinanceUsdmTestnetDemoExecution => "binance-usdm-testnet-demo-execution",
             Capability::BinanceUsdmLiveExecution => "binance-usdm-live-execution",
+            Capability::PolymarketLiveExecution => "polymarket-live-execution",
             Capability::BinanceVenueExecution => "binance-venue-execution",
         })
         .collect()

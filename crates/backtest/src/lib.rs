@@ -694,6 +694,7 @@ pub use mountainsea_nautilus::{
 const fn venue_label(venue: Venue) -> &'static str {
     match venue {
         Venue::Binance => "binance",
+        Venue::Polymarket => "polymarket",
     }
 }
 
@@ -702,6 +703,7 @@ const fn product_label(product: Product) -> &'static str {
     match product {
         Product::UsdM => "usd_m",
         Product::Spot => "spot",
+        Product::Prediction => "prediction",
     }
 }
 

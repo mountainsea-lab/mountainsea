@@ -94,6 +94,7 @@ fn valid_live_spec() -> RunSpec {
                 DataSubscription::Bars(mountainsea_core::BarInterval::Minute1),
             ],
             credential_ref: None,
+            polymarket_discovery: None,
         }],
         execution: ExecutionSpec {
             id: ClientId("binance-live-exec".into()),

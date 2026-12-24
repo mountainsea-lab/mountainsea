@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::{
     AccountBinding, ApprovalRef, ClientId, DataClientSpec, DataEnvironment, DataSubscription,
     ExecutionEnvironment, ExecutionMarginMode, ExecutionMode, ExecutionOmsMode, ExecutionSpec,
-    InstrumentId, MarketDataProfile, Product, ReconciliationSpec, RiskLimitsSpec, RunId, RunKind,
-    RunSpec, SecretRef, StopExecutionPolicy, StrategyRef, TradingProfile, Venue,
-    empty_strategy_parameters,
+    InstrumentId, MarketDataProfile, PolymarketDiscoverySpec, Product, ReconciliationSpec,
+    RiskLimitsSpec, RunId, RunKind, RunSpec, SecretRef, StopExecutionPolicy, StrategyRef,
+    TradingProfile, Venue, empty_strategy_parameters, is_canonical_polymarket_instrument,
 };
 
 use super::migration::canonical_spec_hash;
@@ -65,9 +65,12 @@ pub struct DataClientFileV1 {
     pub environment: String,
     #[serde(default = "default_public_stream")]
     pub market_data_profile: String,
+    #[serde(default)]
     pub instruments: Vec<String>,
     pub subscriptions: Vec<String>,
     pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub polymarket_discovery: Option<PolymarketDiscoverySpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,6 +200,9 @@ fn map_data_client(item: DataClientFileV1, index: usize) -> Result<DataClientSpe
         instruments,
         subscriptions,
         credential_ref: item.credential_ref.map(SecretRef),
+        polymarket_discovery: item
+            .polymarket_discovery
+            .filter(|discovery| !discovery.is_empty()),
     })
 }
 
@@ -252,6 +258,7 @@ fn map_execution(item: ExecutionClientFileV1) -> Result<ExecutionSpec, ConfigErr
 fn parse_venue(value: &str, path: &str) -> Result<Venue, ConfigError> {
     match value {
         "binance" => Ok(Venue::Binance),
+        "polymarket" => Ok(Venue::Polymarket),
         _ => Err(invalid(path, value)),
     }
 }
@@ -260,8 +267,16 @@ fn parse_product(value: &str, path: &str) -> Result<Product, ConfigError> {
     match value {
         "usd_m" => Ok(Product::UsdM),
         "spot" => Ok(Product::Spot),
+        "prediction" => Ok(Product::Prediction),
         _ => Err(invalid(path, value)),
     }
+}
+
+fn is_supported_trading_route(venue: Venue, product: Product) -> bool {
+    matches!(
+        (venue, product),
+        (Venue::Binance, Product::UsdM) | (Venue::Polymarket, Product::Prediction)
+    )
 }
 
 fn invalid(path: &str, value: &str) -> ConfigError {
@@ -309,6 +324,12 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             DataEnvironment::Live
         }
         (TradingProfile::Paper, ExecutionMode::Venue) => {
+            if spec.execution.venue == Venue::Polymarket {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "clients.execution.mode".to_owned(),
+                    reason: "Polymarket has no Testnet or Demo venue; use mode = sandbox for Paper or trading_profile = live for Mainnet".to_owned(),
+                });
+            }
             let env = spec.execution.environment.ok_or_else(|| {
                 ConfigError::UnsupportedProfileCombination {
                     path: "clients.execution.environment".to_owned(),
@@ -411,13 +432,22 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             reason: "V1 supports exactly one data client".to_owned(),
         });
     }
-    // V1 narrows data/execution pairing to one Binance USD-M route with strictly aligned
-    // venue, product, and environment. These checks never resolve credentials.
+    // V1 narrows data/execution pairing to one supported venue/product route with strictly
+    // aligned venue, product, and environment. These checks never resolve credentials.
     for data in &spec.data_clients {
-        if data.product != Product::UsdM || spec.execution.product != Product::UsdM {
+        if !is_supported_trading_route(data.venue, data.product)
+            || !is_supported_trading_route(spec.execution.venue, spec.execution.product)
+        {
             return Err(ConfigError::UnsupportedProfileCombination {
                 path: "clients".to_owned(),
-                reason: "V1 supports Binance USD-M only".to_owned(),
+                reason: "supported trading routes are Binance USD-M and Polymarket Prediction"
+                    .to_owned(),
+            });
+        }
+        if data.venue != spec.execution.venue || data.product != spec.execution.product {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution".to_owned(),
+                reason: "data and execution must use the same venue and product".to_owned(),
             });
         }
         if data.environment != expected_data_env {
@@ -429,11 +459,69 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
                 ),
             });
         }
-        if data.instruments.is_empty() || data.subscriptions.is_empty() {
+        if data.venue == Venue::Polymarket && data.environment != DataEnvironment::Live {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.data.environment".to_owned(),
+                reason: "Polymarket only supports environment = live".to_owned(),
+            });
+        }
+        if data.subscriptions.is_empty() {
             return Err(ConfigError::UnsupportedProfileCombination {
                 path: "clients.data".to_owned(),
                 reason: "instruments and subscriptions must be non-empty".to_owned(),
             });
+        }
+        match data.venue {
+            Venue::Binance => {
+                if data.instruments.is_empty() {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "clients.data".to_owned(),
+                        reason: "instruments and subscriptions must be non-empty".to_owned(),
+                    });
+                }
+                if data.polymarket_discovery.is_some() {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "clients.data.polymarket_discovery".to_owned(),
+                        reason: "polymarket_discovery is only supported for venue = polymarket"
+                            .to_owned(),
+                    });
+                }
+            }
+            Venue::Polymarket => {
+                if data
+                    .subscriptions
+                    .iter()
+                    .any(|sub| matches!(sub, DataSubscription::Bars(_)))
+                {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "clients.data.subscriptions".to_owned(),
+                        reason: "Polymarket does not support native bar/kline subscriptions; use quotes, trades, or book_deltas".to_owned(),
+                    });
+                }
+                for instrument in &data.instruments {
+                    if !is_canonical_polymarket_instrument(&instrument.0) {
+                        return Err(ConfigError::UnsupportedProfileCombination {
+                            path: "clients.data.instruments".to_owned(),
+                            reason: "Polymarket instruments must use canonical <0x64-hex-condition_id>-<decimal-token_id>.POLYMARKET syntax".to_owned(),
+                        });
+                    }
+                }
+                let has_discovery = data
+                    .polymarket_discovery
+                    .as_ref()
+                    .is_some_and(|discovery| !discovery.is_empty());
+                if data.instruments.is_empty() && !has_discovery {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "clients.data".to_owned(),
+                        reason:
+                            "Polymarket data client requires non-empty instruments or polymarket_discovery"
+                                .to_owned(),
+                    });
+                }
+                if let Some(ref discovery) = data.polymarket_discovery {
+                    validate_polymarket_discovery(discovery, "clients.data.polymarket_discovery")?;
+                }
+            }
         }
         if (data.market_data_profile == MarketDataProfile::PublicStream
             && data.credential_ref.is_some())
@@ -443,12 +531,6 @@ pub fn validate_static(spec: &RunSpec) -> Result<(), ConfigError> {
             return Err(ConfigError::UnsupportedProfileCombination {
                 path: "clients.data.credential_ref".to_owned(),
                 reason: "credential reference does not match market_data_profile".to_owned(),
-            });
-        }
-        if data.venue != spec.execution.venue || data.product != spec.execution.product {
-            return Err(ConfigError::UnsupportedProfileCombination {
-                path: "clients.execution".to_owned(),
-                reason: "data and execution must use the same venue and product".to_owned(),
             });
         }
     }
@@ -481,6 +563,32 @@ fn validate_opaque_ref_field(
 }
 
 fn validate_venue_execution_options(execution: &ExecutionSpec) -> Result<(), ConfigError> {
+    if execution.venue == Venue::Polymarket {
+        if execution.default_leverage.is_some() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.default_leverage".to_owned(),
+                reason: "Polymarket Cash accounts do not support default_leverage".to_owned(),
+            });
+        }
+        if execution.margin_mode.is_some() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.margin_mode".to_owned(),
+                reason: "Polymarket Cash accounts do not support margin_mode".to_owned(),
+            });
+        }
+        if execution.oms_mode == Some(ExecutionOmsMode::Hedging) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.oms_mode".to_owned(),
+                reason: "Polymarket only supports oms_mode = netting".to_owned(),
+            });
+        }
+        if execution.use_ws_trading.is_some() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "clients.execution.use_ws_trading".to_owned(),
+                reason: "Polymarket does not support Binance use_ws_trading".to_owned(),
+            });
+        }
+    }
     if let Some(leverage) = execution.default_leverage
         && !(1..=125).contains(&leverage)
     {
@@ -582,6 +690,94 @@ fn validate_strictly_positive_decimal(raw: &str, path: &str) -> Result<(), Confi
             path: path.to_owned(),
             reason: "must be strictly greater than zero".to_owned(),
         });
+    }
+    Ok(())
+}
+
+fn validate_polymarket_discovery(
+    discovery: &PolymarketDiscoverySpec,
+    prefix: &str,
+) -> Result<(), ConfigError> {
+    validate_unique_slugs(&discovery.event_slugs, &format!("{prefix}.event_slugs"))?;
+    validate_unique_slugs(&discovery.market_slugs, &format!("{prefix}.market_slugs"))?;
+
+    let mut seen_series = HashSet::with_capacity(discovery.series_ids.len());
+    for &series_id in &discovery.series_ids {
+        if !seen_series.insert(series_id) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: format!("{prefix}.series_ids"),
+                reason: "duplicate series_ids are not allowed".to_owned(),
+            });
+        }
+    }
+
+    if let Some(ref updown) = discovery.updown {
+        if updown.interval_mins == 0 || updown.interval_mins > u64::MAX / 60 {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: format!("{prefix}.updown.interval_mins"),
+                reason: "interval_mins must be positive and fit in seconds".to_owned(),
+            });
+        }
+        if updown.periods == 0 {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: format!("{prefix}.updown.periods"),
+                reason: "periods must be positive".to_owned(),
+            });
+        }
+        if updown.assets.is_empty() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: format!("{prefix}.updown.assets"),
+                reason: "updown.assets must be non-empty".to_owned(),
+            });
+        }
+        let mut seen_assets = HashSet::with_capacity(updown.assets.len());
+        for raw_asset in &updown.assets {
+            let trimmed = raw_asset.trim();
+            if trimmed.is_empty()
+                || trimmed.len() != raw_asset.len()
+                || !trimmed
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: format!("{prefix}.updown.assets"),
+                    reason: "updown assets must be non-empty ASCII alphanumeric, '-' or '_'"
+                        .to_owned(),
+                });
+            }
+            if !seen_assets.insert(trimmed.to_ascii_lowercase()) {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: format!("{prefix}.updown.assets"),
+                    reason: "duplicate updown assets are not allowed".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_slugs(slugs: &[String], path: &str) -> Result<(), ConfigError> {
+    let mut seen = HashSet::with_capacity(slugs.len());
+    for slug in slugs {
+        let trimmed = slug.trim();
+        if trimmed.is_empty()
+            || trimmed.len() != slug.len()
+            || trimmed
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: path.to_owned(),
+                reason: "slugs must be non-empty and free of whitespace or control characters"
+                    .to_owned(),
+            });
+        }
+        if !seen.insert(trimmed) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: path.to_owned(),
+                reason: "duplicate slugs are not allowed".to_owned(),
+            });
+        }
     }
     Ok(())
 }

@@ -41,6 +41,18 @@ pub enum PaperOrchestrationError {
 #[error("Paper runtime failed: {0}")]
 pub struct PaperRuntimeError(String);
 
+fn is_supported_paper_sandbox_route(
+    venue: Venue,
+    product: Product,
+    environment: DataEnvironment,
+) -> bool {
+    environment == DataEnvironment::Live
+        && matches!(
+            (venue, product),
+            (Venue::Binance, Product::UsdM) | (Venue::Polymarket, Product::Prediction)
+        )
+}
+
 /// Validates that `spec` satisfies V1 Paper/Sandbox trading profile rules, static domain
 /// validation, and static strategy registration without reading secrets or opening connections.
 pub fn validate_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestrationError> {
@@ -51,9 +63,7 @@ pub fn validate_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestrationEr
         return Err(PaperOrchestrationError::UnsupportedProfile);
     }
     if spec.data_clients.iter().any(|client| {
-        client.venue != Venue::Binance
-            || client.product != Product::UsdM
-            || client.environment != DataEnvironment::Live
+        !is_supported_paper_sandbox_route(client.venue, client.product, client.environment)
     }) {
         return Err(PaperOrchestrationError::UnsupportedProfile);
     }
@@ -76,10 +86,12 @@ pub fn validate_local_public_paper_profile(spec: &RunSpec) -> Result<(), PaperOr
         return Err(PaperOrchestrationError::UnsupportedProfile);
     }
     if spec.data_clients.iter().any(|client| {
-        client.venue != Venue::Binance
-            || client.product != Product::UsdM
-            || client.environment != DataEnvironment::Live
-            || client.market_data_profile != MarketDataProfile::PublicStream
+        !is_supported_paper_sandbox_route(client.venue, client.product, client.environment)
+    }) {
+        return Err(PaperOrchestrationError::UnsupportedProfile);
+    }
+    if spec.data_clients.iter().any(|client| {
+        client.market_data_profile != MarketDataProfile::PublicStream
             || client.credential_ref.is_some()
     }) {
         return Err(PaperOrchestrationError::CredentialsNotAllowed);
@@ -298,7 +310,11 @@ mod paper_runtime {
     }
 }
 
-#[cfg(any(feature = "binance-usdm-data", feature = "paper-live-node"))]
+#[cfg(any(
+    feature = "binance-usdm-data",
+    feature = "polymarket-data",
+    feature = "paper-live-node"
+))]
 pub use mountainsea_nautilus::{
     Capability, CapabilityInfo, CapabilitySet, DataProxyUrl, DataTransportOptions,
     VenueExecutionCredentials, compiled_capabilities,
@@ -349,6 +365,7 @@ mod tests {
                 instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
                 subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
                 credential_ref: None,
+                polymarket_discovery: None,
             }],
             execution: ExecutionSpec::sandbox(
                 ClientId("binance-paper".into()),
@@ -444,5 +461,61 @@ mod tests {
             ["binance-paper"]
         );
         assert!(!prepared.registrations().is_built());
+    }
+
+    #[test]
+    fn validates_polymarket_public_paper_profile_and_rejects_venue_testnet() {
+        let sample_id = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+        let pm_spec = RunSpec {
+            schema_version: 1,
+            run_id: RunId("paper-polymarket-trading".into()),
+            kind: RunKind::Trading,
+            trading_profile: TradingProfile::Paper,
+            strategy: StrategyRef {
+                key: "smoke.exec-tester".into(),
+                version: "1.0.0".into(),
+            },
+            strategy_parameters: mountainsea_core::empty_strategy_parameters(),
+            data_clients: vec![DataClientSpec {
+                id: ClientId("polymarket-md".into()),
+                venue: Venue::Polymarket,
+                product: Product::Prediction,
+                environment: DataEnvironment::Live,
+                market_data_profile: MarketDataProfile::PublicStream,
+                instruments: vec![InstrumentId(sample_id.into())],
+                subscriptions: vec![
+                    DataSubscription::Quotes,
+                    DataSubscription::Trades,
+                    DataSubscription::BookDeltas,
+                ],
+                credential_ref: None,
+                polymarket_discovery: None,
+            }],
+            execution: ExecutionSpec::sandbox(
+                ClientId("polymarket-paper".into()),
+                Venue::Polymarket,
+                Product::Prediction,
+                AccountBinding("paper:polymarket".into()),
+            ),
+            risk_profile: "paper-conservative".into(),
+            risk_limits: None,
+        };
+        assert_eq!(validate_paper_profile(&pm_spec), Ok(()));
+        assert_eq!(validate_local_public_paper_profile(&pm_spec), Ok(()));
+
+        #[cfg(all(feature = "paper-live-node", feature = "polymarket-data"))]
+        {
+            let prepared =
+                prepare_local_public_paper_run(pm_spec, &DataTransportOptions::new()).unwrap();
+            assert_eq!(
+                prepared.registrations().data_client_ids(),
+                ["polymarket-md"]
+            );
+            assert_eq!(
+                prepared.registrations().simulated_execution_client_ids(),
+                ["polymarket-paper"]
+            );
+            assert!(!prepared.registrations().is_built());
+        }
     }
 }

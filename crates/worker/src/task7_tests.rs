@@ -26,6 +26,7 @@ fn paper_spec() -> RunSpec {
             instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
             subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
             credential_ref: None,
+            polymarket_discovery: None,
         }],
         execution: ExecutionSpec::sandbox(
             ClientId("binance-paper".into()),

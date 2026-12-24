@@ -12,6 +12,7 @@ workspace = true
 [features]
 default = []
 binance-usdm-data = ["dep:mountainsea-trading", "mountainsea-trading/binance-usdm-data"]
+polymarket-data = ["dep:mountainsea-trading", "mountainsea-trading/polymarket-data"]
 paper-live-node = [
   "dep:mountainsea-control",
   "dep:mountainsea-trading",

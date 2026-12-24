@@ -3,7 +3,8 @@ use std::{collections::HashSet, str::FromStr};
 use mountainsea_core::DataSubscription;
 use nautilus_common::actor::DataActor;
 use nautilus_model::{
-    data::{Bar, QuoteTick, TradeTick},
+    data::{Bar, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::BookType,
     identifiers::{ClientId as NautilusClientId, InstrumentId, StrategyId},
     instruments::{Instrument, InstrumentAny},
 };
@@ -212,6 +213,16 @@ nautilus_strategy!(NautilusSmokeStrategy, {
                         DataSubscription::Trades => {
                             self.subscribe_trades(instrument_id, Some(plan.client_id), None);
                         }
+                        DataSubscription::BookDeltas => {
+                            self.subscribe_book_deltas(
+                                instrument_id,
+                                BookType::L2_MBP,
+                                None,
+                                Some(plan.client_id),
+                                true,
+                                None,
+                            );
+                        }
                         DataSubscription::Bars(interval) => {
                             let bar_type = to_nautilus_bar_type(instrument_id, *interval);
                             self.subscribe_bars(bar_type, Some(plan.client_id), None);
@@ -308,6 +319,29 @@ impl DataActor for NautilusSmokeStrategy {
         }
         if let Some(ref telemetry) = self.telemetry {
             telemetry.record_bar(bar.close.to_string(), bar.ts_event.as_u64());
+        }
+        self.market_data_events = self.market_data_events.saturating_add(1);
+        if self.market_data_events == 1 || self.market_data_events % 20 == 0 {
+            self.refresh_portfolio_telemetry();
+        }
+        Ok(())
+    }
+
+    fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        if !self.requested_instruments.contains(&deltas.instrument_id) {
+            return Ok(());
+        }
+        if !self.logged_first_market_data {
+            self.logged_first_market_data = true;
+            log::info!(
+                "Paper smoke strategy observed first market data (book_deltas): instrument_id={} count={} ts_event={}",
+                deltas.instrument_id,
+                deltas.deltas.len(),
+                deltas.ts_event
+            );
+        }
+        if let Some(readiness) = &self.readiness {
+            readiness.on_book_deltas(deltas);
         }
         self.market_data_events = self.market_data_events.saturating_add(1);
         if self.market_data_events == 1 || self.market_data_events % 20 == 0 {

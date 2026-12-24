@@ -97,13 +97,18 @@ impl NativeStrategyRegistrar for LiveNodeStrategyRegistrar<'_> {
                 for &instrument_id in instruments {
                     let net_pos = target.portfolio().net_position(&instrument_id);
                     if !net_pos.is_zero() {
+                        let (tif, reduce_only) = if instrument_id.venue.as_str() == "POLYMARKET" {
+                            (Some(TimeInForce::Ioc), Some(false))
+                        } else {
+                            (Some(TimeInForce::Gtc), Some(true))
+                        };
                         target.close_all_positions(
                             instrument_id,
                             None,
                             None,
                             None,
-                            Some(TimeInForce::Gtc),
-                            Some(true),
+                            tif,
+                            reduce_only,
                             None,
                             None,
                         )?;

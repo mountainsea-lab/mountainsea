@@ -4019,6 +4019,7 @@ mod tests {
                 instruments: vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())],
                 subscriptions: vec![DataSubscription::Quotes, DataSubscription::Trades],
                 credential_ref: None,
+                polymarket_discovery: None,
             }],
             execution: ExecutionSpec::sandbox(
                 ClientId("paper-exec".into()),
@@ -4463,6 +4464,7 @@ mod tests {
                     instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
                     subscriptions: vec!["quotes".into(), "trades".into()],
                     credential_reference_id: None,
+                    polymarket_discovery: None,
                 }],
                 execution: ApiPaperExecutionInputV1 {
                     client_id: "paper-exec".into(),
