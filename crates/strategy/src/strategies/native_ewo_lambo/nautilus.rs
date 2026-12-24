@@ -33,10 +33,14 @@ use crate::{
 
 use super::{
     engine::{
-        EwoLamboAction, InstrumentEngine, InstrumentPositionSnapshot, PortfolioContext, TrackedSide,
+        EwoLamboAction, InstrumentEngine, InstrumentPositionSnapshot, InstrumentStatusSnapshot,
+        PortfolioContext, TrackedSide,
     },
     params::EwoLamboParameters,
 };
+
+/// Emit a live strategy heartbeat summary every 12 closed base bars (~1 hour on 5m candles).
+const LIVE_HEARTBEAT_BAR_INTERVAL: u64 = 12;
 
 /// Native Nautilus implementation of the unified `native.ewo-lambo@1.0.0` strategy.
 #[derive(Debug)]
@@ -53,6 +57,8 @@ pub struct NativeEwoLamboStrategy {
     params: EwoLamboParameters,
     engines: BTreeMap<InstrumentId, InstrumentEngine>,
     last_counted_entry_orders: BTreeMap<InstrumentId, ClientOrderId>,
+    live_bars_seen: BTreeMap<InstrumentId, u64>,
+    ready_logged: BTreeMap<InstrumentId, bool>,
     fills_seen: u64,
 }
 
@@ -134,6 +140,8 @@ impl NativeEwoLamboStrategy {
             params,
             engines: BTreeMap::new(),
             last_counted_entry_orders: BTreeMap::new(),
+            live_bars_seen: BTreeMap::new(),
+            ready_logged: BTreeMap::new(),
             fills_seen: 0,
         })
     }
@@ -214,29 +222,111 @@ impl NativeEwoLamboStrategy {
         instrument_id: InstrumentId,
         notional_usdt: f64,
         price: f64,
-    ) -> Option<Quantity> {
+    ) -> Result<Quantity, String> {
         if !notional_usdt.is_finite() || notional_usdt <= 0.0 || !price.is_finite() || price <= 0.0
         {
-            return None;
+            return Err(format!(
+                "invalid sizing inputs (notional={notional_usdt}, price={price})"
+            ));
         }
         let raw_qty = notional_usdt / price;
         let cache = self.cache();
         if let Some(inst) = cache.instrument(&instrument_id) {
-            let qty = inst.try_make_qty(raw_qty, Some(true)).ok()?;
+            let qty = inst
+                .try_make_qty(raw_qty, Some(true))
+                .map_err(|err| format!("try_make_qty({raw_qty:.8}) failed: {err}"))?;
             if qty.is_zero() {
-                return None;
+                return Err(format!(
+                    "raw_qty={raw_qty:.8} rounded to zero at size_precision={}",
+                    inst.size_precision()
+                ));
             }
-            if let Some(min_qty) = inst.min_quantity() {
-                if qty < min_qty {
-                    return None;
-                }
+            if let Some(min_qty) = inst.min_quantity()
+                && qty < min_qty
+            {
+                return Err(format!("qty={qty} below instrument min_qty={min_qty}"));
             }
-            return Some(qty);
+            return Ok(qty);
         }
         // Fallback when instrument metadata is not yet cached (e.g. unit harness).
         Quantity::from_str(&format!("{raw_qty:.3}"))
             .ok()
             .filter(|q| !q.is_zero())
+            .ok_or_else(|| format!("fallback qty rounding produced zero for raw_qty={raw_qty:.8}"))
+    }
+
+    fn emit_live_heartbeat(
+        &mut self,
+        instrument_id: InstrumentId,
+        snap: InstrumentStatusSnapshot,
+        position: Option<InstrumentPositionSnapshot>,
+    ) {
+        if self.client_id.is_none() {
+            return;
+        }
+        let live_count = self
+            .live_bars_seen
+            .entry(instrument_id)
+            .and_modify(|count| *count = count.saturating_add(1))
+            .or_insert(1);
+        let live_count = *live_count;
+
+        let just_became_ready = snap.bars_seen >= self.params.startup_bars
+            && !self
+                .ready_logged
+                .get(&instrument_id)
+                .copied()
+                .unwrap_or(false);
+        if just_became_ready {
+            self.ready_logged.insert(instrument_id, true);
+        }
+
+        if !just_became_ready && live_count % LIVE_HEARTBEAT_BAR_INTERVAL != 0 {
+            return;
+        }
+
+        let phase = if just_became_ready {
+            "live-ready"
+        } else {
+            "heartbeat"
+        };
+        let pos_summary = match position {
+            None => "FLAT".to_owned(),
+            Some(pos) => {
+                let side_label = match pos.side {
+                    TrackedSide::Long => "LONG",
+                    TrackedSide::Short => "SHORT",
+                };
+                let pnl_pct = pos.profit_ratio(snap.close) * 100.0;
+                match snap.trailing_stop_price {
+                    Some(tss) => format!(
+                        "{side_label}(qty={:.4},entries={},pnl={pnl_pct:+.2}%,tss={tss:.4})",
+                        pos.quantity, snap.entries_count
+                    ),
+                    None => format!(
+                        "{side_label}(qty={:.4},entries={},pnl={pnl_pct:+.2}%)",
+                        pos.quantity, snap.entries_count
+                    ),
+                }
+            }
+        };
+
+        log::info!(
+            "native.ewo-lambo {phase}: instrument={} bars={}/{} close={:.4} close/ema14={} rsi4={} rsi14={} ewo={} higher_macd={:.4}(hist={:.4},ready={}) pos={} pending={}",
+            instrument_id,
+            snap.bars_seen,
+            self.params.startup_bars,
+            snap.close,
+            format_opt_f64(snap.close_to_ema14_ratio, 5),
+            format_opt_f64(snap.rsi_fast, 1),
+            format_opt_f64(snap.rsi_mid, 1),
+            format_opt_f64(snap.ewo, 3),
+            snap.higher_tf_macd,
+            snap.higher_tf_macd_hist,
+            snap.higher_tf_macd_ready,
+            pos_summary,
+            snap.pending_order,
+        );
     }
 
     fn execute_action(
@@ -247,12 +337,22 @@ impl NativeEwoLamboStrategy {
     ) -> anyhow::Result<()> {
         match action {
             EwoLamboAction::EnterLong { notional_usdt, tag } => {
-                let Some(qty) = self.size_order_quantity(instrument_id, notional_usdt, close_price)
-                else {
-                    if let Some(eng) = self.engines.get_mut(&instrument_id) {
-                        eng.on_order_rejected_or_canceled();
+                let qty = match self.size_order_quantity(instrument_id, notional_usdt, close_price)
+                {
+                    Ok(qty) => qty,
+                    Err(reason) => {
+                        log::warn!(
+                            "native.ewo-lambo skipped EnterLong ({tag}): instrument={} close={:.4} notional={:.2} reason={}",
+                            instrument_id,
+                            close_price,
+                            notional_usdt,
+                            reason
+                        );
+                        if let Some(eng) = self.engines.get_mut(&instrument_id) {
+                            eng.on_order_rejected_or_canceled();
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 };
                 log::info!(
                     "native.ewo-lambo entering LONG: instrument={} tag={} qty={} notional={:.2}",
@@ -279,12 +379,22 @@ impl NativeEwoLamboStrategy {
                 notional_usdt,
                 safety_order_index,
             } => {
-                let Some(qty) = self.size_order_quantity(instrument_id, notional_usdt, close_price)
-                else {
-                    if let Some(eng) = self.engines.get_mut(&instrument_id) {
-                        eng.on_order_rejected_or_canceled();
+                let qty = match self.size_order_quantity(instrument_id, notional_usdt, close_price)
+                {
+                    Ok(qty) => qty,
+                    Err(reason) => {
+                        log::warn!(
+                            "native.ewo-lambo skipped AddLongDca #{safety_order_index}: instrument={} close={:.4} notional={:.2} reason={}",
+                            instrument_id,
+                            close_price,
+                            notional_usdt,
+                            reason
+                        );
+                        if let Some(eng) = self.engines.get_mut(&instrument_id) {
+                            eng.on_order_rejected_or_canceled();
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 };
                 log::info!(
                     "native.ewo-lambo adding LONG DCA #{}: instrument={} qty={} notional={:.2}",
@@ -310,6 +420,11 @@ impl NativeEwoLamboStrategy {
             EwoLamboAction::ExitLong { reason } => {
                 let net_pos = self.portfolio().net_position(&instrument_id);
                 if net_pos <= Decimal::ZERO {
+                    log::warn!(
+                        "native.ewo-lambo skipped ExitLong ({reason}): instrument={} net_pos={} (expected > 0)",
+                        instrument_id,
+                        net_pos
+                    );
                     if let Some(eng) = self.engines.get_mut(&instrument_id) {
                         eng.on_position_closed();
                     }
@@ -317,6 +432,11 @@ impl NativeEwoLamboStrategy {
                 }
                 let qty_str = net_pos.abs().normalize().to_string();
                 let Ok(close_qty) = Quantity::from_str(&qty_str) else {
+                    log::warn!(
+                        "native.ewo-lambo skipped ExitLong ({reason}): instrument={} failed to parse close_qty from net_pos={}",
+                        instrument_id,
+                        qty_str
+                    );
                     if let Some(eng) = self.engines.get_mut(&instrument_id) {
                         eng.on_order_rejected_or_canceled();
                     }
@@ -343,12 +463,22 @@ impl NativeEwoLamboStrategy {
                 self.submit_order(order, None, None, None)
             }
             EwoLamboAction::EnterShort { notional_usdt, tag } => {
-                let Some(qty) = self.size_order_quantity(instrument_id, notional_usdt, close_price)
-                else {
-                    if let Some(eng) = self.engines.get_mut(&instrument_id) {
-                        eng.on_order_rejected_or_canceled();
+                let qty = match self.size_order_quantity(instrument_id, notional_usdt, close_price)
+                {
+                    Ok(qty) => qty,
+                    Err(reason) => {
+                        log::warn!(
+                            "native.ewo-lambo skipped EnterShort ({tag}): instrument={} close={:.4} notional={:.2} reason={}",
+                            instrument_id,
+                            close_price,
+                            notional_usdt,
+                            reason
+                        );
+                        if let Some(eng) = self.engines.get_mut(&instrument_id) {
+                            eng.on_order_rejected_or_canceled();
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 };
                 log::info!(
                     "native.ewo-lambo entering SHORT: instrument={} tag={} qty={} notional={:.2}",
@@ -374,6 +504,11 @@ impl NativeEwoLamboStrategy {
             EwoLamboAction::ExitShort { reason } => {
                 let net_pos = self.portfolio().net_position(&instrument_id);
                 if net_pos >= Decimal::ZERO {
+                    log::warn!(
+                        "native.ewo-lambo skipped ExitShort ({reason}): instrument={} net_pos={} (expected < 0)",
+                        instrument_id,
+                        net_pos
+                    );
                     if let Some(eng) = self.engines.get_mut(&instrument_id) {
                         eng.on_position_closed();
                     }
@@ -381,6 +516,11 @@ impl NativeEwoLamboStrategy {
                 }
                 let qty_str = net_pos.abs().normalize().to_string();
                 let Ok(close_qty) = Quantity::from_str(&qty_str) else {
+                    log::warn!(
+                        "native.ewo-lambo skipped ExitShort ({reason}): instrument={} failed to parse close_qty from net_pos={}",
+                        instrument_id,
+                        qty_str
+                    );
                     if let Some(eng) = self.engines.get_mut(&instrument_id) {
                         eng.on_order_rejected_or_canceled();
                     }
@@ -442,10 +582,11 @@ nautilus_strategy!(NativeEwoLamboStrategy, {
                 engine.on_order_rejected_or_canceled();
             }
         }
-        log::debug!(
-            "native.ewo-lambo fill #{}: instrument={} side={:?} qty={} px={} net_pos={}",
+        log::info!(
+            "native.ewo-lambo order FILLED #{}: instrument={} client_order_id={} side={:?} qty={} px={} net_pos={}",
             self.fills_seen,
             instrument_id,
+            event.client_order_id,
             event.order_side,
             event.last_qty,
             event.last_px,
@@ -454,30 +595,59 @@ nautilus_strategy!(NativeEwoLamboStrategy, {
     }
 
     fn on_order_denied(&mut self, event: OrderDenied) {
+        log::warn!(
+            "native.ewo-lambo order DENIED: instrument={} client_order_id={} reason={}",
+            event.instrument_id,
+            event.client_order_id,
+            event.reason
+        );
         if let Some(engine) = self.engines.get_mut(&event.instrument_id) {
             engine.on_order_rejected_or_canceled();
         }
     }
 
     fn on_order_rejected(&mut self, event: OrderRejected) {
+        log::warn!(
+            "native.ewo-lambo order REJECTED: instrument={} client_order_id={} reason={}",
+            event.instrument_id,
+            event.client_order_id,
+            event.reason
+        );
         if let Some(engine) = self.engines.get_mut(&event.instrument_id) {
             engine.on_order_rejected_or_canceled();
         }
     }
 
     fn on_order_expired(&mut self, event: OrderExpired) {
+        log::warn!(
+            "native.ewo-lambo order EXPIRED: instrument={} client_order_id={}",
+            event.instrument_id,
+            event.client_order_id
+        );
         if let Some(engine) = self.engines.get_mut(&event.instrument_id) {
             engine.on_order_rejected_or_canceled();
         }
     }
 
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        log::warn!(
+            "native.ewo-lambo order CANCELED: instrument={} client_order_id={}",
+            event.instrument_id,
+            event.client_order_id
+        );
         if let Some(engine) = self.engines.get_mut(&event.instrument_id) {
             engine.on_order_rejected_or_canceled();
         }
     }
 
     fn on_position_closed(&mut self, event: PositionClosed) {
+        log::info!(
+            "native.ewo-lambo position CLOSED: instrument={} position_id={} realized_pnl={:?} realized_return={:+.4}",
+            event.instrument_id,
+            event.position_id,
+            event.realized_pnl,
+            event.realized_return
+        );
         self.last_counted_entry_orders.remove(&event.instrument_id);
         if let Some(engine) = self.engines.get_mut(&event.instrument_id) {
             engine.on_position_closed();
@@ -642,11 +812,17 @@ impl DataActor for NativeEwoLamboStrategy {
 
         let portfolio_ctx = self.build_portfolio_context(instrument_id, ohlcv.close);
         let params = self.params.clone();
-        let engine = self
-            .engines
-            .entry(instrument_id)
-            .or_insert_with(|| InstrumentEngine::new(&params));
-        let action = engine.on_base_bar(&ohlcv, &params, &portfolio_ctx);
+        let (action, snap) = {
+            let engine = self
+                .engines
+                .entry(instrument_id)
+                .or_insert_with(|| InstrumentEngine::new(&params));
+            let action = engine.on_base_bar(&ohlcv, &params, &portfolio_ctx);
+            let snap = engine.status_snapshot(ohlcv.close);
+            (action, snap)
+        };
+
+        self.emit_live_heartbeat(instrument_id, snap, portfolio_ctx.position);
 
         if let Some(action) = action {
             self.execute_action(instrument_id, ohlcv.close, action)?;
@@ -659,8 +835,17 @@ impl DataActor for NativeEwoLamboStrategy {
             engine.reset();
         }
         self.last_counted_entry_orders.clear();
+        self.live_bars_seen.clear();
+        self.ready_logged.clear();
         self.fills_seen = 0;
         Ok(())
+    }
+}
+
+fn format_opt_f64(value: Option<f64>, decimals: usize) -> String {
+    match value {
+        Some(v) if v.is_finite() => format!("{v:.decimals$}"),
+        _ => "n/a".to_owned(),
     }
 }
 

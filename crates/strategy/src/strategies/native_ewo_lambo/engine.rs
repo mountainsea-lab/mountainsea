@@ -68,6 +68,23 @@ impl InstrumentPositionSnapshot {
     }
 }
 
+/// Read-only point-in-time indicator and lifecycle snapshot for periodic strategy heartbeat logs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InstrumentStatusSnapshot {
+    pub bars_seen: usize,
+    pub close: f64,
+    pub close_to_ema14_ratio: Option<f64>,
+    pub rsi_fast: Option<f64>,
+    pub rsi_mid: Option<f64>,
+    pub ewo: Option<f64>,
+    pub higher_tf_macd_ready: bool,
+    pub higher_tf_macd: f64,
+    pub higher_tf_macd_hist: f64,
+    pub entries_count: usize,
+    pub pending_order: bool,
+    pub trailing_stop_price: Option<f64>,
+}
+
 /// Concrete trading action emitted by [`InstrumentEngine::on_base_bar`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum EwoLamboAction {
@@ -185,6 +202,34 @@ impl InstrumentEngine {
     #[must_use]
     pub const fn higher_tf_macd_initialized(&self) -> bool {
         self.higher_tf_macd.initialized
+    }
+
+    /// Returns a read-only indicator and position-lifecycle snapshot for observability logs.
+    #[must_use]
+    pub fn status_snapshot(&self, close: f64) -> InstrumentStatusSnapshot {
+        let close_to_ema14_ratio = if self.ema_lambo.initialized
+            && self.ema_lambo.value.is_finite()
+            && self.ema_lambo.value > 0.0
+            && close.is_finite()
+        {
+            Some(close / self.ema_lambo.value)
+        } else {
+            None
+        };
+        InstrumentStatusSnapshot {
+            bars_seen: self.bars_seen,
+            close,
+            close_to_ema14_ratio,
+            rsi_fast: self.rsi_fast.initialized.then_some(self.rsi_fast.value),
+            rsi_mid: self.rsi_mid.initialized.then_some(self.rsi_mid.value),
+            ewo: self.ewo.initialized.then_some(self.ewo.value),
+            higher_tf_macd_ready: self.higher_tf_macd.initialized,
+            higher_tf_macd: self.higher_tf_macd.value,
+            higher_tf_macd_hist: self.higher_tf_macd.histogram,
+            entries_count: self.entries_count,
+            pending_order: self.pending_order,
+            trailing_stop_price: self.trailing_stop_price,
+        }
     }
 
     /// Feeds a closed higher-timeframe bar directly (used when `use_internal_bar_aggregation = false`).

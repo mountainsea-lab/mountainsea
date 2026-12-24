@@ -873,3 +873,35 @@ fn nautilus_high_precision_accepts_large_crypto_bar_volumes_above_u64_cap() {
     assert!(ohlcv.is_valid());
     assert!((ohlcv.volume - 28_693_627_898.6).abs() < 1.0);
 }
+
+#[test]
+fn status_snapshot_reports_indicator_progress_and_ratios() {
+    let params = compact_ls_dca_params();
+    let mut eng = InstrumentEngine::new(&params);
+
+    let initial = eng.status_snapshot(100.0);
+    assert_eq!(initial.bars_seen, 0);
+    assert_eq!(initial.close_to_ema14_ratio, None);
+    assert_eq!(initial.rsi_fast, None);
+    assert_eq!(initial.rsi_mid, None);
+    assert_eq!(initial.ewo, None);
+    assert!(!initial.higher_tf_macd_ready);
+    assert!(!initial.pending_order);
+
+    for i in 0..20_u64 {
+        let px = 100.0 + (i as f64) * 0.25;
+        let b = bar(i, px - 0.1, px + 0.2, px - 0.2, px, 25.0);
+        eng.warmup_base_bar(&b, &params);
+    }
+
+    let warmed = eng.status_snapshot(104.75);
+    assert_eq!(warmed.bars_seen, 20);
+    assert!(
+        warmed
+            .close_to_ema14_ratio
+            .is_some_and(|r| r > 0.9 && r < 1.1)
+    );
+    assert!(warmed.rsi_fast.is_some_and(|r| (0.0..=100.0).contains(&r)));
+    assert!(warmed.rsi_mid.is_some_and(|r| (0.0..=100.0).contains(&r)));
+    assert!(warmed.ewo.is_some_and(f64::is_finite));
+}

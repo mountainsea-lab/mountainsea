@@ -20,7 +20,8 @@ use serde_json::Value;
 use crate::{Strategy, StrategyDescriptor, StrategyError};
 
 pub use engine::{
-    EwoLamboAction, InstrumentEngine, InstrumentPositionSnapshot, PortfolioContext, TrackedSide,
+    EwoLamboAction, InstrumentEngine, InstrumentPositionSnapshot, InstrumentStatusSnapshot,
+    PortfolioContext, TrackedSide,
 };
 #[cfg(feature = "nautilus")]
 pub use nautilus::NativeEwoLamboStrategy;
