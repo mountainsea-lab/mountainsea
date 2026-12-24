@@ -50,7 +50,7 @@ binance-usdm-exec = ["binance-usdm-data", "paper-live-node"]
 binance-usdm-live-exec = ["binance-usdm-exec"]
 # Opt-in Polymarket Mainnet Live execution client (strictly separated; requires 4-layer runtime gates).
 polymarket-live-exec = ["polymarket-data", "paper-live-node"]
-backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:log"]
+backtest-engine = ["dep:nautilus-backtest", "dep:nautilus-core", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:log", "dep:ustr"]
 parquet-catalog = ["backtest-engine", "nautilus-backtest/streaming", "dep:nautilus-persistence", "dep:blake3", "dep:parquet", "dep:ustr"]
 
 [dev-dependencies]

@@ -10,6 +10,7 @@
 
 pub mod native_bar_ema;
 pub mod native_ewo_lambo;
+pub mod native_polymarket_quote_mm;
 
 pub use native_bar_ema::{
     NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION, NativeBarEmaParameters, NativeBarEmaSpec,
@@ -18,11 +19,18 @@ pub use native_ewo_lambo::{
     EwoLamboParameters, EwoLamboPreset, NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION,
     NativeEwoLamboSpec,
 };
+pub use native_polymarket_quote_mm::{
+    NATIVE_POLYMARKET_QUOTE_MM_KEY, NATIVE_POLYMARKET_QUOTE_MM_VERSION,
+    NativePolymarketQuoteMmSpec, PolymarketEntryOrderType, PolymarketQuoteDecision,
+    PolymarketQuoteMmParameters, ValidatedPolymarketQuoteMmConfig, evaluate_polymarket_quote,
+};
 
 #[cfg(feature = "nautilus")]
 pub use native_bar_ema::NativeBarEmaStrategy;
 #[cfg(feature = "nautilus")]
 pub use native_ewo_lambo::NativeEwoLamboStrategy;
+#[cfg(feature = "nautilus")]
+pub use native_polymarket_quote_mm::NativePolymarketQuoteMmStrategy;
 
 use serde_json::Value;
 
@@ -39,7 +47,12 @@ pub fn is_native_strategy(key: &str, version: &str) -> bool {
         (key, version),
         (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION)
             | (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION)
-    ) || crate::external_provider().is_some_and(|provider| provider.is_native_strategy(key, version))
+            | (
+                NATIVE_POLYMARKET_QUOTE_MM_KEY,
+                NATIVE_POLYMARKET_QUOTE_MM_VERSION
+            )
+    ) || crate::external_provider()
+        .is_some_and(|provider| provider.is_native_strategy(key, version))
 }
 
 /// Resolves the zero-Nautilus metadata/validation wrapper for a native custom strategy.
@@ -51,6 +64,9 @@ pub fn static_native_strategy(
         (NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION) => Ok(Box::<NativeBarEmaSpec>::default()),
         (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION) => {
             Ok(Box::<NativeEwoLamboSpec>::default())
+        }
+        (NATIVE_POLYMARKET_QUOTE_MM_KEY, NATIVE_POLYMARKET_QUOTE_MM_VERSION) => {
+            Ok(Box::<NativePolymarketQuoteMmSpec>::default())
         }
         _ => {
             if let Some(provider) = crate::external_provider()
@@ -98,6 +114,13 @@ pub fn register_native_strategy<R: NativeStrategyRegistrar>(
         }
         (NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION) => {
             let strategy = NativeEwoLamboStrategy::from_launch_context(ctx)?;
+            registrar
+                .register_strategy(strategy)
+                .map_err(|err| StrategyError::IncompatibleRun(err.to_string()))?;
+            Ok(true)
+        }
+        (NATIVE_POLYMARKET_QUOTE_MM_KEY, NATIVE_POLYMARKET_QUOTE_MM_VERSION) => {
+            let strategy = NativePolymarketQuoteMmStrategy::from_launch_context(ctx)?;
             registrar
                 .register_strategy(strategy)
                 .map_err(|err| StrategyError::IncompatibleRun(err.to_string()))?;

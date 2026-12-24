@@ -106,6 +106,9 @@ fn parity_spec() -> BacktestRunSpec {
             size_increment: "0.001".into(),
             margin_init: "0.05".into(),
             margin_maint: "0.025".into(),
+            outcome: None,
+            activation_ns: None,
+            expiration_ns: None,
         },
         data: BacktestDataSourceSpec {
             format: BacktestDataFormat::QuoteCsv,
@@ -1429,4 +1432,391 @@ async fn paper_sandbox_runtime_control_pause_cancel_flatten_resume_and_stop() {
             .unwrap(),
         Decimal::ZERO
     );
+}
+
+#[derive(Debug)]
+struct PolymarketParityClient {
+    client_id: ClientId,
+    connected: bool,
+    state: Arc<ParityFixtureState>,
+}
+
+#[async_trait(?Send)]
+impl DataClient for PolymarketParityClient {
+    fn client_id(&self) -> ClientId {
+        self.client_id
+    }
+
+    fn venue(&self) -> Option<Venue> {
+        Some(Venue::from("POLYMARKET"))
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    fn is_disconnected(&self) -> bool {
+        !self.connected
+    }
+
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        let _ = self.state.sender.set(get_data_event_sender());
+        self.connected = true;
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+
+    fn subscribe_instrument(&mut self, _cmd: SubscribeInstrument) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn subscribe_quotes(&mut self, _cmd: SubscribeQuotes) -> anyhow::Result<()> {
+        self.state.subscribed.store(true, Ordering::SeqCst);
+        self.state.subscribed_notify.notify_waiters();
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PolymarketParityFactory(Arc<ParityFixtureState>);
+
+impl DataClientFactory for PolymarketParityFactory {
+    fn create(
+        &self,
+        name: &str,
+        _config: &dyn ClientConfig,
+        _cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn DataClient>> {
+        Ok(Box::new(PolymarketParityClient {
+            client_id: ClientId::from(name),
+            connected: false,
+            state: Arc::clone(&self.0),
+        }))
+    }
+
+    fn name(&self) -> &'static str {
+        "POLYMARKET-PARITY-FIXTURE"
+    }
+
+    fn config_type(&self) -> &'static str {
+        "ParityFixtureConfig"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polymarket_native_quote_mm_backtest_and_paper_sandbox_parity() {
+    let _serial_guard = LIVE_NODE_LOCK.lock().await;
+
+    const SAMPLE_PM_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    // Keep `activation_ns` in the past and `expiration_ns` strictly in the future relative to
+    // `LiveClock` so `SandboxExecutionClient`'s expiry sweep does not mark the BinaryOption
+    // expired while still exercising the strategy's `expiry_guard_secs` relative to `quote.ts_event`.
+    let activation_ns: u64 = 1_700_000_000_000_000_000;
+    let base_ts: u64 = 4_070_908_800_000_000_000;
+    let step_ns: u64 = 60_000_000_000;
+    let expiration_ns = base_ts + 20 * step_ns;
+
+    let spec = BacktestRunSpec {
+        schema_version: 1,
+        run_id: RunId("parity-polymarket-quote-mm".into()),
+        kind: RunKind::Backtest,
+        trading_profile: TradingProfile::Backtest,
+        strategy: StrategyRef {
+            key: mountainsea_strategy::NATIVE_POLYMARKET_QUOTE_MM_KEY.into(),
+            version: mountainsea_strategy::NATIVE_POLYMARKET_QUOTE_MM_VERSION.into(),
+        },
+        strategy_parameters: json!({
+            "entry_min_probability": "0.25",
+            "entry_max_probability": "0.45",
+            "take_profit_probability": "0.60",
+            "stop_loss_probability": "0.15",
+            "max_spread": "0.05",
+            "order_shares": "10",
+            "min_order_shares": "5",
+            "max_position_shares": "10",
+            "entry_order_type": "limit_gtc",
+            "expiry_guard_secs": 300,
+            "close_on_stop": true
+        }),
+        venue: BacktestVenueSpec {
+            venue: DomainVenue::Polymarket,
+            product: Product::Prediction,
+            oms_type: BacktestOmsType::Netting,
+            account_type: BacktestAccountType::Cash,
+            book_type: BacktestBookType::L1Mbp,
+            starting_balance: "1000.00".into(),
+            base_currency: "pUSD".into(),
+            maker_fee_bps: "0".into(),
+            taker_fee_bps: "0".into(),
+            slippage_bps: None,
+            latency_ms: None,
+            default_leverage: None,
+        },
+        instrument: BacktestInstrumentSpec {
+            id: InstrumentId(SAMPLE_PM_ID.into()),
+            raw_symbol:
+                "16040015440196279900485035793550429453516625694844857319147506590755961451627"
+                    .into(),
+            base_currency: "pUSD".into(),
+            quote_currency: "pUSD".into(),
+            settlement_currency: "pUSD".into(),
+            price_precision: 4,
+            size_precision: 6,
+            price_increment: "0.0010".into(),
+            size_increment: "0.000001".into(),
+            margin_init: "0".into(),
+            margin_maint: "0".into(),
+            outcome: Some("Yes".into()),
+            activation_ns: Some(activation_ns),
+            expiration_ns: Some(expiration_ns),
+        },
+        data: BacktestDataSourceSpec {
+            format: BacktestDataFormat::QuoteCsv,
+            path: "in-memory-pm-parity".into(),
+            bar_interval: None,
+            data_types: Vec::new(),
+            chunk_size: None,
+            extra_instruments: Vec::new(),
+        },
+        start_ts_ns: None,
+        end_ts_ns: None,
+        risk_profile: "parity-test".into(),
+        risk_limits: None,
+    };
+
+    let instrument_id = NautilusInstrumentId::from(SAMPLE_PM_ID);
+    let quotes: Vec<QuoteTick> = [
+        (0_u64, "0.3000", "0.4200"),
+        (1, "0.3800", "0.4000"),
+        (2, "0.4500", "0.4700"),
+        (3, "0.6200", "0.6400"),
+        (4, "0.5200", "0.5400"),
+        (5, "0.3400", "0.3600"),
+        (6, "0.4400", "0.4600"),
+        (16, "0.4800", "0.5000"),
+        (17, "0.3400", "0.3600"),
+    ]
+    .iter()
+    .map(|(min, bid, ask)| {
+        let ts = UnixNanos::from(base_ts + min * step_ns);
+        QuoteTick::new(
+            instrument_id,
+            Price::from(*bid),
+            Price::from(*ask),
+            Quantity::from("100.000000"),
+            Quantity::from("100.000000"),
+            ts,
+            ts,
+        )
+    })
+    .collect();
+
+    // 1. Offline BacktestEngine baseline.
+    let bt = run_backtest_with_quotes(&spec, quotes.clone()).unwrap();
+    assert_eq!(
+        bt.filled_sides,
+        vec![
+            DomainOrderSide::Buy,
+            DomainOrderSide::Sell,
+            DomainOrderSide::Buy,
+            DomainOrderSide::Sell,
+        ]
+    );
+    assert_eq!(bt.fills_observed, 4);
+
+    // 2. Hosted LiveNode + Cash (pUSD) SandboxExecutionClient (`use_reduce_only: false`).
+    let fixture_state = Arc::new(ParityFixtureState::default());
+    let data_observer = DataConnectionObserver::new(["PARITY-PM-MD".to_owned()]);
+    let factory = ObservedDataClientFactory::wrap(
+        Box::new(PolymarketParityFactory(Arc::clone(&fixture_state))),
+        data_observer.clone(),
+    );
+    let builder = LiveNode::builder(TraderId::from("MOUNTAINSEA-PM-PARITY"), Environment::Live)
+        .unwrap()
+        .with_reconciliation(false)
+        .with_timeout_connection_secs(2)
+        .with_timeout_disconnection_secs(2)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            Some("PARITY-PM-MD".into()),
+            Box::new(factory),
+            Box::new(ParityFixtureConfig),
+        )
+        .unwrap();
+
+    let sandbox_config = SandboxExecutionClientConfig {
+        venue: Venue::from("POLYMARKET"),
+        starting_balances: vec![Money::new(1_000.0, Currency::pUSD())],
+        base_currency: Some(Currency::pUSD()),
+        oms_type: nautilus_model::enums::OmsType::Netting,
+        account_type: nautilus_model::enums::AccountType::Cash,
+        default_leverage: Decimal::ONE,
+        leverages: Default::default(),
+        book_type: nautilus_model::enums::BookType::L1_MBP,
+        frozen_account: false,
+        bar_execution: false,
+        trade_execution: true,
+        reject_stop_orders: true,
+        support_gtd_orders: true,
+        support_contingent_orders: false,
+        use_position_ids: true,
+        use_random_ids: false,
+        use_reduce_only: false,
+        fill_model: Some(FillModelAny::Default(DefaultFillModel::default())),
+        fee_model: Some(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero())),
+        ..Default::default()
+    };
+    let builder = builder
+        .add_simulated_exec_client(
+            Some("PARITY-PM-SANDBOX".into()),
+            Box::new(SandboxExecutionClientFactory::new()),
+            Box::new(sandbox_config),
+        )
+        .unwrap();
+
+    let paper_metrics = Arc::new(SharedStrategyMetrics::default());
+    let metrics_for_observer = Arc::clone(&paper_metrics);
+    let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
+    let strategy_key = spec.strategy.key.clone();
+    let strategy_version = spec.strategy.version.clone();
+    let strategy_params = spec.strategy_parameters.clone();
+
+    let coordinator = PaperNodeCoordinator::build_hosted(
+        builder,
+        data_observer,
+        vec!["PARITY-PM-MD".into()],
+        vec![SAMPLE_PM_ID.into()],
+        ShutdownConfig {
+            stop_deadline: Duration::from_secs(5),
+            finalization_grace: Duration::from_secs(2),
+        },
+        move |node, reporter| {
+            let native_strategy_id = StrategyId::from(NATIVE_STRATEGY_ID);
+            let observer = MountainSeaRuntimeObserver::new(
+                native_strategy_id,
+                vec![instrument_id],
+                vec![DataSubscription::Quotes],
+                Some(ClientId::from("PARITY-PM-MD")),
+                metrics_for_observer,
+            )
+            .with_readiness(reporter)
+            .with_telemetry(telemetry_sink);
+            node.add_strategy(observer)?;
+
+            let ctx = NativeStrategyLaunchContext {
+                strategy_id: native_strategy_id,
+                client_id: Some(ClientId::from("PARITY-PM-MD")),
+                instruments: vec![instrument_id],
+                subscriptions: vec![DataSubscription::Quotes],
+                bar_types: Vec::new(),
+                parameters: strategy_params,
+            };
+            let mut registrar = LiveNodeStrategyRegistrar::new(node);
+            let registered =
+                register_native_strategy(&strategy_key, &strategy_version, ctx, &mut registrar)?;
+            assert!(registered);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let readiness = coordinator.readiness();
+    let shutdown = coordinator.shutdown_handle();
+    let instrument = build_backtest_instrument(&spec.instrument).unwrap();
+    let fixture_for_driver = Arc::clone(&fixture_state);
+    let metrics_for_driver = Arc::clone(&paper_metrics);
+    let telemetry_for_driver = telemetry_handle.clone();
+
+    let run_fut = coordinator.run();
+    let driver = async move {
+        let sub_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !fixture_for_driver.subscribed.load(Ordering::SeqCst) {
+            let remaining = sub_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Polymarket parity subscription timeout"
+            );
+            let _ =
+                tokio::time::timeout(remaining, fixture_for_driver.subscribed_notify.notified())
+                    .await;
+        }
+        let sender = fixture_for_driver
+            .sender
+            .get()
+            .expect("data sender must be initialized")
+            .clone();
+        sender
+            .send(DataEvent::Data(Data::Instrument(Box::new(instrument))))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        for quote in quotes {
+            sender.send(DataEvent::Data(Data::Quote(quote))).unwrap();
+            // Yield so async Sandbox matching settles fills before the next quote arrives.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while readiness.snapshot().phase != PaperPhase::Ready {
+            assert!(
+                tokio::time::Instant::now() < ready_deadline,
+                "expected PaperPhase::Ready, got {:?}",
+                readiness.snapshot().phase
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while metrics_for_driver.fills_observed() < bt.fills_observed {
+            assert!(
+                tokio::time::Instant::now() < fill_deadline,
+                "Polymarket parity fill timeout: got {} expected {}; telemetry={:?}",
+                metrics_for_driver.fills_observed(),
+                bt.fills_observed,
+                telemetry_for_driver.snapshot(),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        shutdown.request_stop();
+    };
+
+    let (outcome, ()) = tokio::join!(run_fut, driver);
+    assert!(
+        matches!(outcome, PaperRunOutcome::Stopped { .. }),
+        "expected clean Paper stop, got {outcome:?}"
+    );
+    assert_eq!(paper_metrics.fills_observed(), bt.fills_observed);
+    assert_eq!(paper_metrics.filled_sides(), bt.filled_sides);
+    let paper_fills = paper_metrics.fills();
+    assert_eq!(paper_fills.len(), bt.fills.len());
+    for (p, b) in paper_fills.iter().zip(bt.fills.iter()) {
+        assert_eq!(p.side, b.side);
+        assert_eq!(p.quantity, b.quantity);
+        assert_eq!(p.price, b.price);
+    }
+    let final_snap = telemetry_handle.snapshot();
+    assert_eq!(final_snap.fills_observed as usize, bt.fills_observed);
+    assert_eq!(final_snap.orders_rejected, 0);
 }

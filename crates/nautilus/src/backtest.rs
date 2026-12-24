@@ -35,10 +35,10 @@ use nautilus_execution::models::{
     latency::{LatencyModelAny, StaticLatencyModel},
 };
 use nautilus_model::{
-    data::{Bar, BarType, Data, FundingRateUpdate, QuoteTick, order::BookOrder},
-    enums::{AccountType, BookType, OmsType, OrderSide as NautilusOrderSide},
+    data::{Bar, BarType, Data, FundingRateUpdate, OrderBookDeltas, QuoteTick, order::BookOrder},
+    enums::{AccountType, AssetClass, BookType, OmsType, OrderSide as NautilusOrderSide},
     identifiers::{InstrumentId, StrategyId, Symbol, TraderId, Venue},
-    instruments::{CryptoPerpetual, Instrument, InstrumentAny},
+    instruments::{BinaryOption, CryptoPerpetual, Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::OrderAny,
     types::{Currency, Money, Price, Quantity},
@@ -46,6 +46,7 @@ use nautilus_model::{
 use nautilus_trading::strategy::{Strategy as NautilusStrategy, StrategyNative};
 use rust_decimal::Decimal;
 use serde_json::Value;
+use ustr::Ustr;
 
 use crate::{
     builders::to_nautilus_bar_type,
@@ -152,7 +153,8 @@ fn resolve_or_register_crypto_currency(
     Ok(currency)
 }
 
-/// Constructs a Nautilus [`InstrumentAny::CryptoPerpetual`] from a validated domain
+/// Constructs a Nautilus [`InstrumentAny`] (`BinaryOption` for `.POLYMARKET` prediction
+/// contracts, `CryptoPerpetual` for `.BINANCE` USD-M contracts) from a validated domain
 /// [`BacktestInstrumentSpec`].
 pub fn build_backtest_instrument(
     spec: &BacktestInstrumentSpec,
@@ -161,6 +163,79 @@ pub fn build_backtest_instrument(
         InstrumentId::from_str(&spec.id.0).map_err(|_| BacktestEngineError::InvalidInstrument {
             field: "instrument.id",
         })?;
+    if instrument_id.venue.as_str() == "POLYMARKET" {
+        let currency = Currency::from_str(&spec.settlement_currency).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.settlement_currency",
+            }
+        })?;
+        let tick_dec = Decimal::from_str(&spec.price_increment).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.price_increment",
+            }
+        })?;
+        if tick_dec <= Decimal::ZERO || tick_dec >= Decimal::ONE {
+            return Err(BacktestEngineError::InvalidInstrument {
+                field: "instrument.price_increment",
+            });
+        }
+        let price_increment =
+            Price::from_decimal_dp(tick_dec, spec.price_precision).map_err(|_| {
+                BacktestEngineError::InvalidInstrument {
+                    field: "instrument.price_increment",
+                }
+            })?;
+        let max_price = Price::from_decimal_dp(Decimal::ONE - tick_dec, spec.price_precision)
+            .map_err(|_| BacktestEngineError::InvalidInstrument {
+                field: "instrument.price_increment",
+            })?;
+        let size_dec = Decimal::from_str(&spec.size_increment).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.size_increment",
+            }
+        })?;
+        let size_increment =
+            Quantity::from_decimal_dp(size_dec, spec.size_precision).map_err(|_| {
+                BacktestEngineError::InvalidInstrument {
+                    field: "instrument.size_increment",
+                }
+            })?;
+        let margin_init = Decimal::from_str(&spec.margin_init).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.margin_init",
+            }
+        })?;
+        let margin_maint = Decimal::from_str(&spec.margin_maint).map_err(|_| {
+            BacktestEngineError::InvalidInstrument {
+                field: "instrument.margin_maint",
+            }
+        })?;
+        let outcome = spec.outcome.as_deref().map(Ustr::from);
+        let binary_option = BinaryOption::builder()
+            .instrument_id(instrument_id)
+            .raw_symbol(Symbol::from(spec.raw_symbol.as_str()))
+            .asset_class(AssetClass::Alternative)
+            .currency(currency)
+            .activation_ns(UnixNanos::from(spec.activation_ns.unwrap_or(0)))
+            .expiration_ns(UnixNanos::from(spec.expiration_ns.unwrap_or(0)))
+            .price_precision(spec.price_precision)
+            .size_precision(spec.size_precision)
+            .price_increment(price_increment)
+            .size_increment(size_increment)
+            .maybe_outcome(outcome)
+            .min_price(price_increment)
+            .max_price(max_price)
+            .margin_init(margin_init)
+            .margin_maint(margin_maint)
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .map_err(|_| BacktestEngineError::InvalidInstrument {
+                field: "instrument",
+            })?;
+        return Ok(InstrumentAny::BinaryOption(binary_option));
+    }
+
     let base_currency =
         resolve_or_register_crypto_currency(&spec.base_currency, "instrument.base_currency")?;
     let quote_currency = Currency::from_str(&spec.quote_currency).map_err(|_| {
@@ -524,6 +599,25 @@ pub fn run_backtest_with_quotes(
     }
     let data: Vec<Data> = quotes.into_iter().map(Data::Quote).collect();
     run_backtest_engine_data(spec, &[], vec![DataSubscription::Quotes], data)
+}
+
+/// Executes an offline deterministic backtest using in-memory L2 [`OrderBookDeltas`] batches.
+pub fn run_backtest_with_order_book_deltas(
+    spec: &BacktestRunSpec,
+    deltas: Vec<OrderBookDeltas>,
+) -> Result<BacktestExecutionOutput, BacktestEngineError> {
+    validate_backtest_static(spec)
+        .map_err(|err| BacktestEngineError::InvalidSpec(err.to_string()))?;
+    if deltas.is_empty() {
+        return Err(BacktestEngineError::DataLoad(
+            "at least one OrderBookDeltas batch is required for backtest execution".into(),
+        ));
+    }
+    let data: Vec<Data> = deltas
+        .into_iter()
+        .map(|batch| Data::BookDeltas(Box::new(batch)))
+        .collect();
+    run_backtest_engine_data(spec, &[], vec![DataSubscription::BookDeltas], data)
 }
 
 /// Executes an offline deterministic backtest using in-memory [`Bar`] rows.
@@ -1093,6 +1187,7 @@ fn build_venue_config(spec: &BacktestRunSpec) -> Result<SimulatedVenueConfig, Ba
         .into()
     });
 
+    let is_polymarket = spec.venue.venue == DomainVenue::Polymarket;
     SimulatedVenueConfig::builder()
         .venue(venue)
         .oms_type(oms_type)
@@ -1101,6 +1196,10 @@ fn build_venue_config(spec: &BacktestRunSpec) -> Result<SimulatedVenueConfig, Ba
         .starting_balances(vec![starting_balance])
         .base_currency(currency)
         .default_leverage(default_leverage)
+        .use_reduce_only(!is_polymarket)
+        .bar_execution(!is_polymarket)
+        .support_contingent_orders(!is_polymarket)
+        .allow_cash_borrowing(false)
         .fill_model(fill_model)
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(maker_rate, taker_rate)).into())
         .maybe_latency_model(latency_model)
@@ -1155,7 +1254,10 @@ impl FillModel for BpsSlippageFillModel {
             .max(1.0);
 
         let slipped_bid_val = (best_bid.as_f64() - bid_shift_ticks * tick).max(tick);
-        let slipped_ask_val = best_ask.as_f64() + ask_shift_ticks * tick;
+        let raw_slipped_ask = best_ask.as_f64() + ask_shift_ticks * tick;
+        let slipped_ask_val = instrument.max_price().map_or(raw_slipped_ask, |max_px| {
+            raw_slipped_ask.min(max_px.as_f64())
+        });
         let slipped_bid = Price::new(slipped_bid_val, prec);
         let slipped_ask = Price::new(slipped_ask_val, prec);
 
@@ -1235,6 +1337,9 @@ mod tests {
                 size_increment: "0.001".into(),
                 margin_init: "0.05".into(),
                 margin_maint: "0.025".into(),
+                outcome: None,
+                activation_ns: None,
+                expiration_ns: None,
             },
             data: BacktestDataSourceSpec {
                 format: BacktestDataFormat::QuoteCsv,
@@ -1781,5 +1886,205 @@ mod tests {
             "expected delayed fill timestamp >= base + 500ms"
         );
         assert!(!delayed_out.equity_points.is_empty());
+    }
+
+    #[test]
+    fn polymarket_binary_option_quote_l2_and_expiry_backtest_is_deterministic() {
+        use nautilus_model::data::{OrderBookDelta, OrderBookDeltas, order::BookOrder};
+        use nautilus_model::enums::{BookAction, RecordFlag};
+
+        const SAMPLE_PM_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+        let base_ts: u64 = 1_735_689_600_000_000_000;
+        let step_ns: u64 = 60_000_000_000; // 1 minute per tick
+        let expiration_ns = base_ts + 20 * step_ns;
+
+        let pm_spec = BacktestRunSpec {
+            schema_version: 1,
+            run_id: RunId("unit-bt-polymarket-quote-mm".into()),
+            kind: RunKind::Backtest,
+            trading_profile: TradingProfile::Backtest,
+            strategy: StrategyRef {
+                key: mountainsea_strategy::NATIVE_POLYMARKET_QUOTE_MM_KEY.into(),
+                version: mountainsea_strategy::NATIVE_POLYMARKET_QUOTE_MM_VERSION.into(),
+            },
+            strategy_parameters: json!({
+                "entry_min_probability": "0.25",
+                "entry_max_probability": "0.45",
+                "take_profit_probability": "0.60",
+                "stop_loss_probability": "0.15",
+                "max_spread": "0.05",
+                "order_shares": "10",
+                "min_order_shares": "5",
+                "max_position_shares": "10",
+                "entry_order_type": "limit_gtc",
+                "expiry_guard_secs": 300,
+                "close_on_stop": true
+            }),
+            venue: BacktestVenueSpec {
+                venue: DomainVenue::Polymarket,
+                product: Product::Prediction,
+                oms_type: BacktestOmsType::Netting,
+                account_type: BacktestAccountType::Cash,
+                book_type: BacktestBookType::L1Mbp,
+                starting_balance: "1000.00".into(),
+                base_currency: "pUSD".into(),
+                maker_fee_bps: "0".into(),
+                taker_fee_bps: "0".into(),
+                slippage_bps: None,
+                latency_ms: None,
+                default_leverage: None,
+            },
+            instrument: BacktestInstrumentSpec {
+                id: mountainsea_core::InstrumentId(SAMPLE_PM_ID.into()),
+                raw_symbol:
+                    "16040015440196279900485035793550429453516625694844857319147506590755961451627"
+                        .into(),
+                base_currency: "pUSD".into(),
+                quote_currency: "pUSD".into(),
+                settlement_currency: "pUSD".into(),
+                price_precision: 4,
+                size_precision: 6,
+                price_increment: "0.0010".into(),
+                size_increment: "0.000001".into(),
+                margin_init: "0".into(),
+                margin_maint: "0".into(),
+                outcome: Some("Yes".into()),
+                activation_ns: Some(base_ts),
+                expiration_ns: Some(expiration_ns),
+            },
+            data: BacktestDataSourceSpec {
+                format: BacktestDataFormat::QuoteCsv,
+                path: "synthetic-polymarket.csv".into(),
+                bar_interval: None,
+                data_types: Vec::new(),
+                chunk_size: None,
+                extra_instruments: Vec::new(),
+            },
+            start_ts_ns: None,
+            end_ts_ns: None,
+            risk_profile: "backtest-default".into(),
+            risk_limits: None,
+        };
+
+        // 1. Instrument builder produces BinaryOption with pUSD currency and expiration_ns.
+        let built_inst = build_backtest_instrument(&pm_spec.instrument).unwrap();
+        assert!(matches!(built_inst, InstrumentAny::BinaryOption(_)));
+        assert_eq!(built_inst.quote_currency(), Currency::pUSD());
+        assert_eq!(
+            built_inst.expiration_ns(),
+            Some(UnixNanos::from(expiration_ns))
+        );
+
+        let id = InstrumentId::from(SAMPLE_PM_ID);
+        let quote_rows = [
+            // Wide spread -> Hold
+            (0_u64, "0.3000", "0.4200"),
+            // Enter Buy 10 @ 0.4000
+            (1, "0.3800", "0.4000"),
+            (2, "0.4500", "0.4700"),
+            // Take Profit -> Sell 10 @ 0.6200
+            (3, "0.6200", "0.6400"),
+            (4, "0.5200", "0.5400"),
+            // Re-enter Buy 10 @ 0.3600
+            (5, "0.3400", "0.3600"),
+            (6, "0.4400", "0.4600"),
+            // Within 300s of expiration_ns (t=16m, 4m remaining) -> Expiry guard flattens @ 0.4800
+            (16, "0.4800", "0.5000"),
+            // Even in entry band near expiry, refuses new entry
+            (17, "0.3400", "0.3600"),
+        ];
+        let quotes: Vec<QuoteTick> = quote_rows
+            .iter()
+            .map(|(min, bid, ask)| {
+                let ts = UnixNanos::from(base_ts + min * step_ns);
+                QuoteTick::new(
+                    id,
+                    Price::from(*bid),
+                    Price::from(*ask),
+                    Quantity::from("100.000000"),
+                    Quantity::from("100.000000"),
+                    ts,
+                    ts,
+                )
+            })
+            .collect();
+
+        let first = run_backtest_with_quotes(&pm_spec, quotes.clone()).unwrap();
+        let second = run_backtest_with_quotes(&pm_spec, quotes).unwrap();
+        assert_eq!(first.quotes_processed, quote_rows.len());
+        assert_eq!(first.risk_denials, 0);
+        assert_eq!(
+            first.filled_sides,
+            vec![
+                DomainOrderSide::Buy,
+                DomainOrderSide::Sell,
+                DomainOrderSide::Buy,
+                DomainOrderSide::Sell,
+            ]
+        );
+        assert_eq!(first.fills, second.fills);
+        assert_eq!(
+            first.canonical_result_digest,
+            second.canonical_result_digest
+        );
+        assert!(
+            first.equity_points.last().unwrap().equity > 1000.0,
+            "profitable Polymarket round-trips should increase pUSD equity"
+        );
+
+        // 2. L2_MBP OrderBookDeltas replay on the same BinaryOption strategy.
+        let mut l2_spec = pm_spec;
+        l2_spec.run_id = RunId("unit-bt-polymarket-l2".into());
+        l2_spec.venue.book_type = BacktestBookType::L2Mbp;
+        l2_spec.data.format = BacktestDataFormat::ParquetCatalog;
+        l2_spec.data.data_types = vec![mountainsea_core::CatalogDataFamily::OrderBookDelta];
+
+        let make_l2_snapshot = |min: u64, seq: u64, bid: &str, ask: &str| {
+            let ts = UnixNanos::from(base_ts + min * step_ns);
+            let clear = OrderBookDelta::clear(id, seq, ts, ts);
+            let add_bid = OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(
+                    NautilusOrderSide::Buy,
+                    Price::from(bid),
+                    Quantity::from("100.000000"),
+                    1,
+                ),
+                0,
+                seq + 1,
+                ts,
+                ts,
+            );
+            let add_ask = OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(
+                    NautilusOrderSide::Sell,
+                    Price::from(ask),
+                    Quantity::from("100.000000"),
+                    2,
+                ),
+                RecordFlag::F_LAST as u8,
+                seq + 2,
+                ts,
+                ts,
+            );
+            OrderBookDeltas::new(id, vec![clear, add_bid, add_ask])
+        };
+
+        let batches = vec![
+            make_l2_snapshot(1, 1, "0.3800", "0.4000"),
+            make_l2_snapshot(2, 10, "0.4600", "0.4800"),
+            make_l2_snapshot(3, 20, "0.6200", "0.6400"),
+            make_l2_snapshot(4, 30, "0.5500", "0.5700"),
+        ];
+        let l2_out = run_backtest_with_order_book_deltas(&l2_spec, batches).unwrap();
+        assert_eq!(l2_out.risk_denials, 0);
+        assert_eq!(
+            l2_out.filled_sides,
+            vec![DomainOrderSide::Buy, DomainOrderSide::Sell]
+        );
+        assert!(!l2_out.equity_points.is_empty());
     }
 }

@@ -1,0 +1,63 @@
+# Example Polymarket Paper/Sandbox trading run using `native.polymarket-quote-mm@1.0.0`.
+#
+# Uses real Polymarket public market data (Gamma discovery + CLOB WebSocket) with zero wallet
+# secrets and a local Cash (`pUSD`) Sandbox matching engine (10,000 pUSD starting balance).
+#
+# Optional: set `MOUNTAINSEA_DATA_PROXY_URL=http://127.0.0.1:7897` when behind a local proxy.
+# Validate statically:
+#   cargo run -p mountainsea-cli --features polymarket-data -- validate examples/polymarket-paper-quote-mm.toml
+
+schema_version = 1
+run_id = "example-polymarket-paper-quote-mm"
+trading_profile = "paper"
+
+[strategy]
+key = "native.polymarket-quote-mm"
+version = "1.0.0"
+
+[strategy.parameters]
+entry_min_probability = "0.25"
+entry_max_probability = "0.45"
+take_profit_probability = "0.60"
+stop_loss_probability = "0.15"
+max_spread = "0.05"
+order_shares = "10"
+min_order_shares = "5"
+max_position_shares = "20"
+entry_order_type = "limit_gtc"
+use_quote_quantity_market_buy = false
+expiry_guard_secs = 300
+allow_dynamic_instruments = false
+close_on_stop = true
+
+[[clients.data]]
+id = "polymarket-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = [
+  "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET",
+]
+subscriptions = ["quotes", "trades", "book_deltas"]
+
+[clients.data.polymarket_discovery]
+event_slugs = ["presidential-election-winner-2028"]
+
+# For rolling short-duration Up/Down markets (e.g. 5m BTC/ETH Up/Down), set
+# `allow_dynamic_instruments = true` above and uncomment:
+# [clients.data.polymarket_discovery.updown]
+# assets = ["btc", "eth"]
+# interval_mins = 5
+# periods = 2
+# start_offset_periods = 0
+
+[clients.execution]
+id = "polymarket-paper"
+mode = "sandbox"
+venue = "polymarket"
+product = "prediction"
+account_binding = "paper:polymarket"
+
+[risk]
+profile = "paper-conservative"

@@ -9,6 +9,7 @@ use crate::{
     BacktestInstrumentSpec, BacktestOmsType, BacktestRunSpec, BacktestVenueSpec, BarInterval,
     CatalogDataFamily, InstrumentId, Product, RiskLimitsSpec, RunId, RunKind, SpecHash,
     StrategyRef, TradingProfile, Venue, is_canonical_binance_usdm_instrument,
+    is_canonical_polymarket_instrument,
 };
 
 const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
@@ -81,6 +82,9 @@ pub struct BacktestInstrumentFileV1 {
     pub margin_init: String,
     #[serde(default = "default_margin_maint")]
     pub margin_maint: String,
+    pub outcome: Option<String>,
+    pub activation_ns: Option<u64>,
+    pub expiration_ns: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,11 +162,13 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
     };
     let venue = match input.venue.venue.as_str() {
         "binance" => Venue::Binance,
+        "polymarket" => Venue::Polymarket,
         value => return Err(invalid("venue.venue", value)),
     };
     let product = match input.venue.product.as_str() {
         "usd_m" => Product::UsdM,
         "spot" => Product::Spot,
+        "prediction" => Product::Prediction,
         value => return Err(invalid("venue.product", value)),
     };
     let oms_type = match input.venue.oms_type.as_str() {
@@ -264,6 +270,9 @@ fn map_v1_to_backtest_spec(input: BacktestFileV1) -> Result<BacktestRunSpec, Con
             size_increment: input.instrument.size_increment,
             margin_init: input.instrument.margin_init,
             margin_maint: input.instrument.margin_maint,
+            outcome: input.instrument.outcome,
+            activation_ns: input.instrument.activation_ns,
+            expiration_ns: input.instrument.expiration_ns,
         },
         data: BacktestDataSourceSpec {
             format,
@@ -308,13 +317,43 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
         validate_risk_limits(limits, "risk.limits")?;
     }
 
-    if spec.venue.venue != Venue::Binance || spec.venue.product != Product::UsdM {
-        return Err(ConfigError::UnsupportedProfileCombination {
-            path: "venue".to_owned(),
-            reason: "M2 V1 backtest currently supports Binance USD-M only".to_owned(),
-        });
-    }
-    if spec.venue.account_type != BacktestAccountType::Margin {
+    let is_polymarket = match (spec.venue.venue, spec.venue.product) {
+        (Venue::Binance, Product::UsdM) => false,
+        (Venue::Polymarket, Product::Prediction) => true,
+        _ => {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue".to_owned(),
+                reason: "backtest supports Binance USD-M or Polymarket Prediction routes"
+                    .to_owned(),
+            });
+        }
+    };
+    if is_polymarket {
+        if spec.venue.account_type != BacktestAccountType::Cash {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue.account_type".to_owned(),
+                reason: "Polymarket prediction backtests require cash account type".to_owned(),
+            });
+        }
+        if spec.venue.oms_type != BacktestOmsType::Netting {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue.oms_type".to_owned(),
+                reason: "Polymarket prediction backtests require netting OMS type".to_owned(),
+            });
+        }
+        if spec.venue.default_leverage.is_some() {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue.default_leverage".to_owned(),
+                reason: "Polymarket cash accounts do not support leverage".to_owned(),
+            });
+        }
+        if spec.venue.base_currency != "pUSD" {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "venue.base_currency".to_owned(),
+                reason: "Polymarket prediction backtests require base_currency = pUSD".to_owned(),
+            });
+        }
+    } else if spec.venue.account_type != BacktestAccountType::Margin {
         return Err(ConfigError::UnsupportedProfileCombination {
             path: "venue.account_type".to_owned(),
             reason: "Binance USD-M perpetual backtests require margin account type".to_owned(),
@@ -352,7 +391,14 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
     }
 
     require_non_empty(&spec.instrument.id.0, "instrument.id")?;
-    if !spec.instrument.id.0.ends_with(".BINANCE") {
+    if is_polymarket {
+        if !is_canonical_polymarket_instrument(&spec.instrument.id.0) {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "instrument.id".to_owned(),
+                reason: "Polymarket instrument ID must use canonical <0x64-hex-condition_id>-<decimal-token_id>.POLYMARKET syntax".to_owned(),
+            });
+        }
+    } else if !spec.instrument.id.0.ends_with(".BINANCE") {
         return Err(ConfigError::UnsupportedProfileCombination {
             path: "instrument.id".to_owned(),
             reason: "instrument ID must use the canonical .BINANCE venue suffix".to_owned(),
@@ -371,6 +417,12 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
             reason: "settlement currency must match venue.base_currency".to_owned(),
         });
     }
+    if is_polymarket && spec.instrument.quote_currency != "pUSD" {
+        return Err(ConfigError::UnsupportedProfileCombination {
+            path: "instrument.quote_currency".to_owned(),
+            reason: "Polymarket prediction contracts require quote_currency = pUSD".to_owned(),
+        });
+    }
     if spec.instrument.price_precision > 9 || spec.instrument.size_precision > 9 {
         return Err(ConfigError::UnsupportedProfileCombination {
             path: "instrument".to_owned(),
@@ -382,8 +434,25 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
         "instrument.price_increment",
     )?;
     validate_positive_decimal(&spec.instrument.size_increment, "instrument.size_increment")?;
-    validate_positive_decimal(&spec.instrument.margin_init, "instrument.margin_init")?;
-    validate_positive_decimal(&spec.instrument.margin_maint, "instrument.margin_maint")?;
+    if is_polymarket {
+        validate_non_negative_decimal(&spec.instrument.margin_init, "instrument.margin_init")?;
+        validate_non_negative_decimal(&spec.instrument.margin_maint, "instrument.margin_maint")?;
+        if let Some(ref outcome) = spec.instrument.outcome {
+            require_non_empty(outcome, "instrument.outcome")?;
+        }
+        if let (Some(act), Some(exp)) =
+            (spec.instrument.activation_ns, spec.instrument.expiration_ns)
+            && act > exp
+        {
+            return Err(ConfigError::UnsupportedProfileCombination {
+                path: "instrument.expiration_ns".to_owned(),
+                reason: "activation_ns must be <= expiration_ns".to_owned(),
+            });
+        }
+    } else {
+        validate_positive_decimal(&spec.instrument.margin_init, "instrument.margin_init")?;
+        validate_positive_decimal(&spec.instrument.margin_maint, "instrument.margin_maint")?;
+    }
 
     require_non_empty(&spec.data.path, "data.path")?;
     match spec.data.format {
@@ -415,6 +484,13 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
             }
         }
         BacktestDataFormat::BarCsv => {
+            if is_polymarket {
+                return Err(ConfigError::UnsupportedProfileCombination {
+                    path: "data.format".to_owned(),
+                    reason: "Polymarket does not support bar_csv; use quote_csv or parquet_catalog"
+                        .to_owned(),
+                });
+            }
             if spec.venue.book_type != BacktestBookType::L1Mbp {
                 return Err(ConfigError::UnsupportedProfileCombination {
                     path: "venue.book_type".to_owned(),
@@ -456,6 +532,19 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
                         reason: "duplicate entry in data.data_types".to_owned(),
                     });
                 }
+                if is_polymarket
+                    && !matches!(
+                        data_type,
+                        CatalogDataFamily::QuoteTick
+                            | CatalogDataFamily::TradeTick
+                            | CatalogDataFamily::OrderBookDelta
+                    )
+                {
+                    return Err(ConfigError::UnsupportedProfileCombination {
+                        path: "data.data_types".to_owned(),
+                        reason: "Polymarket parquet_catalog supports quote_tick, trade_tick, and order_book_delta only".to_owned(),
+                    });
+                }
             }
             let has_bars = seen_types.contains(&CatalogDataFamily::Bar);
             if has_bars && spec.data.bar_interval.is_none() {
@@ -493,7 +582,14 @@ pub fn validate_backtest_static(spec: &BacktestRunSpec) -> Result<(), ConfigErro
             seen_instruments.insert(spec.instrument.id.0.as_str());
             for extra in &spec.data.extra_instruments {
                 require_non_empty(&extra.0, "data.extra_instruments")?;
-                if !is_canonical_binance_usdm_instrument(&extra.0) {
+                if is_polymarket {
+                    if !is_canonical_polymarket_instrument(&extra.0) {
+                        return Err(ConfigError::UnsupportedProfileCombination {
+                            path: "data.extra_instruments".to_owned(),
+                            reason: "extra_instruments entries must be canonical <0x64-hex-condition_id>-<decimal-token_id>.POLYMARKET IDs".to_owned(),
+                        });
+                    }
+                } else if !is_canonical_binance_usdm_instrument(&extra.0) {
                     return Err(ConfigError::UnsupportedProfileCombination {
                         path: "data.extra_instruments".to_owned(),
                         reason:
@@ -568,6 +664,9 @@ fn require_non_empty(value: &str, path: &str) -> Result<(), ConfigError> {
 }
 
 fn require_currency_code(value: &str, path: &str) -> Result<(), ConfigError> {
+    if matches!(value, "pUSD" | "USDC.e") {
+        return Ok(());
+    }
     if value.is_empty()
         || value.len() > 12
         || !value
@@ -576,7 +675,9 @@ fn require_currency_code(value: &str, path: &str) -> Result<(), ConfigError> {
     {
         return Err(ConfigError::UnsupportedProfileCombination {
             path: path.to_owned(),
-            reason: "currency code must be uppercase ASCII alphanumeric".to_owned(),
+            reason:
+                "currency code must be uppercase ASCII alphanumeric (or canonical pUSD / USDC.e)"
+                    .to_owned(),
         });
     }
     Ok(())
@@ -894,5 +995,133 @@ profile = "backtest-default"
             "taker_fee_bps = \"5\"\nlatency_ms = 999999",
         );
         assert!(parse_backtest_run_file_safe(&huge_lat).is_err());
+    }
+
+    const POLYMARKET_BACKTEST_TOML: &str = r#"
+schema_version = 1
+run_id = "backtest-polymarket-quote-mm"
+trading_profile = "backtest"
+
+[strategy]
+key = "native.polymarket-quote-mm"
+version = "1.0.0"
+
+[strategy.parameters]
+entry_min_probability = "0.25"
+entry_max_probability = "0.45"
+take_profit_probability = "0.60"
+stop_loss_probability = "0.15"
+max_spread = "0.05"
+order_shares = "10"
+max_position_shares = "20"
+
+[venue]
+venue = "polymarket"
+product = "prediction"
+oms_type = "netting"
+account_type = "cash"
+book_type = "l1_mbp"
+starting_balance = "1000.00"
+base_currency = "pUSD"
+maker_fee_bps = "0"
+taker_fee_bps = "0"
+
+[instrument]
+id = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"
+raw_symbol = "16040015440196279900485035793550429453516625694844857319147506590755961451627"
+base_currency = "pUSD"
+quote_currency = "pUSD"
+settlement_currency = "pUSD"
+price_precision = 4
+size_precision = 6
+price_increment = "0.0010"
+size_increment = "0.000001"
+margin_init = "0"
+margin_maint = "0"
+outcome = "Yes"
+activation_ns = 1735689600000000000
+expiration_ns = 1735776000000000000
+
+[data]
+format = "quote_csv"
+path = "data/polymarket-sample-quotes.csv"
+
+[risk]
+profile = "backtest-default"
+"#;
+
+    #[test]
+    fn parses_polymarket_prediction_backtest_spec_and_rejects_invalid_combinations() {
+        let spec = parse_backtest_run_file_safe(POLYMARKET_BACKTEST_TOML).unwrap();
+        assert_eq!(spec.venue.venue, Venue::Polymarket);
+        assert_eq!(spec.venue.product, Product::Prediction);
+        assert_eq!(spec.venue.account_type, BacktestAccountType::Cash);
+        assert_eq!(spec.venue.base_currency, "pUSD");
+        assert_eq!(spec.instrument.outcome.as_deref(), Some("Yes"));
+        assert_eq!(
+            spec.instrument.expiration_ns,
+            Some(1_735_776_000_000_000_000)
+        );
+
+        // Polymarket parquet_catalog with L2_MBP + order_book_delta passes cleanly.
+        let pm_l2 = POLYMARKET_BACKTEST_TOML
+            .replace("book_type = \"l1_mbp\"", "book_type = \"l2_mbp\"")
+            .replace(
+                "format = \"quote_csv\"\npath = \"data/polymarket-sample-quotes.csv\"",
+                "format = \"parquet_catalog\"\npath = \"file://./data/polymarket-catalog\"\ndata_types = [\"order_book_delta\"]",
+            );
+        let parsed_l2 = parse_backtest_run_file_safe(&pm_l2).unwrap();
+        assert_eq!(parsed_l2.venue.book_type, BacktestBookType::L2Mbp);
+
+        // Rejects Margin, Hedging, leverage, bar_csv, parquet bar/funding, non-pUSD, cross product.
+        assert!(
+            parse_backtest_run_file_safe(
+                &POLYMARKET_BACKTEST_TOML
+                    .replace("account_type = \"cash\"", "account_type = \"margin\"")
+            )
+            .is_err()
+        );
+        assert!(
+            parse_backtest_run_file_safe(
+                &POLYMARKET_BACKTEST_TOML
+                    .replace("oms_type = \"netting\"", "oms_type = \"hedging\"")
+            )
+            .is_err()
+        );
+        assert!(
+            parse_backtest_run_file_safe(&POLYMARKET_BACKTEST_TOML.replace(
+                "taker_fee_bps = \"0\"",
+                "taker_fee_bps = \"0\"\ndefault_leverage = \"2\""
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_backtest_run_file_safe(&POLYMARKET_BACKTEST_TOML.replace(
+                "format = \"quote_csv\"",
+                "format = \"bar_csv\"\nbar_interval = \"5m\""
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_backtest_run_file_safe(&pm_l2.replace(
+                "data_types = [\"order_book_delta\"]",
+                "data_types = [\"order_book_delta\", \"funding_rate\"]"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_backtest_run_file_safe(
+                &POLYMARKET_BACKTEST_TOML
+                    .replace("base_currency = \"pUSD\"", "base_currency = \"USDT\"")
+            )
+            .is_err()
+        );
+        assert!(
+            parse_backtest_run_file_safe(
+                &POLYMARKET_BACKTEST_TOML
+                    .replace("product = \"prediction\"", "product = \"usd_m\"")
+            )
+            .is_err()
+        );
     }
 }

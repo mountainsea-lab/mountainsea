@@ -120,6 +120,15 @@ pub struct BacktestInstrumentSpec {
     pub size_increment: String,
     pub margin_init: String,
     pub margin_maint: String,
+    /// Optional binary outcome label (e.g. `"Yes"` or `"No"`) for prediction-market contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Optional contract activation timestamp (Unix nanoseconds) for expiring instruments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_ns: Option<u64>,
+    /// Optional contract expiration timestamp (Unix nanoseconds) for expiring instruments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_ns: Option<u64>,
 }
 
 /// Historical dataset input reference for offline backtests.

@@ -1,6 +1,6 @@
 # Polymarket 交易所扩展集成设计方案与分期实施计划
 
-> **状态**：**Phase P1（领域模型 + 公共行情 + Paper/Sandbox，已完成并实网验证，`23f56c4`）** 与 **Phase P2（多字段钱包凭据 + `polymarket-live-exec` + 四重实盘门禁，已完成并 100% 离线验证）** 均已落地；P3–P4 待按阶段推进。  
+> **状态**：**Phase P1（领域模型 + 公共行情 + Paper/Sandbox，已实网验证 ✅，`23f56c4`）**、**Phase P2（多字段钱包凭据 + `polymarket-live-exec` + 四重实盘门禁，已 100% 离线验证 ✅，`5a6fef4`）** 与 **Phase P3（Polymarket 原生策略模板 + `BinaryOption` / `Cash (pUSD)` / `L2Mbp` 回测 + Parity 集成验证，已完成 ✅）** 均已落地；即将推进 Phase P4 部署套件与运维手册。  
 > **上游基线**：`../nautilus_trader` v0.70.0 (`crates/adapters/polymarket`) — **零改上游原则**。  
 > **设计目标**：严格沿用 MountainSea 既有 Binance USDⓈ-M 集成的分层抽象、配置驱动、编译特性物理隔离、Worker 内存密钥租约与四重实盘安全门禁体系，保持多交易所扩展一致性。
 
@@ -93,7 +93,7 @@
      - `mountainsea-cli control submit-paper` + `mountainsea-trading-worker control-run` 经本地代理连上 Polymarket Gamma API 与 CLOB WebSocket，成功发现 `presidential-election-winner-2028` 合约并收到实时盘口报价（`bid=0.0850 / ask=0.0860`），到达 `Ready -> Running`，控制面成功投影 `venue=POLYMARKET` `10000.000000 pUSD` Cash 账户遥测与轮转日志，响应 `mountainsea-cli control stop` 后优雅停机（退出码 `0`）；
      - 同步加固 Windows 主线程栈大小（`crates/worker/src/bin/trading-worker.rs` 使用 16 MiB Worker 线程栈，解决 Windows 默认 1 MiB 栈在 Debug 模式下 `PolymarketDataClient::connect()` 栈溢出问题）。
 
-### Phase P2：钱包多字段凭据体系 + Polymarket Live 执行客户端 + 四重安全门禁（已完成 ✅，100% 离线验收）
+### Phase P2：钱包多字段凭据体系 + Polymarket Live 执行客户端 + 四重安全门禁（已完成 ✅，`5a6fef4`，100% 离线验收）
 
 - **目标**：在不泄露任何私钥的前提下，对齐 Binance M5.3 安全标准，落地 Polymarket Mainnet Live 执行客户端。
 - **关键交付物**：
@@ -104,13 +104,14 @@
      - `assemble_paper_node` 针对 Polymarket Live 自动配置 `timeout_disconnection_secs = 30`、`delay_post_stop_secs = 30` 与 `full_position_exit_venues = ["POLYMARKET"]`，`trading-worker` 同步将 Polymarket Live 的有界停机预算放宽至 `stop_deadline = 45s` + `finalization_grace = 10s`。
   3. `crates/trading/src/live_gates.rs`、`crates/worker` 与 `crates/cli`：广义化四重 Live 安全门禁支持 `(Binance, UsdM)` 与 `(Polymarket, Prediction)` 双向独立特性门（`binance-usdm-live-exec` vs `polymarket-live-exec`），在 Gate 3 强制要求显式白名单 `instruments` 且拒绝通过动态 `polymarket_discovery` 绕过标的白名单；新增零密钥模板 `ops/polymarket-live-policy.example.json` 与 `examples/polymarket-live.example.toml`；全程 100% 离线通过 `nautilus` / `trading` / `worker` / `cli` 特性开/关与双向隔离安全矩阵测试及严格 Clippy 验收（严禁自动连 Mainnet CLOB 发单）。
 
-### Phase P3：Polymarket 原生策略框架 + 预测市场离线回测支持
+### Phase P3：Polymarket 原生策略框架 + 预测市场离线回测支持（已完成 ✅）
 
 - **目标**：提供贴合二元事件概率定价（`0.001..=0.999`）、盘口价差、最小下单份数（`>=5 shares`）、`quote_quantity` 市价买单及事件到期自动清仓的原生策略模板与回测闭环。
 - **关键交付物**：
-  1. `crates/strategy/src/strategies/` 新增 Polymarket 原生策略模板（如 `native.polymarket-quote-mm@1.0.0` 或事件概率阈值/UpDown 策略，通过配置控制显式标的与滚动 Up/Down 动态发现订阅、最小下单份数、概率区间止盈止损与临期撤单）。
-  2. `crates/nautilus/src/backtest.rs` 与 `crates/core/src/config/backtest.rs` 支持 `BinaryOption` / `Venue::Polymarket` + `Product::Prediction` + `Cash (pUSD)` + `L2Mbp` 离线回测与 Parquet Catalog 回放。
-  3. 补齐 Polymarket Backtest / Paper Strategy Parity 集成测试与示例配置。
+  1. `crates/core`：`BacktestInstrumentSpec` 新增向后兼容的可选二元合约字段 `outcome`、`activation_ns`、`expiration_ns`（`skip_serializing_if = "Option::is_none"`，既有 Binance `spec_hash` 零变化）；`config/backtest.rs` 开放 `(Venue::Polymarket, Product::Prediction)` 静态校验，强制 `AccountType::Cash`、`OmsType::Netting`、`pUSD` 计价结算、禁止杠杆/保证金/Hedging 与 `BarCsv`/`Bar`/`MarkPrice`/`IndexPrice`/`FundingRate`，允许 `QuoteCsv` 与 `ParquetCatalog`（含 `L2Mbp` / `order_book_delta`）。
+  2. `crates/strategy`：新增纯 Rust 决策引擎 + 原生 Nautilus 策略 `native.polymarket-quote-mm@1.0.0`（注册于 `/v1/strategies` 元数据目录），覆盖概率区间入场、最大盘口价差过滤、止盈/止损、Polymarket `5 shares` 最小下单校验、Cash 仅做多库存上限、`LimitGtc`/`LimitIoc`/`MarketIoc`（含可选 `quote_quantity` 计价买单）、事件临期 `expiry_guard_secs` 自动撤单平仓及可选动态 `on_instrument` 滚动 Up/Down 订阅，全链路严守 `reduce_only = false`。
+  3. `crates/nautilus` 与 `crates/cli`：`backtest.rs` 与 `catalog.rs` 新增 `InstrumentAny::BinaryOption` 构建器、Cash (`pUSD`) 仿真撮合配置（`use_reduce_only: false`、`bar_execution: false`、`support_contingent_orders: false`、`allow_cash_borrowing: false`）、`L2Mbp` `OrderBookDeltas` 回测与 `ParquetDataCatalog` 流式回放、`BpsSlippageFillModel` 价格上限钳制；`observer.rs` / `readiness.rs` / `node/mod.rs` / `runtime.rs` 支持无条件 `L2Mbp` 观测与 opt-in Paper 动态发现；`mountainsea-cli catalog import` 支持规范 Polymarket 标的。
+  4. 示例与验收记录：新增可复现离线样例 `examples/data/polymarket-sample-quotes.csv`、`examples/polymarket-backtest-quote-mm.toml` 与 `examples/polymarket-paper-quote-mm.toml`；通过 `polymarket_binary_option_quote_l2_and_expiry_backtest_is_deterministic`、`polymarket_parquet_catalog_l2_mbp_binary_option_backtest`、`polymarket_native_quote_mm_backtest_and_paper_sandbox_parity`（Backtest 与 Cash `pUSD` Sandbox 4 笔成交方向/数量/价格逐笔一致）、`mountainsea-backtest-worker run-backtest examples/polymarket-backtest-quote-mm.toml`（`fills=4`, `canonical_digest=blake3:1ff60ac890c728842feb7163d35e1ab22d44957dd8e210145195b276a4c1b60b`）、`cli_validate` 与全仓严格 Clippy 验收。
 
 ### Phase P4：部署套件与运维验收手册
 

@@ -22,17 +22,14 @@ use nautilus_common::{
 };
 #[cfg(feature = "paper-live-node")]
 use nautilus_core::DurationNanos;
+#[cfg(feature = "paper-live-node")]
+use nautilus_model::{data::TradeTick, instruments::Instrument};
 use nautilus_model::{
-    data::{Bar, QuoteTick},
+    data::{Bar, OrderBookDeltas, QuoteTick},
     enums::{BookType, OrderSide as NautilusOrderSide},
     events::{OrderEventAny, PositionEvent},
-    identifiers::{ClientId as NautilusClientId, InstrumentId, StrategyId},
+    identifiers::{ClientId as NautilusClientId, InstrumentId, StrategyId, Venue},
     instruments::InstrumentAny,
-};
-#[cfg(feature = "paper-live-node")]
-use nautilus_model::{
-    data::{OrderBookDeltas, TradeTick},
-    instruments::Instrument,
 };
 #[cfg(feature = "paper-live-node")]
 use nautilus_trading::strategy::Strategy;
@@ -88,6 +85,7 @@ pub struct MountainSeaRuntimeObserver {
     telemetry: Option<PaperTelemetrySink>,
     risk_guard: Option<SharedRiskGuard>,
     equity_tracking: Option<(f64, String)>,
+    dynamic_instruments: bool,
     #[cfg(feature = "paper-live-node")]
     runtime_control: Option<RuntimeControlHandle>,
     #[cfg(feature = "paper-live-node")]
@@ -123,6 +121,7 @@ impl MountainSeaRuntimeObserver {
             telemetry: None,
             risk_guard: None,
             equity_tracking: None,
+            dynamic_instruments: false,
             #[cfg(feature = "paper-live-node")]
             runtime_control: None,
             #[cfg(feature = "paper-live-node")]
@@ -143,6 +142,12 @@ impl MountainSeaRuntimeObserver {
     #[must_use]
     pub fn with_equity_tracking(mut self, starting_balance: f64, base_currency: String) -> Self {
         self.equity_tracking = Some((starting_balance, base_currency));
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dynamic_instruments(mut self, enabled: bool) -> Self {
+        self.dynamic_instruments = enabled;
         self
     }
 
@@ -651,6 +656,9 @@ impl DataActor for MountainSeaRuntimeObserver {
                 }
             }
         }
+        if self.dynamic_instruments && self.client_id.is_some() {
+            self.subscribe_instruments(Venue::new("POLYMARKET"), self.client_id, None);
+        }
         Ok(())
     }
 
@@ -714,12 +722,48 @@ impl DataActor for MountainSeaRuntimeObserver {
 
     fn on_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
         #[cfg(feature = "paper-live-node")]
-        if let Some(readiness) = &self.readiness
-            && self.instruments.contains(&instrument.id())
-        {
-            readiness.on_instrument(&instrument.id());
-        }
+        let instrument_id = instrument.id();
+        #[cfg(not(feature = "paper-live-node"))]
         let _ = instrument;
+        #[cfg(feature = "paper-live-node")]
+        {
+            if self.dynamic_instruments
+                && instrument_id.venue.as_str() == "POLYMARKET"
+                && !self.instruments.contains(&instrument_id)
+            {
+                self.instruments.push(instrument_id);
+                let subscriptions = self.subscriptions.clone();
+                for subscription in subscriptions {
+                    match subscription {
+                        DataSubscription::Quotes => {
+                            self.subscribe_quotes(instrument_id, self.client_id, None);
+                        }
+                        DataSubscription::Trades => {
+                            self.subscribe_trades(instrument_id, self.client_id, None);
+                        }
+                        DataSubscription::BookDeltas => {
+                            self.subscribe_book_deltas(
+                                instrument_id,
+                                BookType::L2_MBP,
+                                None,
+                                self.client_id,
+                                true,
+                                None,
+                            );
+                        }
+                        DataSubscription::Bars(interval) => {
+                            let bar_type = to_nautilus_bar_type(instrument_id, interval);
+                            self.subscribe_bars(bar_type, self.client_id, None);
+                        }
+                    }
+                }
+            }
+            if let Some(readiness) = &self.readiness
+                && self.instruments.contains(&instrument_id)
+            {
+                readiness.on_instrument(&instrument_id);
+            }
+        }
         Ok(())
     }
 
@@ -776,11 +820,31 @@ impl DataActor for MountainSeaRuntimeObserver {
         Ok(())
     }
 
-    #[cfg(feature = "paper-live-node")]
     fn on_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         if !self.instruments.contains(&deltas.instrument_id) {
             return Ok(());
         }
+        let top = {
+            let cache = self.cache();
+            cache
+                .order_book(&deltas.instrument_id)
+                .and_then(|book| Some((book.best_bid_price()?, book.best_ask_price()?)))
+        };
+        if let Some((bid_px, ask_px)) = top
+            && let Some(ref risk_guard) = self.risk_guard
+            && let (Ok(bid), Ok(ask)) = (
+                Decimal::from_str(&bid_px.to_string()),
+                Decimal::from_str(&ask_px.to_string()),
+            )
+        {
+            risk_guard.record_market_price(
+                &deltas.instrument_id.to_string(),
+                (bid + ask) / Decimal::from(2),
+            );
+        }
+        self.evaluate_risk_pnl();
+        self.sample_equity(deltas.ts_event.as_u64());
+        #[cfg(feature = "paper-live-node")]
         if let Some(readiness) = &self.readiness {
             readiness.on_book_deltas(deltas);
         }

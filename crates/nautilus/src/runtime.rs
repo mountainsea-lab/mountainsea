@@ -359,6 +359,16 @@ impl PaperNodeCoordinator {
             .iter()
             .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
             .collect::<Vec<_>>();
+        let allow_dynamic_instruments = expected_instruments.is_empty()
+            && run_spec.trading_profile == mountainsea_core::TradingProfile::Paper
+            && run_spec.execution.mode == mountainsea_core::ExecutionMode::Sandbox
+            && run_spec.data_clients.iter().any(|client| {
+                client.venue == mountainsea_core::Venue::Polymarket
+                    && client
+                        .polymarket_discovery
+                        .as_ref()
+                        .is_some_and(|d| !d.is_empty())
+            });
         let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
         let risk_limits =
             PlatformRiskLimits::from_profile(&run_spec.risk_profile, run_spec.risk_limits.as_ref())
@@ -366,13 +376,14 @@ impl PaperNodeCoordinator {
         let risk_guard = SharedRiskGuard::new(risk_limits);
         let runtime_control = RuntimeControlHandle::new(risk_guard);
         let runtime_control_for_strategy = runtime_control.clone();
-        let mut coordinator = Self::build_hosted_with_execution(
+        let mut coordinator = Self::build_hosted_with_execution_and_dynamic(
             builder,
             data_observer,
             exec_observer,
             data_client_ids,
             venue_execution_client_ids,
             expected_instruments,
+            allow_dynamic_instruments,
             shutdown_config,
             move |node, reporter| {
                 if run_spec.strategy.key == mountainsea_strategy::SMOKE_STRATEGY_KEY {
@@ -399,7 +410,7 @@ impl PaperNodeCoordinator {
                             })
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
-                    if instruments.is_empty() {
+                    if instruments.is_empty() && !allow_dynamic_instruments {
                         return Err(anyhow::anyhow!(
                             "native Paper strategy requires at least one instrument"
                         ));
@@ -426,6 +437,7 @@ impl PaperNodeCoordinator {
                         Some(client_id),
                         Arc::new(SharedStrategyMetrics::default()),
                     )
+                    .with_dynamic_instruments(allow_dynamic_instruments)
                     .with_readiness(reporter)
                     .with_telemetry(telemetry_sink)
                     .with_runtime_control(runtime_control_for_strategy, target_actions.clone());
@@ -552,10 +564,36 @@ impl PaperNodeCoordinator {
         shutdown_config: ShutdownConfig,
         attach_strategy: impl FnOnce(&mut LiveNode, StrategyReadinessReporter) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
-        let (sink, readiness) = PaperReadinessSink::new_with_execution(
+        Self::build_hosted_with_execution_and_dynamic(
+            builder,
+            data_observer,
+            exec_observer,
             expected_data_clients,
             expected_execution_clients,
             expected_instruments,
+            false,
+            shutdown_config,
+            attach_strategy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hosted_with_execution_and_dynamic(
+        builder: LiveNodeBuilder,
+        data_observer: DataConnectionObserver,
+        exec_observer: Option<ExecutionLifecycleObserver>,
+        expected_data_clients: Vec<String>,
+        expected_execution_clients: Vec<String>,
+        expected_instruments: Vec<String>,
+        allow_dynamic_instruments: bool,
+        shutdown_config: ShutdownConfig,
+        attach_strategy: impl FnOnce(&mut LiveNode, StrategyReadinessReporter) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let (sink, readiness) = PaperReadinessSink::new_with_execution_and_dynamic(
+            expected_data_clients,
+            expected_execution_clients,
+            expected_instruments,
+            allow_dynamic_instruments,
         );
         let reporter = sink.strategy_reporter();
         let node = match run_lifecycle(

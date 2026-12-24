@@ -427,3 +427,42 @@ fn validate_polymarket_live_example_enforces_polymarket_live_exec_feature() {
         );
     }
 }
+
+#[cfg(feature = "backtest-engine")]
+#[test]
+fn validate_polymarket_backtest_quote_mm_example_passes_statically() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example_path = repo_root.join("examples/polymarket-backtest-quote-mm.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate-backtest")
+        .arg(&example_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Static backtest validation passed"));
+    assert!(stdout.contains("native.polymarket-quote-mm@1.0.0"));
+}
+
+#[cfg(feature = "polymarket-data")]
+#[test]
+fn validate_polymarket_paper_quote_mm_example_passes_statically() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example_path = repo_root.join("examples/polymarket-paper-quote-mm.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate")
+        .arg(&example_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("polymarket-public-data"));
+}

@@ -82,30 +82,60 @@ mod impl_parquet {
         dataset_id: Option<&str>,
         manifest_out: Option<&Path>,
     ) -> Result<DatasetManifestV1, CliError> {
-        let base_symbol = instrument_id.strip_suffix("-PERP.BINANCE").ok_or_else(|| {
-            CliError::Catalog("instrument must use canonical <BASE>USDT-PERP.BINANCE format".into())
-        })?;
-        let base_currency = base_symbol.strip_suffix("USDT").ok_or_else(|| {
-            CliError::Catalog("instrument must use canonical <BASE>USDT-PERP.BINANCE format".into())
-        })?;
-        if base_currency.is_empty() {
-            return Err(CliError::Catalog(
-                "instrument base currency must be non-empty".into(),
-            ));
-        }
+        let instrument = if mountainsea_core::is_canonical_polymarket_instrument(instrument_id) {
+            let symbol = instrument_id
+                .strip_suffix(".POLYMARKET")
+                .unwrap_or(instrument_id);
+            let token_id = symbol.rsplit_once('-').map_or(symbol, |(_, token)| token);
+            BacktestInstrumentSpec {
+                id: InstrumentId(instrument_id.to_owned()),
+                raw_symbol: token_id.to_owned(),
+                base_currency: "pUSD".to_owned(),
+                quote_currency: "pUSD".to_owned(),
+                settlement_currency: "pUSD".to_owned(),
+                price_precision,
+                size_precision,
+                price_increment: price_increment.to_owned(),
+                size_increment: size_increment.to_owned(),
+                margin_init: "0".to_owned(),
+                margin_maint: "0".to_owned(),
+                outcome: Some("Yes".to_owned()),
+                activation_ns: None,
+                expiration_ns: None,
+            }
+        } else {
+            let base_symbol = instrument_id.strip_suffix("-PERP.BINANCE").ok_or_else(|| {
+                CliError::Catalog(
+                    "instrument must use canonical <BASE>USDT-PERP.BINANCE or <condition_id>-<token_id>.POLYMARKET format".into(),
+                )
+            })?;
+            let base_currency = base_symbol.strip_suffix("USDT").ok_or_else(|| {
+                CliError::Catalog(
+                    "instrument must use canonical <BASE>USDT-PERP.BINANCE format".into(),
+                )
+            })?;
+            if base_currency.is_empty() {
+                return Err(CliError::Catalog(
+                    "instrument base currency must be non-empty".into(),
+                ));
+            }
 
-        let instrument = BacktestInstrumentSpec {
-            id: InstrumentId(instrument_id.to_owned()),
-            raw_symbol: base_symbol.to_owned(),
-            base_currency: base_currency.to_owned(),
-            quote_currency: "USDT".to_owned(),
-            settlement_currency: "USDT".to_owned(),
-            price_precision,
-            size_precision,
-            price_increment: price_increment.to_owned(),
-            size_increment: size_increment.to_owned(),
-            margin_init: "0.05".to_owned(),
-            margin_maint: "0.025".to_owned(),
+            BacktestInstrumentSpec {
+                id: InstrumentId(instrument_id.to_owned()),
+                raw_symbol: base_symbol.to_owned(),
+                base_currency: base_currency.to_owned(),
+                quote_currency: "USDT".to_owned(),
+                settlement_currency: "USDT".to_owned(),
+                price_precision,
+                size_precision,
+                price_increment: price_increment.to_owned(),
+                size_increment: size_increment.to_owned(),
+                margin_init: "0.05".to_owned(),
+                margin_maint: "0.025".to_owned(),
+                outcome: None,
+                activation_ns: None,
+                expiration_ns: None,
+            }
         };
 
         let manifest = import_csv_to_parquet_catalog(&CatalogImportRequest {

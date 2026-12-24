@@ -11,13 +11,13 @@ workspace = true
 
 [dependencies]
 mountainsea-core = { path = "../core" }
+rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 anyhow = { workspace = true, optional = true }
 log = { version = "0.4", optional = true }
-rust_decimal = { workspace = true, optional = true }
 nautilus-common = { workspace = true, optional = true }
 nautilus-model = { workspace = true, optional = true }
 nautilus-trading = { workspace = true, optional = true }
@@ -29,7 +29,6 @@ default = []
 nautilus = [
   "dep:anyhow",
   "dep:log",
-  "dep:rust_decimal",
   "dep:nautilus-common",
   "dep:nautilus-model",
   "dep:nautilus-trading",

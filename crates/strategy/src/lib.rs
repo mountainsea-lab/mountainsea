@@ -30,12 +30,18 @@ pub use indicators::{Indicator, IndicatorError, MovingAverage, MovingAverageType
 pub use native::{NativeStrategyLaunchContext, NativeStrategyRegistrar};
 pub use strategies::{
     EwoLamboParameters, EwoLamboPreset, NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION,
-    NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION, NativeBarEmaParameters, NativeBarEmaSpec,
-    NativeEwoLamboSpec, is_native_strategy, static_native_strategy,
+    NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION, NATIVE_POLYMARKET_QUOTE_MM_KEY,
+    NATIVE_POLYMARKET_QUOTE_MM_VERSION, NativeBarEmaParameters, NativeBarEmaSpec,
+    NativeEwoLamboSpec, NativePolymarketQuoteMmSpec, PolymarketEntryOrderType,
+    PolymarketQuoteDecision, PolymarketQuoteMmParameters, ValidatedPolymarketQuoteMmConfig,
+    evaluate_polymarket_quote, is_native_strategy, static_native_strategy,
     validate_native_strategy_parameters,
 };
 #[cfg(feature = "nautilus")]
-pub use strategies::{NativeBarEmaStrategy, NativeEwoLamboStrategy, register_native_strategy};
+pub use strategies::{
+    NativeBarEmaStrategy, NativeEwoLamboStrategy, NativePolymarketQuoteMmStrategy,
+    register_native_strategy,
+};
 
 pub const SMOKE_STRATEGY_KEY: &str = "smoke.exec-tester";
 pub const SMOKE_STRATEGY_VERSION: &str = "1.0.0";

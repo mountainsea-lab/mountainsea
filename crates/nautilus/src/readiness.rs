@@ -325,6 +325,7 @@ struct ReadinessSharedState {
     reconciled_execution_clients: Vec<String>,
     expected_instruments: Vec<String>,
     ready_instruments: Vec<String>,
+    allow_dynamic_instruments: bool,
     strategy_started: bool,
     first_market_data_observed: bool,
 }
@@ -437,6 +438,16 @@ impl StrategyReadinessReporter {
     pub fn on_instrument(&self, instrument_id: &InstrumentId) {
         let observed = instrument_id.to_string();
         self.inner.update(|state| {
+            if state.allow_dynamic_instruments {
+                if !state.ready_instruments.contains(&observed) {
+                    state.ready_instruments.push(observed);
+                    state.ready_instruments.sort();
+                }
+                if !state.ready_instruments.is_empty() {
+                    let _ = state.tracker.observe(PaperObservation::InstrumentReady);
+                }
+                return;
+            }
             if !state.expected_instruments.contains(&observed) {
                 return;
             }
@@ -477,7 +488,12 @@ impl StrategyReadinessReporter {
     fn record_market_data(&self, instrument_id: &InstrumentId) {
         let observed = instrument_id.to_string();
         self.inner.update(|state| {
-            if !state.expected_instruments.contains(&observed) {
+            let matches = if state.allow_dynamic_instruments {
+                state.ready_instruments.contains(&observed)
+            } else {
+                state.expected_instruments.contains(&observed)
+            };
+            if !matches {
                 return;
             }
             if state
@@ -506,10 +522,25 @@ impl PaperReadinessSink {
         Self::new_with_execution(expected_data_clients, Vec::new(), expected_instruments)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_execution(
+        expected_data_clients: Vec<String>,
+        expected_execution_clients: Vec<String>,
+        expected_instruments: Vec<String>,
+    ) -> (Self, PaperReadinessHandle) {
+        Self::new_with_execution_and_dynamic(
+            expected_data_clients,
+            expected_execution_clients,
+            expected_instruments,
+            false,
+        )
+    }
+
+    pub(crate) fn new_with_execution_and_dynamic(
         mut expected_data_clients: Vec<String>,
         mut expected_execution_clients: Vec<String>,
         mut expected_instruments: Vec<String>,
+        allow_dynamic_instruments: bool,
     ) -> (Self, PaperReadinessHandle) {
         expected_data_clients.sort();
         expected_data_clients.dedup();
@@ -531,6 +562,7 @@ impl PaperReadinessSink {
             reconciled_execution_clients: Vec::new(),
             expected_instruments,
             ready_instruments: Vec::new(),
+            allow_dynamic_instruments,
             strategy_started: false,
             first_market_data_observed: false,
         };

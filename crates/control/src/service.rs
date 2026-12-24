@@ -4073,6 +4073,9 @@ mod tests {
                 size_increment: "0.001".into(),
                 margin_init: "0.05".into(),
                 margin_maint: "0.025".into(),
+                outcome: None,
+                activation_ns: None,
+                expiration_ns: None,
             },
             data: BacktestDataSourceSpec {
                 format: BacktestDataFormat::QuoteCsv,

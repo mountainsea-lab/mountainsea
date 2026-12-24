@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use crate::{
     EMA_CROSS_STRATEGY_KEY, EMA_CROSS_STRATEGY_VERSION, NATIVE_BAR_EMA_KEY, NATIVE_BAR_EMA_VERSION,
-    NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION, SMOKE_STRATEGY_KEY, SMOKE_STRATEGY_VERSION,
+    NATIVE_EWO_LAMBO_KEY, NATIVE_EWO_LAMBO_VERSION, NATIVE_POLYMARKET_QUOTE_MM_KEY,
+    NATIVE_POLYMARKET_QUOTE_MM_VERSION, SMOKE_STRATEGY_KEY, SMOKE_STRATEGY_VERSION,
 };
 
 pub const STRATEGY_METADATA_SCHEMA_VERSION_V1: u32 = 1;
@@ -347,7 +348,7 @@ fn smoke_exec_tester_metadata() -> StrategyMetadataV1 {
         category: "diagnostics".into(),
         parameter_schema_version: 1,
         supported_profiles: vec!["paper".into(), "live".into()],
-        supported_venues: vec!["binance:usd_m".into()],
+        supported_venues: vec!["binance:usd_m".into(), "polymarket:prediction".into()],
         multi_instrument: false,
         timeframes: StrategyTimeframesMetadata {
             base: None,
@@ -375,6 +376,81 @@ fn smoke_exec_tester_metadata() -> StrategyMetadataV1 {
     }
 }
 
+fn native_polymarket_quote_mm_metadata() -> StrategyMetadataV1 {
+    StrategyMetadataV1 {
+        key: NATIVE_POLYMARKET_QUOTE_MM_KEY.into(),
+        version: NATIVE_POLYMARKET_QUOTE_MM_VERSION.into(),
+        display_name: "Polymarket Probability Band Quote Strategy".into(),
+        description: "Polymarket Cash/pUSD binary-outcome quote & L2 orderbook strategy with probability entry band, spread filter, take-profit/stop-loss, near-expiry auto-flatten, and optional rolling Up/Down dynamic discovery.".into(),
+        category: "prediction_market".into(),
+        parameter_schema_version: 1,
+        supported_profiles: vec!["backtest".into(), "paper".into(), "live".into()],
+        supported_venues: vec!["polymarket:prediction".into()],
+        multi_instrument: true,
+        timeframes: StrategyTimeframesMetadata {
+            base: None,
+            higher: Vec::new(),
+            internal_aggregation: false,
+        },
+        chart_hints: StrategyChartHints {
+            default_timeframe: "tick".into(),
+            overlay_indicators: Vec::new(),
+            oscillator_indicators: Vec::new(),
+        },
+        presets: vec![StrategyPresetMetadata {
+            id: "probability_band".into(),
+            preset_value: None,
+            display_name: "Probability Band (0.25-0.45 -> TP 0.60 / SL 0.15)".into(),
+            description: "Buys 10 binary shares within 0.25..=0.45 ask probability when spread <= 0.05, exits on TP 0.60 or SL 0.15, and flattens 5 minutes before contract expiration.".into(),
+            default_instruments: vec![
+                "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET".into(),
+            ],
+            default_parameters: json!({
+                "entry_min_probability": "0.25",
+                "entry_max_probability": "0.45",
+                "take_profit_probability": "0.60",
+                "stop_loss_probability": "0.15",
+                "max_spread": "0.05",
+                "order_shares": "10",
+                "min_order_shares": "5",
+                "max_position_shares": "20",
+                "entry_order_type": "limit_gtc",
+                "use_quote_quantity_market_buy": false,
+                "expiry_guard_secs": 300,
+                "allow_dynamic_instruments": false,
+                "close_on_stop": true
+            }),
+        }],
+        parameters_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "entry_min_probability",
+                "entry_max_probability",
+                "take_profit_probability",
+                "stop_loss_probability",
+                "order_shares",
+                "max_position_shares"
+            ],
+            "properties": {
+                "entry_min_probability": { "type": "string", "default": "0.25" },
+                "entry_max_probability": { "type": "string", "default": "0.45" },
+                "take_profit_probability": { "type": "string", "default": "0.60" },
+                "stop_loss_probability": { "type": "string", "default": "0.15" },
+                "max_spread": { "type": "string", "default": "0.05" },
+                "order_shares": { "type": "string", "default": "10" },
+                "min_order_shares": { "type": "string", "default": "5" },
+                "max_position_shares": { "type": "string", "default": "20" },
+                "entry_order_type": { "type": "string", "enum": ["limit_gtc", "limit_ioc", "market_ioc"], "default": "limit_gtc" },
+                "use_quote_quantity_market_buy": { "type": "boolean", "default": false },
+                "expiry_guard_secs": { "type": "integer", "minimum": 0, "default": 300 },
+                "allow_dynamic_instruments": { "type": "boolean", "default": false },
+                "close_on_stop": { "type": "boolean", "default": true }
+            }
+        }),
+    }
+}
+
 /// Returns metadata descriptors for all statically registered strategies in MountainSea,
 /// plus any external strategies registered via [`crate::install_external_provider`].
 #[must_use]
@@ -382,6 +458,7 @@ pub fn registered_strategy_catalog() -> Vec<StrategyMetadataV1> {
     let mut catalog = vec![
         native_ewo_lambo_metadata(),
         native_bar_ema_metadata(),
+        native_polymarket_quote_mm_metadata(),
         ema_cross_metadata(),
         smoke_exec_tester_metadata(),
     ];
@@ -410,7 +487,7 @@ mod tests {
     #[test]
     fn every_catalog_preset_passes_actual_strategy_parameter_validation() {
         let catalog = registered_strategy_catalog();
-        assert_eq!(catalog.len(), 4);
+        assert_eq!(catalog.len(), 5);
 
         for entry in &catalog {
             assert!(

@@ -197,7 +197,16 @@ pub fn build_paper_clients_with_transport(
             })?;
         }
         let total_instruments: usize = spec.data_clients.iter().map(|c| c.instruments.len()).sum();
-        if total_instruments == 0 {
+        let allows_dynamic_pm_discovery = spec.trading_profile == TradingProfile::Paper
+            && spec.execution.mode == ExecutionMode::Sandbox
+            && mountainsea_strategy::is_native_strategy(&spec.strategy.key, &spec.strategy.version)
+            && spec.data_clients.iter().any(|c| {
+                c.venue == Venue::Polymarket
+                    && c.polymarket_discovery
+                        .as_ref()
+                        .is_some_and(|d| !d.is_empty())
+            });
+        if total_instruments == 0 && !allows_dynamic_pm_discovery {
             return Err(BuilderError::Unsupported {
                 path: "clients.data.instruments",
                 value: "Paper strategies require at least one instrument",
@@ -620,7 +629,14 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
                     })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        if instruments.is_empty() {
+        let allows_dynamic_pm_discovery = spec.trading_profile == TradingProfile::Paper
+            && spec.execution.mode == ExecutionMode::Sandbox
+            && data_client.venue == Venue::Polymarket
+            && data_client
+                .polymarket_discovery
+                .as_ref()
+                .is_some_and(|d| !d.is_empty());
+        if instruments.is_empty() && !allows_dynamic_pm_discovery {
             return Err(anyhow::anyhow!(
                 "native Paper strategy requires at least one instrument"
             ));

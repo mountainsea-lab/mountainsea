@@ -36,7 +36,8 @@ pub use backtest::{
     BacktestEngineError, BacktestExecutionOutput, build_backtest_instrument, load_bars_csv,
     load_quote_ticks_csv, parse_bars_csv, parse_quote_ticks_csv, run_backtest_from_spec,
     run_backtest_with_bar_and_funding_snapshots, run_backtest_with_bar_snapshots,
-    run_backtest_with_bars, run_backtest_with_multi_instrument_bars, run_backtest_with_quotes,
+    run_backtest_with_bars, run_backtest_with_multi_instrument_bars,
+    run_backtest_with_order_book_deltas, run_backtest_with_quotes,
 };
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient, DataProxyUrl,

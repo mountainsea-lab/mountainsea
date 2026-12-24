@@ -439,14 +439,17 @@ pub fn run_backtest_from_parquet_catalog(
                     .maybe_end_time(end)
                     .build()
             }
-            CatalogDataFamily::OrderBookDelta => BacktestDataConfig::builder()
-                .data_type(NautilusDataType::OrderBookDelta)
-                .catalog(catalog_cfg)
-                .instrument_ids(instruments.clone())
-                .batch_deltas(true)
-                .maybe_start_time(start)
-                .maybe_end_time(end)
-                .build(),
+            CatalogDataFamily::OrderBookDelta => {
+                subscriptions.push(DataSubscription::BookDeltas);
+                BacktestDataConfig::builder()
+                    .data_type(NautilusDataType::OrderBookDelta)
+                    .catalog(catalog_cfg)
+                    .instrument_ids(instruments.clone())
+                    .batch_deltas(true)
+                    .maybe_start_time(start)
+                    .maybe_end_time(end)
+                    .build()
+            }
             CatalogDataFamily::MarkPrice => BacktestDataConfig::builder()
                 .data_type(NautilusDataType::MarkPriceUpdate)
                 .catalog(catalog_cfg)
@@ -597,6 +600,7 @@ fn build_node_venue_config(
         ))
     });
 
+    let is_polymarket = spec.venue.venue == DomainVenue::Polymarket;
     BacktestVenueConfig::builder()
         .name(venue_name)
         .oms_type(oms_type)
@@ -608,6 +612,10 @@ fn build_node_venue_config(
         )])
         .base_currency(currency)
         .default_leverage(default_leverage)
+        .use_reduce_only(!is_polymarket)
+        .bar_execution(!is_polymarket)
+        .support_contingent_orders(!is_polymarket)
+        .allow_cash_borrowing(false)
         .maybe_fill_model(fill_model)
         .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::new(
             maker_rate, taker_rate,
@@ -907,6 +915,9 @@ mod tests {
             size_increment: "0.001".into(),
             margin_init: "0.05".into(),
             margin_maint: "0.025".into(),
+            outcome: None,
+            activation_ns: None,
+            expiration_ns: None,
         }
     }
 
@@ -923,6 +934,9 @@ mod tests {
             size_increment: "0.001".into(),
             margin_init: "0.05".into(),
             margin_maint: "0.025".into(),
+            outcome: None,
+            activation_ns: None,
+            expiration_ns: None,
         }
     }
 
@@ -1423,5 +1437,172 @@ mod tests {
                 .any(|f| f.instrument_id == "ETHUSDT-PERP.BINANCE")
         );
         assert!(out.canonical_result_digest.starts_with("blake3:"));
+    }
+
+    #[test]
+    fn polymarket_parquet_catalog_l2_mbp_binary_option_backtest() {
+        use mountainsea_core::{
+            BacktestAccountType, BacktestBookType, BacktestDataSourceSpec, BacktestOmsType,
+            BacktestVenueSpec, Product,
+        };
+        use nautilus_model::{
+            data::{OrderBookDelta, order::BookOrder},
+            enums::{BookAction, OrderSide as NautilusOrderSide, RecordFlag},
+        };
+
+        const SAMPLE_PM_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+        let dir = tempfile::tempdir().unwrap();
+        let catalog_dir = dir.path().join("polymarket-l2-catalog");
+        fs::create_dir_all(&catalog_dir).unwrap();
+
+        let base_ts: u64 = 1_735_689_600_000_000_000;
+        let step_ns: u64 = 60_000_000_000;
+        let expiration_ns = base_ts + 60 * step_ns;
+
+        let pm_inst_spec = BacktestInstrumentSpec {
+            id: mountainsea_core::InstrumentId(SAMPLE_PM_ID.into()),
+            raw_symbol:
+                "16040015440196279900485035793550429453516625694844857319147506590755961451627"
+                    .into(),
+            base_currency: "pUSD".into(),
+            quote_currency: "pUSD".into(),
+            settlement_currency: "pUSD".into(),
+            price_precision: 4,
+            size_precision: 6,
+            price_increment: "0.0010".into(),
+            size_increment: "0.000001".into(),
+            margin_init: "0".into(),
+            margin_maint: "0".into(),
+            outcome: Some("Yes".into()),
+            activation_ns: Some(base_ts),
+            expiration_ns: Some(expiration_ns),
+        };
+        let pm_inst = build_backtest_instrument(&pm_inst_spec).unwrap();
+        let id = InstrumentId::from(SAMPLE_PM_ID);
+
+        let catalog = ParquetDataCatalog::builder()
+            .uri(&catalog_dir)
+            .build()
+            .unwrap();
+        catalog.write_instruments(vec![pm_inst]).unwrap();
+
+        let mut deltas = Vec::new();
+        for (idx, (bid, ask)) in [
+            ("0.3800", "0.4000"),
+            ("0.4800", "0.5000"),
+            ("0.6300", "0.6500"),
+            ("0.5500", "0.5700"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ts = UnixNanos::from(base_ts + ((idx as u64) + 1) * step_ns);
+            let seq = (idx as u64) * 10 + 1;
+            deltas.push(OrderBookDelta::clear(id, seq, ts, ts));
+            deltas.push(OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(
+                    NautilusOrderSide::Buy,
+                    Price::from(*bid),
+                    Quantity::from("100.000000"),
+                    1,
+                ),
+                0,
+                seq + 1,
+                ts,
+                ts,
+            ));
+            deltas.push(OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(
+                    NautilusOrderSide::Sell,
+                    Price::from(*ask),
+                    Quantity::from("100.000000"),
+                    2,
+                ),
+                RecordFlag::F_LAST as u8,
+                seq + 2,
+                ts,
+                ts,
+            ));
+        }
+        catalog.write_to_parquet(&deltas, None, None, None).unwrap();
+
+        let manifest =
+            inspect_parquet_catalog("file://./polymarket-l2-catalog", dir.path(), None).unwrap();
+        assert_eq!(manifest.instruments, vec![SAMPLE_PM_ID.to_owned()]);
+        assert!(
+            manifest
+                .data_families
+                .iter()
+                .any(|f| f.contains("order_book_delta")),
+            "expected order_book_delta family in {:?}",
+            manifest.data_families
+        );
+
+        let spec = BacktestRunSpec {
+            schema_version: 1,
+            run_id: RunId("pm-parquet-l2-mbp".into()),
+            kind: RunKind::Backtest,
+            trading_profile: TradingProfile::Backtest,
+            strategy: StrategyRef {
+                key: mountainsea_strategy::NATIVE_POLYMARKET_QUOTE_MM_KEY.into(),
+                version: mountainsea_strategy::NATIVE_POLYMARKET_QUOTE_MM_VERSION.into(),
+            },
+            strategy_parameters: json!({
+                "entry_min_probability": "0.25",
+                "entry_max_probability": "0.45",
+                "take_profit_probability": "0.60",
+                "stop_loss_probability": "0.15",
+                "max_spread": "0.05",
+                "order_shares": "10",
+                "max_position_shares": "10",
+                "expiry_guard_secs": 300
+            }),
+            venue: BacktestVenueSpec {
+                venue: DomainVenue::Polymarket,
+                product: Product::Prediction,
+                oms_type: BacktestOmsType::Netting,
+                account_type: BacktestAccountType::Cash,
+                book_type: BacktestBookType::L2Mbp,
+                starting_balance: "1000.00".into(),
+                base_currency: "pUSD".into(),
+                maker_fee_bps: "0".into(),
+                taker_fee_bps: "0".into(),
+                slippage_bps: None,
+                latency_ms: None,
+                default_leverage: None,
+            },
+            instrument: pm_inst_spec,
+            data: BacktestDataSourceSpec {
+                format: BacktestDataFormat::ParquetCatalog,
+                path: "file://./polymarket-l2-catalog".into(),
+                bar_interval: None,
+                data_types: vec![CatalogDataFamily::OrderBookDelta],
+                chunk_size: None,
+                extra_instruments: Vec::new(),
+            },
+            start_ts_ns: None,
+            end_ts_ns: None,
+            risk_profile: "backtest-default".into(),
+            risk_limits: None,
+        };
+
+        let first = run_backtest_from_parquet_catalog(&spec, dir.path()).unwrap();
+        let second = run_backtest_from_parquet_catalog(&spec, dir.path()).unwrap();
+        assert_eq!(
+            first.filled_sides,
+            vec![
+                mountainsea_strategy::OrderSide::Buy,
+                mountainsea_strategy::OrderSide::Sell,
+            ]
+        );
+        assert_eq!(first.fills, second.fills);
+        assert_eq!(
+            first.canonical_result_digest,
+            second.canonical_result_digest
+        );
     }
 }

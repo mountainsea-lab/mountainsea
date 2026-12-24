@@ -1,0 +1,62 @@
+# Offline deterministic Polymarket Prediction Market (`BinaryOption` + Cash `pUSD`) backtest example.
+#
+# Run locally with zero network and zero credentials:
+#   cargo run -p mountainsea-cli --features backtest-engine -- validate-backtest examples/polymarket-backtest-quote-mm.toml
+#   cargo run -p mountainsea-worker --features backtest-engine --bin mountainsea-backtest-worker -- run-backtest examples/polymarket-backtest-quote-mm.toml --html
+
+schema_version = 1
+run_id = "example-polymarket-backtest-quote-mm"
+trading_profile = "backtest"
+
+[strategy]
+key = "native.polymarket-quote-mm"
+version = "1.0.0"
+
+[strategy.parameters]
+entry_min_probability = "0.25"
+entry_max_probability = "0.45"
+take_profit_probability = "0.60"
+stop_loss_probability = "0.15"
+max_spread = "0.05"
+order_shares = "10"
+min_order_shares = "5"
+max_position_shares = "10"
+entry_order_type = "limit_gtc"
+use_quote_quantity_market_buy = false
+expiry_guard_secs = 300
+allow_dynamic_instruments = false
+close_on_stop = true
+
+[venue]
+venue = "polymarket"
+product = "prediction"
+oms_type = "netting"
+account_type = "cash"
+book_type = "l1_mbp"
+starting_balance = "1000.00"
+base_currency = "pUSD"
+maker_fee_bps = "0"
+taker_fee_bps = "0"
+
+[instrument]
+id = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"
+raw_symbol = "16040015440196279900485035793550429453516625694844857319147506590755961451627"
+base_currency = "pUSD"
+quote_currency = "pUSD"
+settlement_currency = "pUSD"
+price_precision = 4
+size_precision = 6
+price_increment = "0.0010"
+size_increment = "0.000001"
+margin_init = "0"
+margin_maint = "0"
+outcome = "Yes"
+activation_ns = 1735689600000000000
+expiration_ns = 1735690800000000000
+
+[data]
+format = "quote_csv"
+path = "data/polymarket-sample-quotes.csv"
+
+[risk]
+profile = "backtest-default"
