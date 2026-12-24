@@ -25,10 +25,10 @@ use serde_json::{Value, json};
 use crate::{
     API_SCHEMA_VERSION_V1, ApiSubmitRunRequestV1, ApproveLiveRunCommand, AuditLog, AuditQuery,
     ClaimedLiveCommand, ClaimedPaperCommand, ClaimedVenueCommand, Clock, ControlError,
-    LocalRunControl, PaperOutcomeProjection, PaperTelemetryProjection, RunStore, RuntimeCommandAck,
-    RuntimeControlAction, RuntimeControlCommand, StopRunCommand, SubmitBacktestCommand,
-    TelemetryQuery, WORKER_PROTOCOL_VERSION_V1, WorkerHeartbeatCommand, WorkerStateProjection,
-    WorkerStopPolicyV1,
+    LocalRunControl, PaperOutcomeProjection, PaperTelemetryProjection, RotatingFileLog, RunStore,
+    RuntimeCommandAck, RuntimeControlAction, RuntimeControlCommand, StopRunCommand,
+    SubmitBacktestCommand, TelemetryQuery, WORKER_PROTOCOL_VERSION_V1, WorkerHeartbeatCommand,
+    WorkerStateProjection, WorkerStopPolicyV1,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -195,6 +195,9 @@ pub struct ControlHttpConfig {
     pub read_only_token: Option<String>,
     /// Optional storage backend label reported by `GET /v1/capabilities` (e.g. `"json"` or `"sqlite"`).
     pub storage_backend: Option<String>,
+    /// Optional size-rotating file log sink for server lifecycle, mutations, and HTTP errors.
+    /// Authorization headers and bearer tokens are never written to this sink.
+    pub log_sink: Option<RotatingFileLog>,
 }
 
 impl std::fmt::Debug for ControlHttpConfig {
@@ -209,6 +212,7 @@ impl std::fmt::Debug for ControlHttpConfig {
                 &self.read_only_token.as_ref().map(|_| "<redacted>"),
             )
             .field("storage_backend", &self.storage_backend)
+            .field("log_sink", &self.log_sink.as_ref().map(|l| l.path()))
             .finish()
     }
 }
@@ -403,12 +407,68 @@ fn handle_connection<S: RunStore, A: AuditLog, C: Clock>(
     let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
-    let response = match read_http_request(&mut stream) {
-        Ok(request) => route_request(&request, control, config),
-        Err(response) => response,
+    let (method, path, response) = match read_http_request(&mut stream) {
+        Ok(request) => {
+            let method = request.method.clone();
+            let path = request.path.clone();
+            let response = route_request(&request, control, config);
+            (Some(method), Some(path), response)
+        }
+        Err(response) => (None, None, response),
     };
 
+    if let Some(ref sink) = config.log_sink {
+        log_http_exchange(
+            sink,
+            method.as_deref(),
+            path.as_deref(),
+            response.status,
+            response.reason,
+        );
+    }
+
     let _ = write_http_response(&mut stream, &response);
+}
+
+fn log_http_exchange(
+    sink: &RotatingFileLog,
+    method: Option<&str>,
+    path: Option<&str>,
+    status: u16,
+    reason: &str,
+) {
+    let method = method.unwrap_or("INVALID");
+    let path = path.unwrap_or("<malformed>");
+    if status >= 500 {
+        sink.write_line(
+            "ERROR",
+            "control-api",
+            &format!("http {method} {path} -> {status} {reason}"),
+        );
+        return;
+    }
+    if status >= 400 {
+        sink.write_line(
+            "WARN",
+            "control-api",
+            &format!("http {method} {path} -> {status} {reason}"),
+        );
+        return;
+    }
+    // Skip high-frequency 2xx polls (healthz, GET reads, worker heartbeats/telemetry/claims).
+    if method == "GET"
+        || path == "/healthz"
+        || path.ends_with("/heartbeat")
+        || path.ends_with("/telemetry")
+        || path.contains("/claim")
+    {
+        return;
+    }
+    sink.write_line(
+        "INFO",
+        "control-api",
+        &format!("http {method} {path} -> {status} {reason}"),
+    );
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpResponse> {

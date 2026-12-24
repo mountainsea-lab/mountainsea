@@ -12,6 +12,7 @@ target/
 /ops/local/
 /data/
 /logs/
+deploy/docker/logs/
 *.pem
 *.key
 

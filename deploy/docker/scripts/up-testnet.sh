@@ -84,6 +84,21 @@ RUN_ID="${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s2}"
 INSTRUMENTS_OVERRIDE="${MOUNTAINSEA_INSTRUMENTS:-}"
 SHORT_ENABLED="${MOUNTAINSEA_SHORT_ENABLED:-true}"
 BUILD_CTX="${MOUNTAINSEA_BUILD_CONTEXT:-../../..}"
+RAW_HOST_LOG_DIR="${MOUNTAINSEA_HOST_LOG_DIR:-./logs}"
+case "$RAW_HOST_LOG_DIR" in
+    /*) HOST_LOG_DIR="$RAW_HOST_LOG_DIR" ;;
+    *)  HOST_LOG_DIR="${DOCKER_DIR}/${RAW_HOST_LOG_DIR#./}" ;;
+esac
+
+# Prepare host-mounted persistent log directories with non-root container UID ownership.
+mkdir -p "${HOST_LOG_DIR}/control-api" "${HOST_LOG_DIR}/trading-worker"
+if [ "$(id -u)" -eq 0 ]; then
+    chown -R 10001:10001 "${HOST_LOG_DIR}/control-api"
+    chown -R 10002:10002 "${HOST_LOG_DIR}/trading-worker"
+    chmod 0750 "${HOST_LOG_DIR}/control-api" "${HOST_LOG_DIR}/trading-worker"
+else
+    chmod 0777 "${HOST_LOG_DIR}/control-api" "${HOST_LOG_DIR}/trading-worker" 2>/dev/null || true
+fi
 
 # Verify sibling nautilus_trader exists in build context when building from source.
 if [ "$DO_BUILD" = "true" ]; then
@@ -108,6 +123,8 @@ if [ "$DIRECT_MODE" = "true" ]; then
     MOUNTAINSEA_STRATEGY_PRESET="$PRESET" compose --profile direct up -d --force-recreate trading-worker-direct
     echo "Started trading-worker-direct. Inspect logs with:"
     echo "  ${SCRIPT_DIR}/ctl.sh logs trading-worker-direct"
+    echo "  ${SCRIPT_DIR}/ctl.sh tail worker"
+    echo "  Log dir: ${HOST_LOG_DIR}/trading-worker"
     exit 0
 fi
 
@@ -157,6 +174,7 @@ echo ""
 echo "MountainSea Testnet/Demo stack is up:"
 echo "  Run ID   : ${RUN_ID} (generation=${GENERATION}, env=${SIM_ENV}, preset=${PRESET})"
 echo "  Logs     : ${SCRIPT_DIR}/ctl.sh logs"
+echo "  Log files: ${HOST_LOG_DIR}/{trading-worker,control-api} (${SCRIPT_DIR}/ctl.sh tail)"
 echo "  Status   : ${SCRIPT_DIR}/ctl.sh status"
 echo "  Telemetry: ${SCRIPT_DIR}/ctl.sh telemetry"
 echo "  Stop     : ${SCRIPT_DIR}/ctl.sh stop ${GENERATION}"

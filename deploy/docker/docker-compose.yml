@@ -31,10 +31,19 @@ services:
       MOUNTAINSEA_CONTROL_API_TOKEN: ${MOUNTAINSEA_CONTROL_API_TOKEN:?Set MOUNTAINSEA_CONTROL_API_TOKEN in .env}
       MOUNTAINSEA_CONTROL_READ_TOKEN: ${MOUNTAINSEA_CONTROL_READ_TOKEN:-}
       RUST_LOG: ${RUST_LOG:-info}
+      MOUNTAINSEA_LOG_DIR: /var/log/mountainsea
+      MOUNTAINSEA_LOG_MAX_SIZE_MB: ${MOUNTAINSEA_LOG_MAX_SIZE_MB:-50}
+      MOUNTAINSEA_LOG_MAX_BACKUPS: ${MOUNTAINSEA_LOG_MAX_BACKUPS:-10}
     ports:
       - "127.0.0.1:${MOUNTAINSEA_CONTROL_API_PORT:-8080}:8080"
     volumes:
       - mountainsea_control_data:/var/lib/mountainsea/control
+      - ${MOUNTAINSEA_HOST_LOG_DIR:-./logs}/control-api:/var/log/mountainsea
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     cap_drop:
       - ALL
     read_only: true
@@ -76,6 +85,12 @@ services:
       MOUNTAINSEA_WORKER_MODE: control-run
       MOUNTAINSEA_LIVE_EXECUTION_ARMED: "false"
       RUST_LOG: ${RUST_LOG:-info}
+      MOUNTAINSEA_LOG_DIR: /var/log/mountainsea
+      MOUNTAINSEA_LOG_LEVEL: ${MOUNTAINSEA_LOG_LEVEL:-}
+      MOUNTAINSEA_LOG_FILE_LEVEL: ${MOUNTAINSEA_LOG_FILE_LEVEL:-info}
+      MOUNTAINSEA_LOG_FORMAT: ${MOUNTAINSEA_LOG_FORMAT:-plain}
+      MOUNTAINSEA_LOG_MAX_SIZE_MB: ${MOUNTAINSEA_LOG_MAX_SIZE_MB:-50}
+      MOUNTAINSEA_LOG_MAX_BACKUPS: ${MOUNTAINSEA_LOG_MAX_BACKUPS:-10}
       MOUNTAINSEA_CONTROL_API_URL: http://control-api:8080
       MOUNTAINSEA_CONTROL_API_TOKEN: ${MOUNTAINSEA_CONTROL_API_TOKEN:?Set MOUNTAINSEA_CONTROL_API_TOKEN in .env}
       MOUNTAINSEA_RUN_ID: ${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s2}
@@ -89,6 +104,13 @@ services:
       BINANCE_SIM_CREDENTIAL_REF: ${BINANCE_SIM_CREDENTIAL_REF:-}
       BINANCE_SIM_API_KEY: ${BINANCE_SIM_API_KEY:?Set BINANCE_SIM_API_KEY in .env}
       BINANCE_SIM_API_SECRET: ${BINANCE_SIM_API_SECRET:?Set BINANCE_SIM_API_SECRET in .env}
+    volumes:
+      - ${MOUNTAINSEA_HOST_LOG_DIR:-./logs}/trading-worker:/var/log/mountainsea
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     cap_drop:
       - ALL
     read_only: true
@@ -124,6 +146,12 @@ services:
       MOUNTAINSEA_WORKER_MODE: venue-paper-run
       MOUNTAINSEA_LIVE_EXECUTION_ARMED: "false"
       RUST_LOG: ${RUST_LOG:-info}
+      MOUNTAINSEA_LOG_DIR: /var/log/mountainsea
+      MOUNTAINSEA_LOG_LEVEL: ${MOUNTAINSEA_LOG_LEVEL:-}
+      MOUNTAINSEA_LOG_FILE_LEVEL: ${MOUNTAINSEA_LOG_FILE_LEVEL:-info}
+      MOUNTAINSEA_LOG_FORMAT: ${MOUNTAINSEA_LOG_FORMAT:-plain}
+      MOUNTAINSEA_LOG_MAX_SIZE_MB: ${MOUNTAINSEA_LOG_MAX_SIZE_MB:-50}
+      MOUNTAINSEA_LOG_MAX_BACKUPS: ${MOUNTAINSEA_LOG_MAX_BACKUPS:-10}
       MOUNTAINSEA_STRATEGY_PRESET: ${MOUNTAINSEA_STRATEGY_PRESET:-s2}
       MOUNTAINSEA_RUN_ID: ${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s2}
       MOUNTAINSEA_INSTRUMENTS: ${MOUNTAINSEA_INSTRUMENTS:-}
@@ -134,6 +162,13 @@ services:
       BINANCE_SIM_CREDENTIAL_REF: ${BINANCE_SIM_CREDENTIAL_REF:-}
       BINANCE_SIM_API_KEY: ${BINANCE_SIM_API_KEY:?Set BINANCE_SIM_API_KEY in .env}
       BINANCE_SIM_API_SECRET: ${BINANCE_SIM_API_SECRET:?Set BINANCE_SIM_API_SECRET in .env}
+    volumes:
+      - ${MOUNTAINSEA_HOST_LOG_DIR:-./logs}/trading-worker:/var/log/mountainsea
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     cap_drop:
       - ALL
     read_only: true

@@ -396,10 +396,16 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     const VENUE_TIMEOUT_RECONCILIATION_SECS: u64 = 30;
 
     let is_venue_exec = matches!(build.execution_client, BuiltExecutionClientKind::Venue(_));
+    let logging_options = crate::logging::RuntimeLoggingOptions::from_env();
+    let logger_config = logging_options.build_nautilus_logger_config(&build.spec.run_id.0);
+    if let Some(summary) = logging_options.file_logging_summary(&build.spec.run_id.0) {
+        eprintln!("mountainsea trading worker file logging enabled: {summary}");
+    }
     let mut builder = nautilus_live::node::LiveNode::builder(
         TraderId::from("MOUNTAINSEA-001"),
         Environment::Live,
     )?
+    .with_logging(logger_config)
     .with_delay_post_stop_secs(if is_venue_exec {
         VENUE_DELAY_POST_STOP_SECS
     } else {

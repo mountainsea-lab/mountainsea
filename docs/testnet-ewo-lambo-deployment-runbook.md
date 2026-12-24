@@ -308,16 +308,20 @@ $CLI control stop "$RUN_ID" --generation 1 --idempotency-key stop-1 --policy gra
 ./scripts/ctl.sh orders 50     # 持久化订单事件
 ./scripts/ctl.sh fills 50      # 实际成交明细
 ./scripts/ctl.sh audit 50      # 控制面审计日志
-./scripts/ctl.sh logs          # 实时跟踪 Worker 日志
+./scripts/ctl.sh log-files     # 列出落盘的轮转日志文件（deploy/docker/logs/）
+./scripts/ctl.sh tail worker   # 直接跟踪最新 Worker 持久化日志文件
+./scripts/ctl.sh logs          # 实时跟踪 Docker stdout 日志
 
-# 仅筛选开仓 / DCA / 平仓与成交日志
-docker logs mountainsea-trading-worker-testnet 2>&1 \
-  | grep -iE "native\.ewo-lambo|entering|adding|exiting|OrderFilled|PositionOpened|PositionClosed"
+# 筛选策略每小时指标心跳、开平仓、成交与拒单告警日志（直接查落盘文件）
+grep -iE "native\.ewo-lambo|heartbeat|live-ready|entering|adding|exiting|FILLED|CLOSED|DENIED|REJECTED|skipped" \
+  logs/trading-worker/*.log | tail -n 50
 
-# 核对启动对账、历史 K 线预热与告警/错误
-docker logs mountainsea-trading-worker-testnet 2>&1 \
-  | grep -iE "request|bar|reconcil|warn|error" | head -n 50
+# 核对启动高精度模式、4h/5m 历史预热与对账结果
+grep -E "precision:|historical warmup|Reconciliation complete|reached Ready" \
+  logs/trading-worker/*.log | tail -n 30
 ```
+
+> **直接裸机 / `systemd` 运行开启日志落盘**：只需在环境变量中设置 `MOUNTAINSEA_LOG_DIR=/var/log/mountainsea`（可选 `MOUNTAINSEA_LOG_LEVEL=info`、`MOUNTAINSEA_LOG_FILE_LEVEL=info`、`MOUNTAINSEA_LOG_MAX_SIZE_MB=50`、`MOUNTAINSEA_LOG_MAX_BACKUPS=10`），`mountainsea-trading-worker`（通过 Nautilus 原生异步轮转日志）与 `mountainsea-control-api`（`control-api.log`）均会自动按体积轮转写入日志文件。
 
 ---
 

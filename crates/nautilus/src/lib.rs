@@ -11,6 +11,8 @@ mod catalog;
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]
 pub mod external;
 #[cfg(feature = "paper-live-node")]
+mod logging;
+#[cfg(feature = "paper-live-node")]
 mod node;
 #[cfg(feature = "paper-live-node")]
 mod observed_client;
@@ -53,6 +55,8 @@ pub use catalog::{
 pub use external::{
     ExternalNativeStrategyProvider, NativeRegistrarHost, install_external_native_provider,
 };
+#[cfg(feature = "paper-live-node")]
+pub use logging::RuntimeLoggingOptions;
 #[cfg(feature = "paper-live-node")]
 pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
 #[cfg(feature = "paper-live-node")]

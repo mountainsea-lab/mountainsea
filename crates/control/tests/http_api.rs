@@ -505,6 +505,7 @@ fn http_api_exposes_capabilities_strategy_metadata_and_enforces_read_only_token(
             bearer_token: Some(op_token.into()),
             read_only_token: Some(ro_token.into()),
             storage_backend: Some("json".into()),
+            ..ControlHttpConfig::default()
         },
     )
     .unwrap();

@@ -162,24 +162,35 @@ docker ps --filter "name=mountainsea-"
 docker stats --no-stream mountainsea-control-api mountainsea-trading-worker-testnet
 ```
 
-### 4.2 策略信号、开平仓、历史预热与异常日志筛选
+### 4.2 策略心跳、信号、持久化日志文件与异常筛选
+
+两个容器默认已将系统日志持久化到宿主机 `deploy/docker/logs/`（可通过 `.env` 中 `MOUNTAINSEA_HOST_LOG_DIR` 修改目录，已自动 `.gitignore`，并内置按体积轮转防占满磁盘）：
+- **交易 Worker 日志**（Nautilus 原生异步轮转，默认单文件 `50 MB × 10` 备份）：`logs/trading-worker/trading-worker-<run_id>_*.log`
+- **控制面日志**（记录启动、状态变更、任务提交、运行期控制与 4xx/5xx 报错，自动跳过高频 `/healthz` 与心跳噪声）：`logs/control-api/control-api.log`
 
 ```bash
-# 跟踪交易 Worker 实时日志（或传 control-api 查看控制面日志）
+# 查看所有已落盘的系统日志文件及大小
+./scripts/ctl.sh log-files
+
+# 直接跟踪宿主机上最新的持久化日志文件（不依赖 docker logs）
+./scripts/ctl.sh tail worker
+./scripts/ctl.sh tail control
+
+# 或继续查看 Docker stdout 实时日志
 ./scripts/ctl.sh logs
 ./scripts/ctl.sh logs control-api
 
-# 仅筛选策略开仓 / DCA 加仓 / 平仓信号与成交日志
-docker logs mountainsea-trading-worker-testnet 2>&1 \
-  | grep -iE "native\.ewo-lambo|entering|adding|exiting|OrderFilled|PositionOpened|PositionClosed"
+# 筛选策略每小时指标心跳、开仓 / DCA 加仓 / 平仓、成交与告警日志（直接查落盘文件）
+grep -iE "native\.ewo-lambo|heartbeat|live-ready|entering|adding|exiting|FILLED|CLOSED|DENIED|REJECTED|skipped" \
+  logs/trading-worker/*.log | tail -n 50
 
-# 启动后核对对账、历史 K 线预热（request_bars）与全部告警/错误
-docker logs mountainsea-trading-worker-testnet 2>&1 \
-  | grep -iE "request|bar|reconcil|warn|error" | head -n 50
+# 启动后核对高精度模式、4h/5m 历史预热与对账结果
+grep -E "precision:|historical warmup|Reconciliation complete|reached Ready" \
+  logs/trading-worker/*.log | tail -n 30
 
 # 仅检查最近是否存在 WARN / ERROR / 风控拦截
-docker logs --tail 500 mountainsea-trading-worker-testnet 2>&1 \
-  | grep -iE "WARN|ERROR|platform_risk|denied|rejected"
+grep -iE "WARN|ERROR|platform_risk|denied|rejected" \
+  logs/trading-worker/*.log | tail -n 50
 ```
 
 ### 4.3 订单、成交明细与审计轨迹查询

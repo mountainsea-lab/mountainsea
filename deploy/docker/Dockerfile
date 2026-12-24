@@ -85,7 +85,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 mountainsea \
     && useradd --system --uid 10001 --gid mountainsea --home-dir /var/lib/mountainsea --shell /usr/sbin/nologin mountainsea \
-    && install -d -o mountainsea -g mountainsea -m 0750 /var/lib/mountainsea/control /opt/mountainsea/bin /opt/mountainsea/examples /opt/mountainsea/scripts
+    && install -d -o mountainsea -g mountainsea -m 0750 /var/lib/mountainsea/control /var/log/mountainsea /opt/mountainsea/bin /opt/mountainsea/examples /opt/mountainsea/scripts
 
 COPY --from=builder /out/bin/mountainsea-control-api /opt/mountainsea/bin/mountainsea-control-api
 COPY --from=builder /out/bin/mountainsea-cli /opt/mountainsea/bin/mountainsea-cli
@@ -122,7 +122,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10002 mountainsea-testnet \
     && useradd --system --uid 10002 --gid mountainsea-testnet --home-dir /var/lib/mountainsea-testnet --shell /usr/sbin/nologin mountainsea-testnet \
-    && install -d -o mountainsea-testnet -g mountainsea-testnet -m 0750 /var/lib/mountainsea-testnet /opt/mountainsea-testnet/bin /opt/mountainsea-testnet/examples /opt/mountainsea-testnet/scripts
+    && install -d -o mountainsea-testnet -g mountainsea-testnet -m 0750 /var/lib/mountainsea-testnet /var/log/mountainsea /opt/mountainsea-testnet/bin /opt/mountainsea-testnet/examples /opt/mountainsea-testnet/scripts
 
 COPY --from=builder /out/bin/mountainsea-trading-worker /opt/mountainsea-testnet/bin/mountainsea-trading-worker
 COPY mountainsea/examples/binance-usdm-btc-testnet-demo.toml /opt/mountainsea-testnet/examples/

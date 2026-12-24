@@ -5,7 +5,10 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use mountainsea_control::{ControlHttpConfig, ControlHttpServer, LocalRunControl};
+use mountainsea_control::{
+    ControlHttpConfig, ControlHttpServer, DEFAULT_CONTROL_LOG_MAX_BACKUPS,
+    DEFAULT_CONTROL_LOG_MAX_SIZE_MB, LocalRunControl, RotatingFileLog,
+};
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 
@@ -20,6 +23,7 @@ struct Args {
     state_dir: PathBuf,
     bind: String,
     storage: StorageBackend,
+    log_dir: Option<PathBuf>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static str> {
@@ -27,6 +31,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static
     let mut state_dir: Option<PathBuf> = None;
     let mut bind = DEFAULT_BIND_ADDR.to_owned();
     let mut storage = StorageBackend::Json;
+    let mut log_dir: Option<PathBuf> = None;
 
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -59,6 +64,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static
                     _ => return Err("invalid --storage backend (expected json or sqlite)"),
                 };
             }
+            Some("--log-dir") => {
+                if log_dir.is_some() {
+                    return Err("duplicate --log-dir");
+                }
+                let Some(dir) = args.next() else {
+                    return Err("missing path after --log-dir");
+                };
+                if dir.is_empty() {
+                    return Err("empty --log-dir");
+                }
+                log_dir = Some(PathBuf::from(dir));
+            }
             Some("--help") | Some("-h") => {
                 return Err("help");
             }
@@ -73,6 +90,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, &'static
         state_dir,
         bind,
         storage,
+        log_dir,
     })
 }
 
@@ -87,8 +105,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os();
     let _program = args.next();
     let parsed = parse_args(args).map_err(|_| {
-        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>] [--storage <json|sqlite>]\nOptional env:\n  MOUNTAINSEA_CONTROL_API_TOKEN  (operator Bearer auth on /v1/*)\n  MOUNTAINSEA_CONTROL_READ_TOKEN (read-only monitoring Bearer auth on safe GET /v1/* routes)"
+        "usage: mountainsea-control-api --state-dir <dir> [--bind <127.0.0.1:8080>] [--storage <json|sqlite>] [--log-dir <dir>]\nOptional env:\n  MOUNTAINSEA_CONTROL_API_TOKEN  (operator Bearer auth on /v1/*)\n  MOUNTAINSEA_CONTROL_READ_TOKEN (read-only monitoring Bearer auth on safe GET /v1/* routes)\n  MOUNTAINSEA_LOG_DIR            (persistent rotating control-api.log directory)"
     })?;
+
+    let resolved_log_dir = parsed.log_dir.or_else(|| {
+        env::var("MOUNTAINSEA_LOG_DIR")
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    });
+    let max_size_mb = env::var("MOUNTAINSEA_LOG_MAX_SIZE_MB")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CONTROL_LOG_MAX_SIZE_MB);
+    let max_backups = env::var("MOUNTAINSEA_LOG_MAX_BACKUPS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_CONTROL_LOG_MAX_BACKUPS);
+    let log_sink = match resolved_log_dir {
+        Some(ref dir) => Some(RotatingFileLog::open_mb(
+            dir,
+            "control-api.log",
+            max_size_mb,
+            max_backups,
+        )?),
+        None => None,
+    };
 
     let bearer_token = env::var("MOUNTAINSEA_CONTROL_API_TOKEN")
         .ok()
@@ -122,14 +165,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     bearer_token,
                     read_only_token,
                     storage_backend: Some("json".into()),
+                    log_sink: log_sink.clone(),
                 },
             )?;
-            eprintln!(
-                "mountainsea-control-api listening on http://{} state_dir={} storage=json auth={}",
+            let startup_msg = format!(
+                "listening on http://{} state_dir={} storage=json auth={}",
                 server.local_addr(),
                 parsed.state_dir.display(),
                 auth_label
             );
+            eprintln!("mountainsea-control-api {startup_msg}");
+            if let Some(ref sink) = log_sink {
+                sink.write_line("INFO", "control-api", &startup_msg);
+                eprintln!(
+                    "mountainsea-control-api file logging enabled: {}",
+                    sink.path().display()
+                );
+            }
             server.serve_until(&shutdown);
         }
         StorageBackend::Sqlite => {
@@ -143,14 +195,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         bearer_token,
                         read_only_token,
                         storage_backend: Some("sqlite".into()),
+                        log_sink: log_sink.clone(),
                     },
                 )?;
-                eprintln!(
-                    "mountainsea-control-api listening on http://{} state_dir={} storage=sqlite auth={}",
+                let startup_msg = format!(
+                    "listening on http://{} state_dir={} storage=sqlite auth={}",
                     server.local_addr(),
                     parsed.state_dir.display(),
                     auth_label
                 );
+                eprintln!("mountainsea-control-api {startup_msg}");
+                if let Some(ref sink) = log_sink {
+                    sink.write_line("INFO", "control-api", &startup_msg);
+                    eprintln!(
+                        "mountainsea-control-api file logging enabled: {}",
+                        sink.path().display()
+                    );
+                }
                 server.serve_until(&shutdown);
             }
             #[cfg(not(feature = "sqlite"))]
@@ -182,6 +243,7 @@ mod tests {
                 state_dir: PathBuf::from("control-state"),
                 bind: DEFAULT_BIND_ADDR.into(),
                 storage: StorageBackend::Json,
+                log_dir: None,
             })
         );
         assert_eq!(
@@ -192,11 +254,14 @@ mod tests {
                 "127.0.0.1:9090",
                 "--storage",
                 "sqlite",
+                "--log-dir",
+                "/var/log/mountainsea",
             ])),
             Ok(Args {
                 state_dir: PathBuf::from("state"),
                 bind: "127.0.0.1:9090".into(),
                 storage: StorageBackend::Sqlite,
+                log_dir: Some(PathBuf::from("/var/log/mountainsea")),
             })
         );
     }

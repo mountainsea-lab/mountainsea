@@ -10,6 +10,8 @@
 #   ./scripts/ctl.sh flatten [generation] [reason]
 #   ./scripts/ctl.sh stop [generation] [graceful|immediate] [reason]
 #   ./scripts/ctl.sh logs [trading-worker-testnet|control-api|trading-worker-direct]
+#   ./scripts/ctl.sh log-files
+#   ./scripts/ctl.sh tail [worker|control]
 #   ./scripts/ctl.sh build | down
 set -euo pipefail
 
@@ -19,7 +21,7 @@ ENV_FILE="${DOCKER_DIR}/.env"
 COMPOSE_FILE="${DOCKER_DIR}/docker-compose.yml"
 
 if [ "$#" -lt 1 ]; then
-    sed -n '2,12p' "$0"
+    sed -n '2,15p' "$0"
     exit 2
 fi
 
@@ -34,6 +36,11 @@ set -a
 set +a
 
 RUN_ID="${MOUNTAINSEA_RUN_ID:-example-btc-testnet-ewo-lambo-s2}"
+RAW_HOST_LOG_DIR="${MOUNTAINSEA_HOST_LOG_DIR:-./logs}"
+case "$RAW_HOST_LOG_DIR" in
+    /*) HOST_LOG_DIR="$RAW_HOST_LOG_DIR" ;;
+    *)  HOST_LOG_DIR="${DOCKER_DIR}/${RAW_HOST_LOG_DIR#./}" ;;
+esac
 CMD="$1"
 shift
 
@@ -99,15 +106,46 @@ case "$CMD" in
         SERVICE="${1:-trading-worker-testnet}"
         compose logs -f --tail 200 "$SERVICE"
         ;;
+    log-files)
+        if [ ! -d "$HOST_LOG_DIR" ]; then
+            echo "No persisted log directory found at ${HOST_LOG_DIR}."
+            exit 0
+        fi
+        echo "Persisted log directory: ${HOST_LOG_DIR}"
+        find "$HOST_LOG_DIR" -maxdepth 2 -type f \( -name '*.log' -o -name '*.jsonl' \) -exec ls -lh --time-style=long-iso {} + 2>/dev/null \
+            || find "$HOST_LOG_DIR" -maxdepth 2 -type f \( -name '*.log' -o -name '*.jsonl' \) -exec ls -lh {} +
+        ;;
+    tail)
+        TARGET="${1:-worker}"
+        case "$TARGET" in
+            worker|trading-worker|trading-worker-testnet|trading-worker-direct)
+                TARGET_DIR="${HOST_LOG_DIR}/trading-worker"
+                ;;
+            control|control-api)
+                TARGET_DIR="${HOST_LOG_DIR}/control-api"
+                ;;
+            *)
+                echo "error: unknown tail target '${TARGET}' (expected worker or control)" >&2
+                exit 2
+                ;;
+        esac
+        LATEST="$(ls -1t "${TARGET_DIR}"/*.log "${TARGET_DIR}"/*.jsonl 2>/dev/null | head -n 1 || true)"
+        if [ -z "$LATEST" ]; then
+            echo "No log files yet under ${TARGET_DIR}." >&2
+            exit 1
+        fi
+        echo "Tailing ${LATEST} ..."
+        tail -n 200 -F "$LATEST"
+        ;;
     down)
         compose --profile direct down
         ;;
     -h|--help|help)
-        sed -n '2,12p' "$0"
+        sed -n '2,15p' "$0"
         ;;
     *)
         echo "error: unknown command '$CMD'" >&2
-        sed -n '2,12p' "$0" >&2
+        sed -n '2,15p' "$0" >&2
         exit 2
         ;;
 esac

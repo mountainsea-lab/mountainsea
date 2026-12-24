@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod audit;
 pub mod http;
 pub mod http_client;
+pub mod log_file;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -26,6 +27,9 @@ pub use http::{
     ControlHttpConfig, ControlHttpHandle, ControlHttpServer,
 };
 pub use http_client::{ControlHttpClient, RemoteTelemetryView};
+pub use log_file::{
+    DEFAULT_CONTROL_LOG_MAX_BACKUPS, DEFAULT_CONTROL_LOG_MAX_SIZE_MB, RotatingFileLog,
+};
 pub use service::{
     ApproveLiveRunCommand, BacktestOutcomeProjection, ClaimedBacktestJob, ClaimedLiveCommand,
     ClaimedPaperCommand, ClaimedRuntimeCommand, ClaimedStopCommand, ClaimedVenueCommand, Clock,
