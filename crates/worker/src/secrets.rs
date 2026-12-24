@@ -257,6 +257,182 @@ impl VenueApiCredentialLease {
     }
 }
 
+/// Polymarket EIP-712 wallet signature type stored inside worker-local secret entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedPolymarketSignatureType {
+    Eoa,
+    PolyProxy,
+    PolyGnosisSafe,
+    Poly1271,
+}
+
+impl ScopedPolymarketSignatureType {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "eoa" => Some(Self::Eoa),
+            "poly_proxy" => Some(Self::PolyProxy),
+            "poly_gnosis_safe" => Some(Self::PolyGnosisSafe),
+            "poly_1271" => Some(Self::Poly1271),
+            _ => None,
+        }
+    }
+}
+
+/// Polymarket signing key role (`owner` or delegated `session` key) stored inside worker-local
+/// secret entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedPolymarketSignerType {
+    #[default]
+    Owner,
+    Session,
+}
+
+impl ScopedPolymarketSignerType {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "owner" => Some(Self::Owner),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+/// Structured Polymarket wallet + CLOB L2 credential lease kept strictly in worker memory and
+/// zeroized on drop. Deliberately implements neither `Clone` nor `Serialize`.
+pub struct PolymarketWalletCredentialLease {
+    private_key: Zeroizing<String>,
+    api_key: Zeroizing<String>,
+    api_secret: Zeroizing<String>,
+    passphrase: Zeroizing<String>,
+    funder: Option<String>,
+    signature_type: ScopedPolymarketSignatureType,
+    signer_type: ScopedPolymarketSignerType,
+    expires_at: Instant,
+}
+
+impl std::fmt::Debug for PolymarketWalletCredentialLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolymarketWalletCredentialLease")
+            .field("private_key", &"[REDACTED]")
+            .field("api_key", &"[REDACTED]")
+            .field("api_secret", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
+            .field("has_funder", &self.funder.is_some())
+            .field("signature_type", &self.signature_type)
+            .field("signer_type", &self.signer_type)
+            .finish()
+    }
+}
+
+impl std::fmt::Display for PolymarketWalletCredentialLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PolymarketWalletCredentialLease([REDACTED])")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolymarketWalletPayload {
+    private_key: String,
+    api_key: String,
+    api_secret: String,
+    passphrase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    funder: Option<String>,
+    signature_type: ScopedPolymarketSignatureType,
+    #[serde(default)]
+    signer_type: ScopedPolymarketSignerType,
+}
+
+impl PolymarketWalletCredentialLease {
+    /// Decodes a validated multi-field Polymarket wallet lease from a raw [`SecretLease`].
+    pub fn from_secret_lease(lease: &SecretLease) -> Result<Self, SecretError> {
+        if !lease.is_valid_at(Instant::now()) {
+            return Err(SecretError::LeaseExpired);
+        }
+        let parsed = lease.with_secret(|bytes| {
+            serde_json::from_slice::<PolymarketWalletPayload>(bytes)
+                .map_err(|_| SecretError::InvalidProviderResponse)
+        })?;
+        let private_key = normalize_evm_private_key(parsed.private_key)?;
+        let api_key = Zeroizing::new(parsed.api_key);
+        let api_secret = Zeroizing::new(parsed.api_secret);
+        let passphrase = Zeroizing::new(parsed.passphrase);
+        validate_api_key_str(api_key.as_str())?;
+        validate_polymarket_base64_secret(api_secret.as_str())?;
+        validate_passphrase_str(passphrase.as_str())?;
+        let funder = parsed.funder.map(normalize_evm_address).transpose()?;
+        validate_polymarket_wallet_pairing(
+            parsed.signature_type,
+            parsed.signer_type,
+            funder.as_deref(),
+        )?;
+        Ok(Self {
+            private_key,
+            api_key,
+            api_secret,
+            passphrase,
+            funder,
+            signature_type: parsed.signature_type,
+            signer_type: parsed.signer_type,
+            expires_at: lease.expires_at(),
+        })
+    }
+
+    #[must_use]
+    pub const fn signature_type(&self) -> ScopedPolymarketSignatureType {
+        self.signature_type
+    }
+
+    #[must_use]
+    pub const fn signer_type(&self) -> ScopedPolymarketSignerType {
+        self.signer_type
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> Instant {
+        self.expires_at
+    }
+
+    #[must_use]
+    pub fn is_valid_at(&self, now: Instant) -> bool {
+        self.expires_at > now
+            && !self.private_key.is_empty()
+            && !self.api_key.is_empty()
+            && !self.api_secret.is_empty()
+            && !self.passphrase.is_empty()
+    }
+
+    /// Passes borrowed Polymarket wallet credentials into a short-lived consumer without cloning
+    /// plaintext unnecessarily.
+    pub fn with_credentials<T>(
+        &self,
+        consume: impl FnOnce(
+            &str,
+            &str,
+            &str,
+            &str,
+            Option<&str>,
+            ScopedPolymarketSignatureType,
+            ScopedPolymarketSignerType,
+        ) -> T,
+    ) -> T {
+        consume(
+            self.private_key.as_str(),
+            self.api_key.as_str(),
+            self.api_secret.as_str(),
+            self.passphrase.as_str(),
+            self.funder.as_deref(),
+            self.signature_type,
+            self.signer_type,
+        )
+    }
+}
+
 pub trait SecretProvider: Send + Sync {
     fn resolve(&self, request: SecretRequest) -> Result<SecretLease, SecretError>;
 }
@@ -303,9 +479,24 @@ impl ScopedEnvironment {
     }
 }
 
+enum ScopedSecretPayload {
+    BinanceApi {
+        api_key: Zeroizing<String>,
+        api_secret: Zeroizing<String>,
+    },
+    PolymarketWallet {
+        private_key: Zeroizing<String>,
+        api_key: Zeroizing<String>,
+        api_secret: Zeroizing<String>,
+        passphrase: Zeroizing<String>,
+        funder: Option<String>,
+        signature_type: ScopedPolymarketSignatureType,
+        signer_type: ScopedPolymarketSignerType,
+    },
+}
+
 struct ScopedSecretEntry {
-    api_key: Zeroizing<String>,
-    api_secret: Zeroizing<String>,
+    payload: ScopedSecretPayload,
     allowed_profile: TradingProfile,
     allowed_environment: ScopedEnvironment,
     allowed_account_binding: Option<AccountBinding>,
@@ -326,6 +517,16 @@ struct ScopedSecretsFileV1 {
 struct ScopedSecretEntryFileV1 {
     api_key: String,
     api_secret: String,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    funder: Option<String>,
+    #[serde(default)]
+    signature_type: Option<String>,
+    #[serde(default)]
+    signer_type: Option<String>,
     allowed_profile: String,
     allowed_environment: String,
     #[serde(default)]
@@ -456,7 +657,6 @@ impl ScopedFileSecretProvider {
             let api_key = Zeroizing::new(raw_entry.api_key);
             let api_secret = Zeroizing::new(raw_entry.api_secret);
             validate_api_key_str(api_key.as_str())?;
-            let _ = detect_api_key_kind(api_secret.as_str())?;
 
             let allowed_profile = match raw_entry.allowed_profile.as_str() {
                 "paper" => TradingProfile::Paper,
@@ -556,11 +756,102 @@ impl ScopedFileSecretProvider {
                 }
             }
 
+            let payload = match allowed_venue {
+                Venue::Binance => {
+                    if raw_entry.private_key.is_some()
+                        || raw_entry.passphrase.is_some()
+                        || raw_entry.funder.is_some()
+                        || raw_entry.signature_type.is_some()
+                        || raw_entry.signer_type.is_some()
+                    {
+                        return Err(SecretError::PolicyViolation {
+                            path: "secrets_file.secrets",
+                            reason: "Binance secret entry does not accept Polymarket wallet fields",
+                        });
+                    }
+                    let _ = detect_api_key_kind(api_secret.as_str())?;
+                    ScopedSecretPayload::BinanceApi {
+                        api_key,
+                        api_secret,
+                    }
+                }
+                Venue::Polymarket => {
+                    if allowed_product != Product::Prediction {
+                        return Err(SecretError::PolicyViolation {
+                            path: "secrets_file.allowed_product",
+                            reason: "Polymarket secret entry requires allowed_product = prediction",
+                        });
+                    }
+                    if allowed_environment != ScopedEnvironment::Live {
+                        return Err(SecretError::PolicyViolation {
+                            path: "secrets_file.allowed_environment",
+                            reason: "Polymarket has no testnet or demo venue; allowed_environment must be live",
+                        });
+                    }
+                    if allowed_purpose == ScopedEntryPurpose::Execution
+                        && allowed_profile != TradingProfile::Live
+                    {
+                        return Err(SecretError::PolicyViolation {
+                            path: "secrets_file.allowed_profile",
+                            reason: "Polymarket execution secret requires allowed_profile = live",
+                        });
+                    }
+                    validate_polymarket_base64_secret(api_secret.as_str())?;
+                    let raw_pk = raw_entry.private_key.ok_or(SecretError::PolicyViolation {
+                        path: "secrets_file.private_key",
+                        reason: "Polymarket secret entry requires private_key",
+                    })?;
+                    let private_key = normalize_evm_private_key(raw_pk)?;
+                    let raw_passphrase =
+                        raw_entry.passphrase.ok_or(SecretError::PolicyViolation {
+                            path: "secrets_file.passphrase",
+                            reason: "Polymarket secret entry requires passphrase",
+                        })?;
+                    let passphrase = Zeroizing::new(raw_passphrase);
+                    validate_passphrase_str(passphrase.as_str())?;
+                    let raw_sig_type =
+                        raw_entry
+                            .signature_type
+                            .ok_or(SecretError::PolicyViolation {
+                                path: "secrets_file.signature_type",
+                                reason: "Polymarket secret entry requires signature_type (eoa, poly_proxy, poly_gnosis_safe, or poly_1271)",
+                            })?;
+                    let signature_type = ScopedPolymarketSignatureType::parse(&raw_sig_type)
+                        .ok_or(SecretError::PolicyViolation {
+                            path: "secrets_file.signature_type",
+                            reason: "unsupported Polymarket signature_type",
+                        })?;
+                    let signer_type = match raw_entry.signer_type {
+                        None => ScopedPolymarketSignerType::Owner,
+                        Some(raw_signer) => ScopedPolymarketSignerType::parse(&raw_signer).ok_or(
+                            SecretError::PolicyViolation {
+                                path: "secrets_file.signer_type",
+                                reason: "signer_type must be owner or session",
+                            },
+                        )?,
+                    };
+                    let funder = raw_entry.funder.map(normalize_evm_address).transpose()?;
+                    validate_polymarket_wallet_pairing(
+                        signature_type,
+                        signer_type,
+                        funder.as_deref(),
+                    )?;
+                    ScopedSecretPayload::PolymarketWallet {
+                        private_key,
+                        api_key,
+                        api_secret,
+                        passphrase,
+                        funder,
+                        signature_type,
+                        signer_type,
+                    }
+                }
+            };
+
             entries.insert(
                 reference,
                 ScopedSecretEntry {
-                    api_key,
-                    api_secret,
+                    payload,
                     allowed_profile,
                     allowed_environment,
                     allowed_account_binding,
@@ -627,12 +918,38 @@ impl SecretProvider for ScopedFileSecretProvider {
             return Err(SecretError::ScopeMismatch);
         }
 
-        let payload = VenueCredentialPayload {
-            api_key: (*entry.api_key).clone(),
-            api_secret: (*entry.api_secret).clone(),
+        let encoded = match &entry.payload {
+            ScopedSecretPayload::BinanceApi {
+                api_key,
+                api_secret,
+            } => {
+                let payload = VenueCredentialPayload {
+                    api_key: (**api_key).clone(),
+                    api_secret: (**api_secret).clone(),
+                };
+                serde_json::to_vec(&payload).map_err(|_| SecretError::InvalidProviderResponse)?
+            }
+            ScopedSecretPayload::PolymarketWallet {
+                private_key,
+                api_key,
+                api_secret,
+                passphrase,
+                funder,
+                signature_type,
+                signer_type,
+            } => {
+                let payload = PolymarketWalletPayload {
+                    private_key: (**private_key).clone(),
+                    api_key: (**api_key).clone(),
+                    api_secret: (**api_secret).clone(),
+                    passphrase: (**passphrase).clone(),
+                    funder: funder.clone(),
+                    signature_type: *signature_type,
+                    signer_type: *signer_type,
+                };
+                serde_json::to_vec(&payload).map_err(|_| SecretError::InvalidProviderResponse)?
+            }
         };
-        let encoded =
-            serde_json::to_vec(&payload).map_err(|_| SecretError::InvalidProviderResponse)?;
         let expires_at = (now + self.max_lease_ttl).min(request.deadline);
         Ok(SecretLease::new(encoded, expires_at))
     }
@@ -662,6 +979,95 @@ fn detect_api_key_kind(raw: &str) -> Result<ApiKeyKind, SecretError> {
         return Err(SecretError::InvalidProviderResponse);
     }
     Ok(ApiKeyKind::HmacSha256)
+}
+
+fn validate_polymarket_base64_secret(raw: &str) -> Result<(), SecretError> {
+    if raw.trim().is_empty()
+        || raw.len() != raw.trim().len()
+        || !raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'=' | b'+' | b'/')
+        })
+    {
+        return Err(SecretError::InvalidProviderResponse);
+    }
+    Ok(())
+}
+
+fn validate_passphrase_str(raw: &str) -> Result<(), SecretError> {
+    if raw.trim().is_empty() || raw.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err(SecretError::InvalidProviderResponse);
+    }
+    Ok(())
+}
+
+fn normalize_evm_private_key(raw: String) -> Result<Zeroizing<String>, SecretError> {
+    let raw = Zeroizing::new(raw);
+    let trimmed = raw.trim();
+    let hex_body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex_body.len() != 64 || !hex_body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(SecretError::InvalidProviderResponse);
+    }
+    Ok(Zeroizing::new(format!(
+        "0x{}",
+        hex_body.to_ascii_lowercase()
+    )))
+}
+
+fn normalize_evm_address(raw: String) -> Result<String, SecretError> {
+    let trimmed = raw.trim();
+    let Some(hex_body) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    else {
+        return Err(SecretError::PolicyViolation {
+            path: "secrets_file.funder",
+            reason: "funder must be a 0x-prefixed 40-hex EVM address",
+        });
+    };
+    if hex_body.len() != 40 || !hex_body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(SecretError::PolicyViolation {
+            path: "secrets_file.funder",
+            reason: "funder must be a 0x-prefixed 40-hex EVM address",
+        });
+    }
+    Ok(format!("0x{}", hex_body.to_ascii_lowercase()))
+}
+
+fn validate_polymarket_wallet_pairing(
+    signature_type: ScopedPolymarketSignatureType,
+    signer_type: ScopedPolymarketSignerType,
+    funder: Option<&str>,
+) -> Result<(), SecretError> {
+    if matches!(
+        signature_type,
+        ScopedPolymarketSignatureType::PolyProxy
+            | ScopedPolymarketSignatureType::PolyGnosisSafe
+            | ScopedPolymarketSignatureType::Poly1271
+    ) && funder.is_none()
+    {
+        return Err(SecretError::PolicyViolation {
+            path: "secrets_file.funder",
+            reason: "poly_proxy, poly_gnosis_safe, and poly_1271 require an explicit funder address",
+        });
+    }
+    if signer_type == ScopedPolymarketSignerType::Session {
+        if signature_type != ScopedPolymarketSignatureType::Poly1271 {
+            return Err(SecretError::PolicyViolation {
+                path: "secrets_file.signer_type",
+                reason: "session signer requires signature_type = poly_1271",
+            });
+        }
+        if funder.is_none() {
+            return Err(SecretError::PolicyViolation {
+                path: "secrets_file.funder",
+                reason: "session signer requires an explicit Deposit Wallet funder address",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Computes the ordered list of worker-local [`SecretRequest`] items required for `spec`.
@@ -909,6 +1315,24 @@ impl TradingPreflight {
             .find(|(client_id, _)| *client_id == self.spec.execution.id)
             .ok_or(SecretError::ReferenceNotFound)?;
         VenueApiCredentialLease::from_secret_lease(lease).map(Some)
+    }
+
+    /// Decodes the execution client's [`PolymarketWalletCredentialLease`] for Polymarket Live runs.
+    pub fn polymarket_execution_credentials(
+        &self,
+    ) -> Result<Option<PolymarketWalletCredentialLease>, SecretError> {
+        if self.spec.execution.mode != ExecutionMode::Venue {
+            return Ok(None);
+        }
+        if self.spec.execution.venue != Venue::Polymarket {
+            return Err(SecretError::ScopeMismatch);
+        }
+        let (_, lease) = self
+            .leases
+            .iter()
+            .find(|(client_id, _)| *client_id == self.spec.execution.id)
+            .ok_or(SecretError::ReferenceNotFound)?;
+        PolymarketWalletCredentialLease::from_secret_lease(lease).map(Some)
     }
 }
 
@@ -1347,5 +1771,326 @@ allowed_environment = "testnet"
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn scoped_file_provider_enforces_polymarket_wallet_schema_scope_and_redaction() {
+        const SAMPLE_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+        const PK_SENTINEL: &str =
+            "0x1111111111111111111111111111111111111111111111111111111111111111";
+        const KEY_SENTINEL: &str = "PM_WALLET_KEY_SENTINEL_001";
+        const SECRET_SENTINEL: &str = "dGVzdF9wb2x5bWFya2V0X3NlY3JldF8wMDE=";
+        const PASS_SENTINEL: &str = "PM_WALLET_PASS_SENTINEL_001";
+        const FUNDER_ADDR: &str = "0x2222222222222222222222222222222222222222";
+
+        let toml = format!(
+            r#"
+schema_version = 1
+
+[secrets."secret:polymarket:live:1271"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+funder = "{FUNDER_ADDR}"
+signature_type = "poly_1271"
+signer_type = "owner"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:polymarket-main"
+allowed_venue = "polymarket"
+allowed_product = "prediction"
+allowed_purpose = "execution"
+
+[secrets."secret:polymarket:live:session"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+funder = "{FUNDER_ADDR}"
+signature_type = "poly_1271"
+signer_type = "session"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:polymarket-session"
+allowed_venue = "polymarket"
+allowed_product = "prediction"
+allowed_purpose = "execution"
+
+[secrets."secret:polymarket:live:eoa"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+signature_type = "eoa"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:polymarket-eoa"
+allowed_venue = "polymarket"
+allowed_product = "prediction"
+allowed_purpose = "execution"
+
+[secrets."secret:binance:live:btc-main"]
+api_key = "BINANCE_LIVE_KEY_SENTINEL"
+api_secret = "BINANCE_LIVE_SECRET_SENTINEL"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:polymarket-main"
+allowed_venue = "binance"
+allowed_product = "usd_m"
+allowed_purpose = "execution"
+"#
+        );
+        let provider =
+            ScopedFileSecretProvider::from_toml_str(&toml, Duration::from_secs(60)).unwrap();
+
+        let pm_spec = |binding: &str, secret_ref: &str| RunSpec {
+            schema_version: 1,
+            run_id: RunId("pm-live-secrets-test".into()),
+            kind: RunKind::Trading,
+            trading_profile: TradingProfile::Live,
+            strategy: StrategyRef {
+                key: "smoke.exec-tester".into(),
+                version: "1.0.0".into(),
+            },
+            strategy_parameters: mountainsea_core::empty_strategy_parameters(),
+            data_clients: vec![DataClientSpec {
+                id: ClientId("polymarket-md".into()),
+                venue: Venue::Polymarket,
+                product: Product::Prediction,
+                environment: DataEnvironment::Live,
+                market_data_profile: MarketDataProfile::PublicStream,
+                instruments: vec![InstrumentId(SAMPLE_ID.into())],
+                subscriptions: vec![DataSubscription::Quotes, DataSubscription::BookDeltas],
+                credential_ref: None,
+                polymarket_discovery: None,
+            }],
+            execution: ExecutionSpec {
+                id: ClientId("polymarket-live-exec".into()),
+                mode: ExecutionMode::Venue,
+                venue: Venue::Polymarket,
+                product: Product::Prediction,
+                account_binding: AccountBinding(binding.into()),
+                environment: Some(ExecutionEnvironment::Live),
+                credential_ref: Some(SecretRef(secret_ref.into())),
+                oms_mode: Some(mountainsea_core::ExecutionOmsMode::Netting),
+                margin_mode: None,
+                default_leverage: None,
+                use_ws_trading: None,
+                reconciliation: None,
+                on_stop_policy: None,
+                live_approval_ref: Some(ApprovalRef("apr-pm-001".into())),
+            },
+            risk_profile: "live-strict".into(),
+            risk_limits: Some(mountainsea_core::RiskLimitsSpec {
+                max_order_notional_usdt: Some("50.00".into()),
+                max_position_notional_usdt: Some("100.00".into()),
+                max_daily_loss_usdt: Some("25.00".into()),
+                max_orders_per_minute: Some(4),
+                allowed_sides: None,
+            }),
+        };
+
+        // 1. Poly1271 owner resolves cleanly and redacts all material.
+        let spec_1271 = pm_spec("live:polymarket-main", "secret:polymarket:live:1271");
+        let hash_1271 = mountainsea_core::config::canonical_spec_hash(&spec_1271);
+        let preflight_1271 = trading_secret_preflight(
+            spec_1271.clone(),
+            PreflightCommandMetadata {
+                protocol_version: 1,
+                deadline: Instant::now() + Duration::from_secs(60),
+                generation: 1,
+                spec_hash: hash_1271,
+            },
+            RunFence {
+                generation: 1,
+                spec_hash: hash_1271,
+            },
+            auth_for(&spec_1271),
+            &provider,
+        )
+        .unwrap();
+        let wallet_lease = preflight_1271
+            .polymarket_execution_credentials()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wallet_lease.signature_type(),
+            ScopedPolymarketSignatureType::Poly1271
+        );
+        assert_eq!(
+            wallet_lease.signer_type(),
+            ScopedPolymarketSignerType::Owner
+        );
+        let lease_diag = format!("{wallet_lease:?} {wallet_lease}");
+        for sentinel in [PK_SENTINEL, KEY_SENTINEL, SECRET_SENTINEL, PASS_SENTINEL] {
+            assert!(!lease_diag.contains(sentinel));
+        }
+        wallet_lease.with_credentials(|pk, k, s, p, funder, sig, signer| {
+            assert_eq!(pk, PK_SENTINEL);
+            assert_eq!(k, KEY_SENTINEL);
+            assert_eq!(s, SECRET_SENTINEL);
+            assert_eq!(p, PASS_SENTINEL);
+            assert_eq!(funder, Some(FUNDER_ADDR));
+            assert_eq!(sig, ScopedPolymarketSignatureType::Poly1271);
+            assert_eq!(signer, ScopedPolymarketSignerType::Owner);
+        });
+        // Binance 2-field decoder rejects Polymarket payload cleanly.
+        assert_eq!(
+            preflight_1271.execution_credentials().unwrap_err(),
+            SecretError::InvalidProviderResponse
+        );
+
+        // 2. Delegated session key resolves cleanly.
+        let spec_session = pm_spec("live:polymarket-session", "secret:polymarket:live:session");
+        let hash_session = mountainsea_core::config::canonical_spec_hash(&spec_session);
+        let preflight_session = trading_secret_preflight(
+            spec_session.clone(),
+            PreflightCommandMetadata {
+                protocol_version: 1,
+                deadline: Instant::now() + Duration::from_secs(60),
+                generation: 1,
+                spec_hash: hash_session,
+            },
+            RunFence {
+                generation: 1,
+                spec_hash: hash_session,
+            },
+            auth_for(&spec_session),
+            &provider,
+        )
+        .unwrap();
+        let session_lease = preflight_session
+            .polymarket_execution_credentials()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session_lease.signer_type(),
+            ScopedPolymarketSignerType::Session
+        );
+
+        // 3. EOA resolves cleanly with funder = None.
+        let spec_eoa = pm_spec("live:polymarket-eoa", "secret:polymarket:live:eoa");
+        let hash_eoa = mountainsea_core::config::canonical_spec_hash(&spec_eoa);
+        let preflight_eoa = trading_secret_preflight(
+            spec_eoa.clone(),
+            PreflightCommandMetadata {
+                protocol_version: 1,
+                deadline: Instant::now() + Duration::from_secs(60),
+                generation: 1,
+                spec_hash: hash_eoa,
+            },
+            RunFence {
+                generation: 1,
+                spec_hash: hash_eoa,
+            },
+            auth_for(&spec_eoa),
+            &provider,
+        )
+        .unwrap();
+        let eoa_lease = preflight_eoa
+            .polymarket_execution_credentials()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            eoa_lease.signature_type(),
+            ScopedPolymarketSignatureType::Eoa
+        );
+        eoa_lease.with_credentials(|_, _, _, _, funder, _, _| assert!(funder.is_none()));
+
+        // 4. Cross-venue isolation: Polymarket Live run cannot resolve a Binance Live key even
+        //    with matching account_binding.
+        let cross_venue = pm_spec("live:polymarket-main", "secret:binance:live:btc-main");
+        let cross_hash = mountainsea_core::config::canonical_spec_hash(&cross_venue);
+        let cross_err = trading_secret_preflight(
+            cross_venue.clone(),
+            PreflightCommandMetadata {
+                protocol_version: 1,
+                deadline: Instant::now() + Duration::from_secs(60),
+                generation: 1,
+                spec_hash: cross_hash,
+            },
+            RunFence {
+                generation: 1,
+                spec_hash: cross_hash,
+            },
+            auth_for(&cross_venue),
+            &provider,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(cross_err, SecretError::ScopeMismatch);
+        assert!(!format!("{cross_err} {cross_err:?}").contains("BINANCE_LIVE_KEY_SENTINEL"));
+
+        // 5. Load-time rejections for invalid Polymarket / mixed Binance schemas.
+        for bad_toml in [
+            // Polymarket testnet rejected.
+            format!(
+                r#"schema_version = 1
+[secrets."bad:pm-testnet"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+funder = "{FUNDER_ADDR}"
+signature_type = "poly_1271"
+allowed_profile = "paper"
+allowed_environment = "testnet"
+allowed_account_binding = "paper:pm"
+allowed_venue = "polymarket"
+allowed_product = "prediction""#
+            ),
+            // Non-EOA missing funder rejected.
+            format!(
+                r#"schema_version = 1
+[secrets."bad:pm-no-funder"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+signature_type = "poly_gnosis_safe"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:pm"
+allowed_venue = "polymarket"
+allowed_product = "prediction""#
+            ),
+            // Session signer on non-poly_1271 rejected.
+            format!(
+                r#"schema_version = 1
+[secrets."bad:pm-session-safe"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+funder = "{FUNDER_ADDR}"
+signature_type = "poly_gnosis_safe"
+signer_type = "session"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:pm"
+allowed_venue = "polymarket"
+allowed_product = "prediction""#
+            ),
+            // Binance entry with Polymarket wallet fields rejected.
+            format!(
+                r#"schema_version = 1
+[secrets."bad:binance-with-pk"]
+private_key = "{PK_SENTINEL}"
+api_key = "SOME_KEY"
+api_secret = "SOME_SECRET"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:btc"
+allowed_venue = "binance"
+allowed_product = "usd_m""#
+            ),
+        ] {
+            assert!(
+                ScopedFileSecretProvider::from_toml_str(&bad_toml, Duration::from_secs(30))
+                    .is_err(),
+                "expected load-time rejection for invalid secret schema"
+            );
+        }
     }
 }

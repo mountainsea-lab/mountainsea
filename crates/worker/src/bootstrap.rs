@@ -2,19 +2,22 @@
 use crate::{
     WorkerRole,
     secrets::{
-        PreflightCommandMetadata, RunFence, SecretError, SecretProvider, TradingPreflight,
+        PreflightCommandMetadata, RunFence, ScopedPolymarketSignatureType,
+        ScopedPolymarketSignerType, SecretError, SecretProvider, TradingPreflight,
         WorkerAuthorizationContext, paper_secret_preflight, trading_secret_preflight,
     },
 };
 use mountainsea_core::RunSpec;
 #[cfg(feature = "paper-live-node")]
-use mountainsea_core::SpecHash;
+use mountainsea_core::{SpecHash, Venue};
 #[cfg(feature = "paper-live-node")]
 use mountainsea_trading::{
-    DataTransportOptions, LiveApprovalSnapshot, LiveDeploymentPolicy, LiveGateError,
-    PaperNodeCoordinator, PaperNodeRegistrations, PaperOrchestrationError, PreparedPaperRun,
-    ShutdownConfig, VenueExecutionCredentials, evaluate_live_execution_gates, prepare_live_run,
-    prepare_local_public_paper_run, prepare_paper_run, prepare_venue_paper_run,
+    DataTransportOptions, LiveApprovalSnapshot, LiveDeploymentPolicy, LiveExecutionCredentials,
+    LiveGateError, PaperNodeCoordinator, PaperNodeRegistrations, PaperOrchestrationError,
+    PolymarketExecutionCredentials, PolymarketWalletSignatureType, PolymarketWalletSignerType,
+    PreparedPaperRun, ShutdownConfig, VenueExecutionCredentials, evaluate_live_execution_gates,
+    prepare_live_run_with_credentials, prepare_local_public_paper_run, prepare_paper_run,
+    prepare_venue_paper_run,
 };
 use std::time::Instant;
 
@@ -318,8 +321,9 @@ impl LiveWorkerBootstrap {
 }
 
 /// Evaluates all four Mainnet Live safety gates BEFORE touching any secret provider, then executes
-/// `live`-scoped secret preflight and prepares unbuilt Binance USD-M Live node registrations with
-/// mandatory post-connect position-mode alignment enforcement. Never starts the node.
+/// `live`-scoped secret preflight and prepares unbuilt Mainnet Live node registrations (Binance
+/// USD-M with mandatory post-connect position-mode guard, or Polymarket CLOB with explicit wallet
+/// + L2 credentials). Never starts the node.
 #[cfg(feature = "paper-live-node")]
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_live_worker(
@@ -349,14 +353,68 @@ pub fn prepare_live_worker(
         authorization,
         provider,
     )?;
-    let lease = preflight
-        .execution_credentials()?
-        .ok_or(SecretError::ReferenceNotFound)?;
-    let credentials = lease
-        .with_credentials(|api_key, api_secret| VenueExecutionCredentials::new(api_key, api_secret))
-        .map_err(|_| SecretError::InvalidProviderResponse)?;
+    let credentials = match preflight.spec().execution.venue {
+        Venue::Binance => {
+            let lease = preflight
+                .execution_credentials()?
+                .ok_or(SecretError::ReferenceNotFound)?;
+            let binance = lease
+                .with_credentials(|api_key, api_secret| {
+                    VenueExecutionCredentials::new(api_key, api_secret)
+                })
+                .map_err(|_| SecretError::InvalidProviderResponse)?;
+            LiveExecutionCredentials::Binance(binance)
+        }
+        Venue::Polymarket => {
+            let lease = preflight
+                .polymarket_execution_credentials()?
+                .ok_or(SecretError::ReferenceNotFound)?;
+            let polymarket = lease
+                .with_credentials(
+                    |private_key,
+                     api_key,
+                     api_secret,
+                     passphrase,
+                     funder,
+                     signature_type,
+                     signer_type| {
+                        let mapped_sig = match signature_type {
+                            ScopedPolymarketSignatureType::Eoa => {
+                                PolymarketWalletSignatureType::Eoa
+                            }
+                            ScopedPolymarketSignatureType::PolyProxy => {
+                                PolymarketWalletSignatureType::PolyProxy
+                            }
+                            ScopedPolymarketSignatureType::PolyGnosisSafe => {
+                                PolymarketWalletSignatureType::PolyGnosisSafe
+                            }
+                            ScopedPolymarketSignatureType::Poly1271 => {
+                                PolymarketWalletSignatureType::Poly1271
+                            }
+                        };
+                        let mapped_signer = match signer_type {
+                            ScopedPolymarketSignerType::Owner => PolymarketWalletSignerType::Owner,
+                            ScopedPolymarketSignerType::Session => {
+                                PolymarketWalletSignerType::Session
+                            }
+                        };
+                        PolymarketExecutionCredentials::new(
+                            private_key,
+                            api_key,
+                            api_secret,
+                            passphrase,
+                            funder.map(str::to_owned),
+                            mapped_sig,
+                            mapped_signer,
+                        )
+                    },
+                )
+                .map_err(|_| SecretError::InvalidProviderResponse)?;
+            LiveExecutionCredentials::Polymarket(polymarket)
+        }
+    };
     let spec = preflight.spec().clone();
-    let prepared = prepare_live_run(
+    let prepared = prepare_live_run_with_credentials(
         spec,
         generation,
         approval,

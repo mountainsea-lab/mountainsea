@@ -1,7 +1,7 @@
-//! Four-layer fail-fast safety gates for Mainnet Live Binance USD-M execution.
+//! Four-layer fail-fast safety gates for Mainnet Live execution (Binance USD-M and Polymarket).
 //!
 //! All four layers execute BEFORE `LiveNode::build()` or any venue network connection:
-//! 1. Compile-time feature gate (`binance-usdm-live-exec` -> `Capability::BinanceUsdmLiveExecution`)
+//! 1. Compile-time feature gate (`binance-usdm-live-exec` or `polymarket-live-exec`)
 //! 2. Control-plane approval gate (exact `(run_id, generation, spec_hash, approval_ref)` + TTL)
 //! 3. Deployment arming & allowlist gate (`MOUNTAINSEA_LIVE_EXECUTION_ARMED=true` + account & instrument allowlists)
 //! 4. Hard risk ceiling gate (all 4 limits explicitly configured and within deployment ceilings)
@@ -196,7 +196,7 @@ pub struct LiveApprovalSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LiveGateError {
     #[error(
-        "Binance USD-M Live execution is not compiled into this binary (required feature: {required_feature})"
+        "Mainnet Live execution is not compiled into this binary (required feature: {required_feature})"
     )]
     FeatureUnavailable { required_feature: &'static str },
     #[error("Live execution requires TradingProfile::Live + Venue + ExecutionEnvironment::Live")]
@@ -236,26 +236,28 @@ pub fn evaluate_live_execution_gates(
     now_unix_ms: u64,
     policy: &LiveDeploymentPolicy,
 ) -> Result<SpecHash, LiveGateError> {
-    // Gate 1: Compile-time feature gate (`binance-usdm-live-exec`).
-    if !live_execution_compiled() {
-        return Err(LiveGateError::FeatureUnavailable {
-            required_feature: "binance-usdm-live-exec",
-        });
+    // Gate 1: Compile-time feature gate (venue-isolated: `binance-usdm-live-exec` vs
+    // `polymarket-live-exec`).
+    let required_feature = match (spec.execution.venue, spec.execution.product) {
+        (Venue::Binance, Product::UsdM) => "binance-usdm-live-exec",
+        (Venue::Polymarket, Product::Prediction) => "polymarket-live-exec",
+        _ => return Err(LiveGateError::UnsupportedProfile),
+    };
+    if !live_execution_compiled_for(spec.execution.venue) {
+        return Err(LiveGateError::FeatureUnavailable { required_feature });
     }
 
     // Profile, static domain validation, and strategy check.
     if spec.kind != RunKind::Trading
         || spec.trading_profile != TradingProfile::Live
         || spec.execution.mode != ExecutionMode::Venue
-        || spec.execution.venue != Venue::Binance
-        || spec.execution.product != Product::UsdM
         || spec.execution.environment != Some(ExecutionEnvironment::Live)
     {
         return Err(LiveGateError::UnsupportedProfile);
     }
     if spec.data_clients.iter().any(|client| {
-        client.venue != Venue::Binance
-            || client.product != Product::UsdM
+        client.venue != spec.execution.venue
+            || client.product != spec.execution.product
             || client.environment != DataEnvironment::Live
             || client.market_data_profile != MarketDataProfile::PublicStream
             || client.credential_ref.is_some()
@@ -366,6 +368,16 @@ pub fn evaluate_live_execution_gates(
         return Err(LiveGateError::AccountNotAllowlisted);
     }
     for client in &spec.data_clients {
+        if client.instruments.is_empty() {
+            return Err(LiveGateError::InstrumentNotAllowlisted);
+        }
+        if client
+            .polymarket_discovery
+            .as_ref()
+            .is_some_and(|discovery| !discovery.is_empty())
+        {
+            return Err(LiveGateError::InstrumentNotAllowlisted);
+        }
         for instrument in &client.instruments {
             if !policy.allowed_instruments.contains(instrument) {
                 return Err(LiveGateError::InstrumentNotAllowlisted);
@@ -439,6 +451,24 @@ fn parse_positive_limit(raw: Option<&str>, field: &'static str) -> Result<Decima
 #[must_use]
 pub const fn live_execution_compiled() -> bool {
     cfg!(feature = "binance-usdm-live-exec")
+}
+
+#[must_use]
+pub const fn polymarket_live_execution_compiled() -> bool {
+    cfg!(feature = "polymarket-live-exec")
+}
+
+#[must_use]
+pub const fn any_live_execution_compiled() -> bool {
+    live_execution_compiled() || polymarket_live_execution_compiled()
+}
+
+#[must_use]
+pub const fn live_execution_compiled_for(venue: Venue) -> bool {
+    match venue {
+        Venue::Binance => live_execution_compiled(),
+        Venue::Polymarket => polymarket_live_execution_compiled(),
+    }
 }
 
 #[cfg(test)]
@@ -700,6 +730,209 @@ mod tests {
                     &over_ceiling,
                     1,
                     Some(&over_ceiling_approval),
+                    NOW_MS,
+                    &policy
+                ),
+                Err(LiveGateError::RiskLimitExceedsHardCeiling {
+                    field: "risk.limits.max_order_notional_usdt"
+                })
+            );
+        }
+    }
+
+    const SAMPLE_POLYMARKET_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    const ALT_POLYMARKET_ID: &str = "0x1111111111111111111111111111111111111111111111111111111111111111-123456789012345678901234567890.POLYMARKET";
+
+    fn valid_polymarket_live_spec() -> RunSpec {
+        RunSpec {
+            schema_version: 1,
+            run_id: RunId("live-polymarket-main".into()),
+            kind: RunKind::Trading,
+            trading_profile: TradingProfile::Live,
+            strategy: StrategyRef {
+                key: "smoke.exec-tester".into(),
+                version: "1.0.0".into(),
+            },
+            strategy_parameters: mountainsea_core::empty_strategy_parameters(),
+            data_clients: vec![DataClientSpec {
+                id: ClientId("polymarket-md".into()),
+                venue: Venue::Polymarket,
+                product: Product::Prediction,
+                environment: DataEnvironment::Live,
+                market_data_profile: MarketDataProfile::PublicStream,
+                instruments: vec![InstrumentId(SAMPLE_POLYMARKET_ID.into())],
+                subscriptions: vec![
+                    DataSubscription::Quotes,
+                    DataSubscription::Trades,
+                    DataSubscription::BookDeltas,
+                ],
+                credential_ref: None,
+                polymarket_discovery: None,
+            }],
+            execution: ExecutionSpec {
+                id: ClientId("polymarket-live-exec".into()),
+                mode: ExecutionMode::Venue,
+                venue: Venue::Polymarket,
+                product: Product::Prediction,
+                account_binding: AccountBinding("live:polymarket-main".into()),
+                environment: Some(ExecutionEnvironment::Live),
+                credential_ref: Some(SecretRef("secret:polymarket:live:main".into())),
+                oms_mode: Some(ExecutionOmsMode::Netting),
+                margin_mode: None,
+                default_leverage: None,
+                use_ws_trading: None,
+                reconciliation: None,
+                on_stop_policy: None,
+                live_approval_ref: Some(ApprovalRef("apr-live-001".into())),
+            },
+            risk_profile: "live-strict".into(),
+            risk_limits: Some(RiskLimitsSpec {
+                max_order_notional_usdt: Some("50.00".into()),
+                max_position_notional_usdt: Some("150.00".into()),
+                max_daily_loss_usdt: Some("25.00".into()),
+                max_orders_per_minute: Some(4),
+                allowed_sides: None,
+            }),
+        }
+    }
+
+    fn valid_polymarket_policy(armed: bool) -> LiveDeploymentPolicy {
+        LiveDeploymentPolicy::from_json_or_toml_str(
+            &format!(
+                r#"{{
+                    "schema_version": 1,
+                    "allowed_account_bindings": ["live:polymarket-main"],
+                    "allowed_instruments": ["{SAMPLE_POLYMARKET_ID}"],
+                    "hard_ceiling": {{
+                        "max_order_notional_usdt": "100.00",
+                        "max_position_notional_usdt": "250.00",
+                        "max_daily_loss_usdt": "50.00",
+                        "max_orders_per_minute": 6
+                    }}
+                }}"#
+            ),
+            armed,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn polymarket_four_layer_live_gates_enforce_feature_isolation_allowlists_and_ceilings() {
+        let spec = valid_polymarket_live_spec();
+        let policy = valid_polymarket_policy(true);
+        let approval = valid_approval(&spec, 1);
+
+        let result = evaluate_live_execution_gates(&spec, 1, Some(&approval), NOW_MS, &policy);
+
+        #[cfg(not(feature = "polymarket-live-exec"))]
+        {
+            assert_eq!(
+                result,
+                Err(LiveGateError::FeatureUnavailable {
+                    required_feature: "polymarket-live-exec",
+                })
+            );
+        }
+
+        #[cfg(feature = "polymarket-live-exec")]
+        {
+            assert_eq!(result, Ok(canonical_spec_hash(&spec)));
+
+            // Gate 2: missing & expired approval.
+            assert_eq!(
+                evaluate_live_execution_gates(&spec, 1, None, NOW_MS, &policy),
+                Err(LiveGateError::ApprovalMissing)
+            );
+            assert_eq!(
+                evaluate_live_execution_gates(
+                    &spec,
+                    1,
+                    Some(&approval),
+                    approval.expires_at_unix_ms,
+                    &policy
+                ),
+                Err(LiveGateError::ApprovalExpired)
+            );
+
+            // Gate 3: disarmed, account allowlist, instrument allowlist, and no discovery bypass.
+            assert_eq!(
+                evaluate_live_execution_gates(
+                    &spec,
+                    1,
+                    Some(&approval),
+                    NOW_MS,
+                    &valid_polymarket_policy(false)
+                ),
+                Err(LiveGateError::NotArmed)
+            );
+            let mut bad_inst = spec.clone();
+            bad_inst.data_clients[0].instruments = vec![InstrumentId(ALT_POLYMARKET_ID.into())];
+            let bad_inst_approval = valid_approval(&bad_inst, 1);
+            assert_eq!(
+                evaluate_live_execution_gates(
+                    &bad_inst,
+                    1,
+                    Some(&bad_inst_approval),
+                    NOW_MS,
+                    &policy
+                ),
+                Err(LiveGateError::InstrumentNotAllowlisted)
+            );
+            // Discovery-only Live spec (empty instruments) MUST be rejected by Gate 3.
+            let mut discovery_only = spec.clone();
+            discovery_only.data_clients[0].instruments.clear();
+            discovery_only.data_clients[0].polymarket_discovery =
+                Some(mountainsea_core::PolymarketDiscoverySpec {
+                    event_slugs: vec!["presidential-election-winner-2028".into()],
+                    market_slugs: vec![],
+                    series_ids: vec![],
+                    updown: None,
+                });
+            let discovery_approval = valid_approval(&discovery_only, 1);
+            assert_eq!(
+                evaluate_live_execution_gates(
+                    &discovery_only,
+                    1,
+                    Some(&discovery_approval),
+                    NOW_MS,
+                    &policy
+                ),
+                Err(LiveGateError::InstrumentNotAllowlisted)
+            );
+            // Explicit instrument + dynamic discovery MUST also be rejected in V1 Live policy.
+            let mut mixed_discovery = spec.clone();
+            mixed_discovery.data_clients[0].polymarket_discovery =
+                Some(mountainsea_core::PolymarketDiscoverySpec {
+                    event_slugs: vec!["presidential-election-winner-2028".into()],
+                    market_slugs: vec![],
+                    series_ids: vec![],
+                    updown: None,
+                });
+            let mixed_approval = valid_approval(&mixed_discovery, 1);
+            assert_eq!(
+                evaluate_live_execution_gates(
+                    &mixed_discovery,
+                    1,
+                    Some(&mixed_approval),
+                    NOW_MS,
+                    &policy
+                ),
+                Err(LiveGateError::InstrumentNotAllowlisted)
+            );
+
+            // Gate 4: hard risk ceiling enforcement.
+            let mut over_ceiling = spec.clone();
+            over_ceiling
+                .risk_limits
+                .as_mut()
+                .unwrap()
+                .max_order_notional_usdt = Some("100.01".into());
+            let over_approval = valid_approval(&over_ceiling, 1);
+            assert_eq!(
+                evaluate_live_execution_gates(
+                    &over_ceiling,
+                    1,
+                    Some(&over_approval),
                     NOW_MS,
                     &policy
                 ),

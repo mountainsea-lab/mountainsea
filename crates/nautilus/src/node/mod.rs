@@ -3,16 +3,17 @@
 use std::collections::HashSet;
 
 use mountainsea_core::{
-    ExecutionEnvironment, ExecutionMode, RunKind, RunSpec, SpecHash, TradingProfile,
+    ExecutionEnvironment, ExecutionMode, RunKind, RunSpec, SpecHash, TradingProfile, Venue,
     config::canonical_spec_hash,
 };
 
 use crate::{
     BuilderError, BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient,
     DataConnectionObserver, DataTransportOptions, ExecutionLifecycleObserver,
-    ObservedDataClientFactory, ObservedExecutionClientFactory, VenueExecutionCredentials,
-    build_binance_live_execution_client, build_binance_venue_execution_client,
-    build_data_client_with_transport, build_paper_execution_client,
+    LiveExecutionCredentials, ObservedDataClientFactory, ObservedExecutionClientFactory,
+    VenueExecutionCredentials, build_binance_live_execution_client,
+    build_binance_venue_execution_client, build_data_client_with_transport,
+    build_paper_execution_client, build_polymarket_live_execution_client,
 };
 
 enum BuiltExecutionClientKind {
@@ -306,6 +307,72 @@ pub fn build_live_clients_with_transport(
     })
 }
 
+/// Validates and builds venue-dispatched **Mainnet Live** data + execution factories/configs
+/// (Binance USD-M or Polymarket Prediction) without touching the network.
+///
+/// Callers MUST enforce all 4 Live safety gates before invoking this builder.
+pub fn build_live_clients_for_venue_with_transport(
+    spec: &RunSpec,
+    credentials: &LiveExecutionCredentials,
+    transport: &DataTransportOptions,
+) -> Result<PaperClientBuild, BuilderError> {
+    if spec.trading_profile != TradingProfile::Live
+        || spec.execution.mode != ExecutionMode::Venue
+        || spec.execution.environment != Some(ExecutionEnvironment::Live)
+    {
+        return Err(BuilderError::Unsupported {
+            path: "trading_profile",
+            value: "Live Mainnet Venue trading profile required",
+        });
+    }
+    validate_common_trading_spec(spec)?;
+    let data_clients = spec
+        .data_clients
+        .iter()
+        .map(|client| build_data_client_with_transport(client, transport))
+        .collect::<Result<Vec<_>, _>>()?;
+    let instruments = spec
+        .data_clients
+        .iter()
+        .flat_map(|client| client.instruments.iter().cloned())
+        .collect::<Vec<_>>();
+    let execution_client = match (spec.execution.venue, credentials) {
+        (Venue::Binance, LiveExecutionCredentials::Binance(binance_creds)) => {
+            build_binance_live_execution_client(
+                &spec.execution,
+                &instruments,
+                binance_creds,
+                transport,
+            )?
+        }
+        (Venue::Polymarket, LiveExecutionCredentials::Polymarket(pm_creds)) => {
+            let discovery = spec
+                .data_clients
+                .first()
+                .and_then(|client| client.polymarket_discovery.as_ref());
+            build_polymarket_live_execution_client(
+                &spec.execution,
+                &instruments,
+                discovery,
+                pm_creds,
+                transport,
+            )?
+        }
+        _ => {
+            return Err(BuilderError::Unsupported {
+                path: "credentials",
+                value: "credential carrier does not match execution venue",
+            });
+        }
+    };
+    Ok(PaperClientBuild {
+        spec: spec.clone(),
+        spec_hash: canonical_spec_hash(spec),
+        data_clients,
+        execution_client: BuiltExecutionClientKind::Venue(execution_client),
+    })
+}
+
 fn validate_common_trading_spec(spec: &RunSpec) -> Result<(), BuilderError> {
     let mut ids = HashSet::new();
     for id in spec
@@ -407,11 +474,14 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     }
     const PAPER_DELAY_POST_STOP_SECS: u64 = 2;
     const VENUE_DELAY_POST_STOP_SECS: u64 = 5;
+    const POLYMARKET_LIVE_DELAY_POST_STOP_SECS: u64 = 30;
     const PAPER_TIMEOUT_DISCONNECTION_SECS: u64 = 5;
+    const POLYMARKET_LIVE_TIMEOUT_DISCONNECTION_SECS: u64 = 30;
     const VENUE_TIMEOUT_CONNECTION_SECS: u64 = 30;
     const VENUE_TIMEOUT_RECONCILIATION_SECS: u64 = 30;
 
     let is_venue_exec = matches!(build.execution_client, BuiltExecutionClientKind::Venue(_));
+    let is_polymarket_venue_exec = is_venue_exec && build.spec.execution.venue == Venue::Polymarket;
     let logging_options = crate::logging::RuntimeLoggingOptions::from_env();
     let logger_config = logging_options.build_nautilus_logger_config(&build.spec.run_id.0);
     if let Some(summary) = logging_options.file_logging_summary(&build.spec.run_id.0) {
@@ -422,12 +492,18 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         Environment::Live,
     )?
     .with_logging(logger_config)
-    .with_delay_post_stop_secs(if is_venue_exec {
+    .with_delay_post_stop_secs(if is_polymarket_venue_exec {
+        POLYMARKET_LIVE_DELAY_POST_STOP_SECS
+    } else if is_venue_exec {
         VENUE_DELAY_POST_STOP_SECS
     } else {
         PAPER_DELAY_POST_STOP_SECS
     })
-    .with_timeout_disconnection_secs(PAPER_TIMEOUT_DISCONNECTION_SECS);
+    .with_timeout_disconnection_secs(if is_polymarket_venue_exec {
+        POLYMARKET_LIVE_TIMEOUT_DISCONNECTION_SECS
+    } else {
+        PAPER_TIMEOUT_DISCONNECTION_SECS
+    });
     let data_client_ids = build
         .data_clients
         .iter()
@@ -476,8 +552,12 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
                 position_check_interval_secs: rec.position_check_interval_secs.map(|s| s as f64),
                 ..Default::default()
             };
+            let risk_engine_venue = match build.spec.execution.venue {
+                Venue::Binance => NautilusVenue::new("BINANCE"),
+                Venue::Polymarket => NautilusVenue::new("POLYMARKET"),
+            };
             let risk_engine_config = LiveRiskEngineConfig {
-                full_position_exit_venues: vec![NautilusVenue::new("BINANCE")],
+                full_position_exit_venues: vec![risk_engine_venue],
                 ..Default::default()
             };
             venue_execution_client_ids.push(exec.client_id.clone());

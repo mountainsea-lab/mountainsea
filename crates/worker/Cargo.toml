@@ -27,6 +27,11 @@ binance-usdm-live-exec = [
   "binance-usdm-exec",
   "mountainsea-trading/binance-usdm-live-exec",
 ]
+polymarket-live-exec = [
+  "paper-live-node",
+  "polymarket-data",
+  "mountainsea-trading/polymarket-live-exec",
+]
 backtest-engine = ["dep:mountainsea-control", "mountainsea-backtest/backtest-engine"]
 parquet-catalog = ["backtest-engine", "mountainsea-backtest/parquet-catalog"]
 

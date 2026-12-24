@@ -13,14 +13,14 @@ use mountainsea_core::is_canonical_polymarket_instrument;
 use mountainsea_core::{
     AccountBinding, BarInterval, DataClientSpec, DataEnvironment, DataSubscription,
     ExecutionEnvironment, ExecutionMode, ExecutionSpec, InstrumentId as DomainInstrumentId,
-    MarketDataProfile, Product, Venue,
+    MarketDataProfile, PolymarketDiscoverySpec, Product, Venue,
 };
 #[cfg(feature = "binance-usdm-exec")]
 use mountainsea_core::{ExecutionMarginMode, ExecutionOmsMode};
 use nautilus_common::factories::{
     ClientConfig, DataClientFactory, ExecutionClientFactory, SimulatedExecutionClientFactory,
 };
-#[cfg(feature = "binance-usdm-exec")]
+#[cfg(any(feature = "binance-usdm-exec", feature = "polymarket-live-exec"))]
 use nautilus_core::string::secret::SecretString;
 use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
@@ -45,6 +45,16 @@ use nautilus_binance::{
     common::enums::{BinanceEnvironment, BinanceProductType},
     config::{BinanceDataClientConfig, BinanceInstrumentProviderConfig},
     factories::BinanceDataClientFactory,
+};
+#[cfg(feature = "polymarket-live-exec")]
+use nautilus_polymarket::{
+    common::{
+        credential::{Credential as PolymarketCredential, EvmPrivateKey},
+        enums::{PolymarketSignatureType, PolymarketSignerType},
+    },
+    config::PolymarketExecutionClientConfig,
+    factories::PolymarketExecutionClientFactory,
+    signing::eip712::OrderSigner,
 };
 #[cfg(feature = "polymarket-data")]
 use nautilus_polymarket::{
@@ -141,6 +151,294 @@ impl std::fmt::Debug for VenueExecutionCredentials {
 impl std::fmt::Display for VenueExecutionCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("VenueExecutionCredentials([REDACTED])")
+    }
+}
+
+/// EIP-712 wallet signature format for Polymarket CLOB order signing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolymarketWalletSignatureType {
+    /// Standard Externally Owned Account (`0`).
+    Eoa,
+    /// Magic Link / Email Proxy wallet (`1`).
+    PolyProxy,
+    /// Gnosis Safe multisig / legacy browser proxy wallet (`2`).
+    PolyGnosisSafe,
+    /// ERC-1271 Deposit Wallet (`3`, post-2026-05-04 accounts and delegated session keys).
+    Poly1271,
+}
+
+impl PolymarketWalletSignatureType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eoa => "eoa",
+            Self::PolyProxy => "poly_proxy",
+            Self::PolyGnosisSafe => "poly_gnosis_safe",
+            Self::Poly1271 => "poly_1271",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "eoa" => Some(Self::Eoa),
+            "poly_proxy" => Some(Self::PolyProxy),
+            "poly_gnosis_safe" => Some(Self::PolyGnosisSafe),
+            "poly_1271" => Some(Self::Poly1271),
+            _ => None,
+        }
+    }
+}
+
+/// Private key signing role for Polymarket CLOB execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PolymarketWalletSignerType {
+    #[default]
+    Owner,
+    Session,
+}
+
+impl PolymarketWalletSignerType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Session => "session",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw {
+            "owner" => Some(Self::Owner),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+}
+
+/// Process-local, zeroizing carrier for Polymarket Mainnet wallet + CLOB L2 credentials.
+///
+/// Never part of `RunSpec`, never cloneable or serializable, and fully redacted in diagnostics.
+pub struct PolymarketExecutionCredentials {
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    private_key: Zeroizing<String>,
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    api_key: Zeroizing<String>,
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    api_secret: Zeroizing<String>,
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    passphrase: Zeroizing<String>,
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    funder: Option<String>,
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    signature_type: PolymarketWalletSignatureType,
+    #[cfg_attr(not(feature = "polymarket-live-exec"), allow(dead_code))]
+    signer_type: PolymarketWalletSignerType,
+}
+
+impl PolymarketExecutionCredentials {
+    /// Constructs and validates Polymarket wallet + CLOB L2 credentials without echoing secret
+    /// values on error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        private_key: impl Into<String>,
+        api_key: impl Into<String>,
+        api_secret: impl Into<String>,
+        passphrase: impl Into<String>,
+        funder: Option<String>,
+        signature_type: PolymarketWalletSignatureType,
+        signer_type: PolymarketWalletSignerType,
+    ) -> Result<Self, BuilderError> {
+        let raw_pk = Zeroizing::new(private_key.into());
+        let pk_trimmed = raw_pk.trim();
+        let hex_body = pk_trimmed
+            .strip_prefix("0x")
+            .or_else(|| pk_trimmed.strip_prefix("0X"))
+            .unwrap_or(pk_trimmed);
+        if hex_body.len() != 64 || !hex_body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.private_key",
+                value: "Polymarket private_key must be a 32-byte (64 hex chars) EVM key",
+            });
+        }
+        let private_key = Zeroizing::new(format!("0x{}", hex_body.to_ascii_lowercase()));
+
+        let api_key = Zeroizing::new(api_key.into());
+        if api_key.trim().is_empty()
+            || api_key.len() != api_key.trim().len()
+            || api_key
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.api_key",
+                value: "Polymarket api_key must be non-empty and free of whitespace or control chars",
+            });
+        }
+
+        let api_secret = Zeroizing::new(api_secret.into());
+        if api_secret.trim().is_empty()
+            || api_secret.len() != api_secret.trim().len()
+            || !api_secret.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'=' | b'+' | b'/')
+            })
+        {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.api_secret",
+                value: "Polymarket api_secret must be a non-empty base64 string",
+            });
+        }
+
+        let passphrase = Zeroizing::new(passphrase.into());
+        if passphrase.trim().is_empty()
+            || passphrase.chars().any(|ch| ch.is_control() || ch == '\0')
+        {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.passphrase",
+                value: "Polymarket passphrase must be non-empty and free of control chars",
+            });
+        }
+
+        let normalized_funder = match funder {
+            None => None,
+            Some(raw_funder) => {
+                let trimmed = raw_funder.trim();
+                let body = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"));
+                let Some(hex_addr) = body else {
+                    return Err(BuilderError::Unsupported {
+                        path: "credentials.funder",
+                        value: "Polymarket funder must be a 0x-prefixed 40-hex EVM address",
+                    });
+                };
+                if hex_addr.len() != 40 || !hex_addr.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(BuilderError::Unsupported {
+                        path: "credentials.funder",
+                        value: "Polymarket funder must be a 0x-prefixed 40-hex EVM address",
+                    });
+                }
+                Some(format!("0x{}", hex_addr.to_ascii_lowercase()))
+            }
+        };
+
+        if matches!(
+            signature_type,
+            PolymarketWalletSignatureType::PolyProxy
+                | PolymarketWalletSignatureType::PolyGnosisSafe
+                | PolymarketWalletSignatureType::Poly1271
+        ) && normalized_funder.is_none()
+        {
+            return Err(BuilderError::Unsupported {
+                path: "credentials.funder",
+                value: "poly_proxy, poly_gnosis_safe, and poly_1271 require an explicit funder address",
+            });
+        }
+
+        if signer_type == PolymarketWalletSignerType::Session {
+            if signature_type != PolymarketWalletSignatureType::Poly1271 {
+                return Err(BuilderError::Unsupported {
+                    path: "credentials.signer_type",
+                    value: "session signer requires signature_type = poly_1271",
+                });
+            }
+            if normalized_funder.is_none() {
+                return Err(BuilderError::Unsupported {
+                    path: "credentials.funder",
+                    value: "session signer requires an explicit Deposit Wallet funder address",
+                });
+            }
+        }
+
+        Ok(Self {
+            private_key,
+            api_key,
+            api_secret,
+            passphrase,
+            funder: normalized_funder,
+            signature_type,
+            signer_type,
+        })
+    }
+
+    #[must_use]
+    pub const fn signature_type(&self) -> PolymarketWalletSignatureType {
+        self.signature_type
+    }
+
+    #[must_use]
+    pub const fn signer_type(&self) -> PolymarketWalletSignerType {
+        self.signer_type
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    pub(crate) fn private_key(&self) -> &str {
+        self.private_key.as_str()
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    pub(crate) fn api_key(&self) -> &str {
+        self.api_key.as_str()
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    pub(crate) fn api_secret(&self) -> &str {
+        self.api_secret.as_str()
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    pub(crate) fn passphrase(&self) -> &str {
+        self.passphrase.as_str()
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    pub(crate) fn funder(&self) -> Option<&str> {
+        self.funder.as_deref()
+    }
+}
+
+impl std::fmt::Debug for PolymarketExecutionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolymarketExecutionCredentials")
+            .field("private_key", &"[REDACTED]")
+            .field("api_key", &"[REDACTED]")
+            .field("api_secret", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
+            .field("has_funder", &self.funder.is_some())
+            .field("signature_type", &self.signature_type)
+            .field("signer_type", &self.signer_type)
+            .finish()
+    }
+}
+
+impl std::fmt::Display for PolymarketExecutionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PolymarketExecutionCredentials([REDACTED])")
+    }
+}
+
+/// Venue-dispatched, worker-local zeroizing credential carrier for Mainnet Live execution.
+pub enum LiveExecutionCredentials {
+    Binance(VenueExecutionCredentials),
+    Polymarket(PolymarketExecutionCredentials),
+}
+
+impl std::fmt::Debug for LiveExecutionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Binance(creds) => std::fmt::Debug::fmt(creds, f),
+            Self::Polymarket(creds) => std::fmt::Debug::fmt(creds, f),
+        }
+    }
+}
+
+impl std::fmt::Display for LiveExecutionCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Binance(_) => f.write_str("LiveExecutionCredentials::Binance([REDACTED])"),
+            Self::Polymarket(_) => f.write_str("LiveExecutionCredentials::Polymarket([REDACTED])"),
+        }
     }
 }
 
@@ -740,6 +1038,22 @@ pub fn map_account_binding_to_nautilus_id(
     binding: &AccountBinding,
     environment: ExecutionEnvironment,
 ) -> Result<AccountId, BuilderError> {
+    map_venue_account_binding_to_nautilus_id("BINANCE", binding, environment)
+}
+
+/// Deterministically maps a logical Polymarket [`AccountBinding`] into a valid Nautilus
+/// [`AccountId`] (`POLYMARKET-LIVE_<SANITIZED_TAG>`).
+pub fn map_polymarket_account_binding_to_nautilus_id(
+    binding: &AccountBinding,
+) -> Result<AccountId, BuilderError> {
+    map_venue_account_binding_to_nautilus_id("POLYMARKET", binding, ExecutionEnvironment::Live)
+}
+
+fn map_venue_account_binding_to_nautilus_id(
+    venue_prefix: &str,
+    binding: &AccountBinding,
+    environment: ExecutionEnvironment,
+) -> Result<AccountId, BuilderError> {
     let raw = binding.0.trim();
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err(BuilderError::Unsupported {
@@ -773,7 +1087,7 @@ pub fn map_account_binding_to_nautilus_id(
             value: "account binding must contain at least one ASCII alphanumeric character",
         });
     }
-    let formatted = format!("BINANCE-{env_tag}_{sanitized}");
+    let formatted = format!("{venue_prefix}-{env_tag}_{sanitized}");
     AccountId::new_checked(formatted).map_err(|_| BuilderError::Unsupported {
         path: "account_binding",
         value: "account binding cannot map to a valid Nautilus AccountId",
@@ -1128,5 +1442,224 @@ pub fn build_binance_live_execution_client(
     Err(BuilderError::FeatureUnavailable {
         capability: "Binance USD-M Live execution",
         required_feature: "binance-usdm-live-exec",
+    })
+}
+
+/// Constructs a Polymarket **Mainnet Live** execution client config and factory without touching
+/// the network.
+///
+/// Compiled ONLY behind the opt-in `polymarket-live-exec` Cargo feature. Injects every wallet
+/// credential and resolved funder explicitly (`Some(...)`) so upstream `nautilus-polymarket` can
+/// never fall back to ambient `POLYMARKET_*` environment variables. Shares `instrument_config`
+/// (`load_ids` + optional discovery) so startup reconciliation stays strictly scoped.
+///
+/// Callers MUST enforce all 4 Live safety gates before invoking this builder.
+#[allow(clippy::needless_return)]
+pub fn build_polymarket_live_execution_client(
+    spec: &ExecutionSpec,
+    instruments: &[DomainInstrumentId],
+    #[allow(unused_variables)] discovery: Option<&PolymarketDiscoverySpec>,
+    #[allow(unused_variables)] credentials: &PolymarketExecutionCredentials,
+    #[allow(unused_variables)] transport: &DataTransportOptions,
+) -> Result<BuiltVenueExecutionClient, BuilderError> {
+    if spec.id.0.trim().is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "id",
+            value: "client ID must not be empty",
+        });
+    }
+    if spec.mode != ExecutionMode::Venue {
+        return Err(BuilderError::Unsupported {
+            path: "mode",
+            value: "Polymarket live execution builder requires ExecutionMode::Venue",
+        });
+    }
+    if spec.venue != Venue::Polymarket || spec.product != Product::Prediction {
+        return Err(BuilderError::Unsupported {
+            path: "venue/product",
+            value: "Polymarket Prediction live execution only",
+        });
+    }
+    if spec.environment != Some(ExecutionEnvironment::Live) {
+        return Err(BuilderError::Unsupported {
+            path: "environment",
+            value: "Polymarket live execution builder requires ExecutionEnvironment::Live",
+        });
+    }
+    if spec.live_approval_ref.is_none() {
+        return Err(BuilderError::Unsupported {
+            path: "live_approval_ref",
+            value: "Polymarket live execution requires an explicit live_approval_ref",
+        });
+    }
+    if instruments.is_empty() {
+        return Err(BuilderError::Unsupported {
+            path: "instruments",
+            value: "Polymarket live execution requires at least one explicit instrument",
+        });
+    }
+    if !compiled_capabilities().contains(Capability::PolymarketLiveExecution) {
+        return Err(BuilderError::FeatureUnavailable {
+            capability: "Polymarket Live execution",
+            required_feature: "polymarket-live-exec",
+        });
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    {
+        let mut parsed_load_ids = Vec::with_capacity(instruments.len());
+        for instrument in instruments {
+            if !is_canonical_polymarket_instrument(&instrument.0) {
+                return Err(BuilderError::Unsupported {
+                    path: "instruments",
+                    value: "Polymarket requires canonical <0x64-hex-condition_id>-<decimal-token_id>.POLYMARKET instrument IDs",
+                });
+            }
+            let nautilus_id = NautilusInstrumentId::from_str(&instrument.0).map_err(|_| {
+                BuilderError::InvalidInstrument {
+                    client_id: spec.id.0.clone(),
+                }
+            })?;
+            parsed_load_ids.push(nautilus_id);
+        }
+
+        // Offline cryptographic sanity check on private key + URL-safe base64 L2 credential
+        // without touching the network or falling back to ambient env vars.
+        let evm_pk = EvmPrivateKey::new(credentials.private_key()).map_err(|_| {
+            BuilderError::Unsupported {
+                path: "credentials.private_key",
+                value: "invalid Polymarket EVM private key",
+            }
+        })?;
+        let signer = OrderSigner::new(&evm_pk).map_err(|_| BuilderError::Unsupported {
+            path: "credentials.private_key",
+            value: "failed to derive signer address from Polymarket private key",
+        })?;
+        let signer_address = format!("{:#x}", signer.address());
+
+        let _ = PolymarketCredential::new(
+            SecretString::from(credentials.api_key().to_owned()),
+            SecretString::from(credentials.api_secret().to_owned()),
+            SecretString::from(credentials.passphrase().to_owned()),
+        )
+        .map_err(|_| BuilderError::Unsupported {
+            path: "credentials.api_secret",
+            value: "Polymarket api_secret must be valid URL-safe base64",
+        })?;
+
+        // Always inject an explicit `Some(funder)` so upstream `Secrets::resolve` can NEVER fall
+        // back to `POLYMARKET_FUNDER` from ambient process env.
+        let explicit_funder = match credentials.signature_type() {
+            PolymarketWalletSignatureType::Eoa => {
+                if let Some(funder) = credentials.funder()
+                    && !funder.eq_ignore_ascii_case(&signer_address)
+                {
+                    return Err(BuilderError::Unsupported {
+                        path: "credentials.funder",
+                        value: "Eoa signature_type requires funder to match the signing address",
+                    });
+                }
+                signer_address
+            }
+            PolymarketWalletSignatureType::PolyProxy
+            | PolymarketWalletSignatureType::PolyGnosisSafe
+            | PolymarketWalletSignatureType::Poly1271 => {
+                let funder = credentials.funder().ok_or(BuilderError::Unsupported {
+                    path: "credentials.funder",
+                    value: "smart-wallet signature_type requires an explicit funder address",
+                })?;
+                if funder.eq_ignore_ascii_case(&signer_address) {
+                    return Err(BuilderError::Unsupported {
+                        path: "credentials.funder",
+                        value: "smart-wallet funder must differ from the signing address",
+                    });
+                }
+                funder.to_owned()
+            }
+        };
+
+        let signature_type = match credentials.signature_type() {
+            PolymarketWalletSignatureType::Eoa => PolymarketSignatureType::Eoa,
+            PolymarketWalletSignatureType::PolyProxy => PolymarketSignatureType::PolyProxy,
+            PolymarketWalletSignatureType::PolyGnosisSafe => {
+                PolymarketSignatureType::PolyGnosisSafe
+            }
+            PolymarketWalletSignatureType::Poly1271 => PolymarketSignatureType::Poly1271,
+        };
+        let signer_type = match credentials.signer_type() {
+            PolymarketWalletSignerType::Owner => PolymarketSignerType::Owner,
+            PolymarketWalletSignerType::Session => PolymarketSignerType::Session,
+        };
+
+        let (event_slugs, market_slugs, event_slug_builder, series_ids) = if let Some(disc) =
+            discovery
+        {
+            let event_slugs = (!disc.event_slugs.is_empty()).then(|| disc.event_slugs.clone());
+            let market_slugs = (!disc.market_slugs.is_empty()).then(|| disc.market_slugs.clone());
+            let series_ids = (!disc.series_ids.is_empty()).then(|| disc.series_ids.clone());
+            let event_slug_builder =
+                disc.updown
+                    .as_ref()
+                    .map(|updown| PolymarketUpDownEventSlugConfig {
+                        assets: updown.assets.clone(),
+                        interval_mins: updown.interval_mins,
+                        periods: updown.periods,
+                        start_offset_periods: updown.start_offset_periods,
+                    });
+            (event_slugs, market_slugs, event_slug_builder, series_ids)
+        } else {
+            (None, None, None, None)
+        };
+
+        let instrument_config = PolymarketInstrumentProviderConfig {
+            load_all: false,
+            load_ids: Some(parsed_load_ids),
+            event_slugs,
+            market_slugs,
+            event_slug_builder,
+            series_ids,
+            ..Default::default()
+        };
+
+        let account_id = map_polymarket_account_binding_to_nautilus_id(&spec.account_binding)?;
+        let config = PolymarketExecutionClientConfig {
+            account_id,
+            private_key: Some(SecretString::from(credentials.private_key().to_owned())),
+            api_key: Some(SecretString::from(credentials.api_key().to_owned())),
+            api_secret: Some(SecretString::from(credentials.api_secret().to_owned())),
+            passphrase: Some(SecretString::from(credentials.passphrase().to_owned())),
+            funder: Some(explicit_funder),
+            signature_type,
+            signer_type,
+            proxy_url: transport
+                .proxy_url()
+                .map(|proxy| proxy.expose().to_owned().into()),
+            heartbeat_enabled: false,
+            instrument_config: Some(instrument_config),
+            ..Default::default()
+        };
+        config
+            .validate()
+            .map_err(|_| BuilderError::InvalidAdapterConfig {
+                client_id: spec.id.0.clone(),
+                adapter: "polymarket live execution",
+            })?;
+        let _ = config
+            .validated_proxy_url()
+            .map_err(|_| BuilderError::InvalidProxyUrl)?;
+
+        Ok(BuiltVenueExecutionClient {
+            client_id: spec.id.0.clone(),
+            environment: ExecutionEnvironment::Live,
+            factory: Box::new(PolymarketExecutionClientFactory),
+            config: Box::new(config),
+            position_mode_guard: None,
+        })
+    }
+
+    #[cfg(not(feature = "polymarket-live-exec"))]
+    Err(BuilderError::FeatureUnavailable {
+        capability: "Polymarket Live execution",
+        required_feature: "polymarket-live-exec",
     })
 }

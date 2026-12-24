@@ -1,0 +1,64 @@
+# Example Polymarket Prediction Market Mainnet Live Stage-1 connectivity run specification.
+#
+# SAFETY NOTICE:
+# - Polymarket has NO official Testnet or Demo CLOB. For zero-risk market data & local simulated
+#   trading, use `examples/polymarket-paper-smoke.toml` (Paper + Cash pUSD Sandbox).
+# - Zero credentials live in this file; `credential_ref` is an opaque reference resolved strictly
+#   in-process by `ScopedFileSecretProvider` (see `ops/polymarket-live-secrets.example`).
+# - Uses the order-free `smoke.exec-tester@1.0.0` strategy for Stage-1 Mainnet connectivity,
+#   CLOB L2 + EIP-712 authentication, startup reconciliation, and 30s bounded shutdown verification
+#   (zero orders submitted).
+# - Mainnet Live requires explicit canonical `<condition_id>-<token_id>.POLYMARKET` instruments
+#   matching `ops/polymarket-live-policy.example.json` (dynamic discovery is rejected in Live V1).
+# - Rejected unless ALL 4 Live safety gates pass:
+#     1. Compiled with opt-in `--features polymarket-live-exec`
+#     2. Persisted unexpired control-plane approval matching exact `(run_id, generation, spec_hash)`
+#     3. `MOUNTAINSEA_LIVE_EXECUTION_ARMED=true` + account & instrument allowlisted in `live-policy.json`
+#     4. All 4 explicit `risk.limits` configured within deployment `hard_ceiling`
+
+schema_version = 1
+run_id = "example-polymarket-live-stage1"
+trading_profile = "live"
+
+[strategy]
+key = "smoke.exec-tester"
+version = "1.0.0"
+
+[[clients.data]]
+id = "polymarket-live-md"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+market_data_profile = "public_stream"
+instruments = [
+  "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET",
+]
+subscriptions = ["quotes", "trades", "book_deltas"]
+
+[clients.execution]
+id = "polymarket-live-exec"
+mode = "venue"
+venue = "polymarket"
+product = "prediction"
+environment = "live"
+account_binding = "live:polymarket-main"
+credential_ref = "secret:polymarket:live:main"
+oms_mode = "netting"
+on_stop_policy = "cancel_open_orders"
+live_approval_ref = "apr-polymarket-live-stage1-placeholder"
+
+[clients.execution.reconciliation]
+enabled = true
+lookback_mins = 60
+open_check_interval_secs = 10
+position_check_interval_secs = 30
+
+[risk]
+profile = "live-strict"
+
+[risk.limits]
+max_order_notional_usdt = "25.00"
+max_position_notional_usdt = "100.00"
+max_daily_loss_usdt = "20.00"
+max_orders_per_minute = 4
+allowed_sides = "both"

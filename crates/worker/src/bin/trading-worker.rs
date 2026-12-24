@@ -14,8 +14,10 @@ use mountainsea_control::{
     RunRecord, RuntimeCommandAck, RuntimeControlAction, WorkerHeartbeatCommand,
     WorkerHeartbeatResult, WorkerStateProjection,
 };
-use mountainsea_core::{ApprovalRef, ExecutionEnvironment, RunId, RunState};
-use mountainsea_trading::{LiveApprovalSnapshot, LiveDeploymentPolicy, live_execution_compiled};
+use mountainsea_core::{ApprovalRef, ExecutionEnvironment, ExecutionMode, RunId, RunState, Venue};
+use mountainsea_trading::{
+    LiveApprovalSnapshot, LiveDeploymentPolicy, ShutdownConfig, any_live_execution_compiled,
+};
 use mountainsea_worker::secrets::{
     ClientAuthorization, OpaqueAuthorizationRef, RunFence, ScopedFileSecretProvider,
     WorkerAuthorizationContext,
@@ -900,10 +902,10 @@ fn run_control_live(
     worker_id: Option<String>,
     lease_ttl_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Gate 1: Fail fast BEFORE claiming or touching secrets if binance-usdm-live-exec is absent.
-    if !live_execution_compiled() {
+    // Gate 1: Fail fast BEFORE claiming or touching secrets if no Mainnet Live feature is compiled.
+    if !any_live_execution_compiled() {
         return Err(
-            "Binance USD-M Live execution is not compiled into this worker binary (rebuild with --features binance-usdm-live-exec)".into(),
+            "Mainnet Live execution is not compiled into this worker binary (rebuild with --features binance-usdm-live-exec or --features polymarket-live-exec)".into(),
         );
     }
 
@@ -918,7 +920,7 @@ fn run_control_live(
     }
 
     let secrets_path = resolve_secrets_path(secrets_file).ok_or(
-        "live-control-run requires --secrets-file <live-secrets.toml> or MOUNTAINSEA_SECRETS_FILE (never reads ambient BINANCE_* env vars)",
+        "live-control-run requires --secrets-file <live-secrets.toml> or MOUNTAINSEA_SECRETS_FILE (never reads ambient BINANCE_* or POLYMARKET_* env vars)",
     )?;
     let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
     let control = WorkerControlClient::from_endpoint(endpoint)?;
@@ -1027,10 +1029,15 @@ fn run_control_live(
         }
     };
 
+    let mode_label = match prepared.spec().execution.venue {
+        Venue::Binance => "Live/BinanceMainnet",
+        Venue::Polymarket => "Live/PolymarketMainnet",
+    };
+
     drive_claimed_trading_run(
         control,
         prepared,
-        "Live/BinanceMainnet",
+        mode_label,
         run_id,
         generation,
         spec_hash,
@@ -1335,9 +1342,20 @@ fn drive_claimed_trading_run(
         poll_interval: Duration::from_millis(poll_ms),
     };
 
-    let outcome = match prepared
-        .run_blocking_with_hooks(mountainsea_trading::ShutdownConfig::default(), hooks)
+    // Upstream Polymarket Live execution requires 30s post-stop / disconnection timeouts so
+    // pending Polygon on-chain settlement events can drain before LiveNode stops.
+    let shutdown_config = if prepared.spec().execution.venue == Venue::Polymarket
+        && prepared.spec().execution.mode == ExecutionMode::Venue
     {
+        ShutdownConfig {
+            stop_deadline: Duration::from_secs(45),
+            finalization_grace: Duration::from_secs(10),
+        }
+    } else {
+        ShutdownConfig::default()
+    };
+
+    let outcome = match prepared.run_blocking_with_hooks(shutdown_config, hooks) {
         Ok(outcome) => outcome,
         Err(error) => {
             let reason = error.to_string();

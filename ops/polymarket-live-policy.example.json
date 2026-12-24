@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "allowed_account_bindings": [
+    "live:polymarket-main"
+  ],
+  "allowed_instruments": [
+    "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET"
+  ],
+  "hard_ceiling": {
+    "max_order_notional_usdt": "50.00",
+    "max_position_notional_usdt": "150.00",
+    "max_daily_loss_usdt": "25.00",
+    "max_orders_per_minute": 6
+  }
+}

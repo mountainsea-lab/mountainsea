@@ -23,7 +23,7 @@ use mountainsea_core::{
 };
 use mountainsea_trading::{
     DataTransportOptions, LiveApprovalSnapshot, LiveDeploymentPolicy, LiveGateError,
-    live_execution_compiled,
+    any_live_execution_compiled, live_execution_compiled, polymarket_live_execution_compiled,
 };
 use mountainsea_worker::{
     bootstrap::{LiveWorkerPrepareError, prepare_live_worker},
@@ -603,14 +603,14 @@ allowed_account_binding = "live:btc-main"
         .unwrap();
     assert!(!disarmed_run.status.success());
     let stderr = String::from_utf8_lossy(&disarmed_run.stderr);
-    if live_execution_compiled() {
+    if any_live_execution_compiled() {
         assert!(
             stderr.contains("MOUNTAINSEA_LIVE_EXECUTION_ARMED"),
             "expected disarmed error, got: {stderr}"
         );
     } else {
         assert!(
-            stderr.contains("binance-usdm-live-exec"),
+            stderr.contains("binance-usdm-live-exec") && stderr.contains("polymarket-live-exec"),
             "expected missing feature error, got: {stderr}"
         );
     }
@@ -709,4 +709,285 @@ fn ops_zero_secret_live_policy_and_secrets_templates_parse_cleanly_and_default_d
         ScopedFileSecretProvider::from_toml_str(&live_secrets_text, Duration::from_secs(60))
             .expect("ops/binance-live-secrets.example must parse cleanly");
     let _ = provider;
+
+    // Verify Polymarket zero-secret Live policy, secrets template, and example run spec.
+    let pm_policy_path = repo_root.join("ops/polymarket-live-policy.example.json");
+    let pm_policy = LiveDeploymentPolicy::from_file(&pm_policy_path, false)
+        .expect("ops/polymarket-live-policy.example.json must remain valid schema_version=1");
+    assert!(!pm_policy.armed);
+    assert!(
+        pm_policy
+            .allowed_account_bindings
+            .contains(&AccountBinding("live:polymarket-main".into()))
+    );
+    assert_eq!(pm_policy.allowed_instruments.len(), 1);
+
+    let pm_secrets_text = fs::read_to_string(repo_root.join("ops/polymarket-live-secrets.example"))
+        .expect("ops/polymarket-live-secrets.example must exist");
+    let pm_provider =
+        ScopedFileSecretProvider::from_toml_str(&pm_secrets_text, Duration::from_secs(60))
+            .expect("ops/polymarket-live-secrets.example must parse cleanly");
+    let _ = pm_provider;
+
+    let pm_spec_text = fs::read_to_string(repo_root.join("examples/polymarket-live.example.toml"))
+        .expect("examples/polymarket-live.example.toml must exist");
+    let pm_spec = mountainsea_core::config::parse_local_run_file_safe(&pm_spec_text)
+        .expect("examples/polymarket-live.example.toml must parse cleanly");
+    mountainsea_core::config::validate_static(&pm_spec)
+        .expect("examples/polymarket-live.example.toml must pass static validation");
+}
+
+#[test]
+fn polymarket_live_worker_enforces_four_gates_and_prepares_offline_with_wallet_secrets() {
+    const SAMPLE_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    const PK_SENTINEL: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const KEY_SENTINEL: &str = "PM_OFFLINE_LIVE_KEY_123456";
+    const SECRET_SENTINEL: &str = "dGVzdF9wb2x5bWFya2V0X3NlY3JldF8wMDE=";
+    const PASS_SENTINEL: &str = "PM_OFFLINE_LIVE_PASS_123456";
+    const FUNDER_ADDR: &str = "0x2222222222222222222222222222222222222222";
+
+    let spec = RunSpec {
+        schema_version: 1,
+        run_id: RunId("live-polymarket-safety-matrix".into()),
+        kind: RunKind::Trading,
+        trading_profile: TradingProfile::Live,
+        strategy: StrategyRef {
+            key: "smoke.exec-tester".into(),
+            version: "1.0.0".into(),
+        },
+        strategy_parameters: mountainsea_core::empty_strategy_parameters(),
+        data_clients: vec![DataClientSpec {
+            id: ClientId("polymarket-live-md".into()),
+            venue: Venue::Polymarket,
+            product: Product::Prediction,
+            environment: DataEnvironment::Live,
+            market_data_profile: MarketDataProfile::PublicStream,
+            instruments: vec![InstrumentId(SAMPLE_ID.into())],
+            subscriptions: vec![
+                DataSubscription::Quotes,
+                DataSubscription::Trades,
+                DataSubscription::BookDeltas,
+            ],
+            credential_ref: None,
+            polymarket_discovery: None,
+        }],
+        execution: ExecutionSpec {
+            id: ClientId("polymarket-live-exec".into()),
+            mode: ExecutionMode::Venue,
+            venue: Venue::Polymarket,
+            product: Product::Prediction,
+            account_binding: AccountBinding("live:polymarket-main".into()),
+            environment: Some(ExecutionEnvironment::Live),
+            credential_ref: Some(SecretRef("secret:polymarket:live:main".into())),
+            oms_mode: Some(ExecutionOmsMode::Netting),
+            margin_mode: None,
+            default_leverage: None,
+            use_ws_trading: None,
+            reconciliation: None,
+            on_stop_policy: Some(StopExecutionPolicy::CancelOpenOrders),
+            live_approval_ref: Some(ApprovalRef("apr-live-matrix-001".into())),
+        },
+        risk_profile: "live-strict".into(),
+        risk_limits: Some(RiskLimitsSpec {
+            max_order_notional_usdt: Some("25.00".into()),
+            max_position_notional_usdt: Some("100.00".into()),
+            max_daily_loss_usdt: Some("20.00".into()),
+            max_orders_per_minute: Some(4),
+            allowed_sides: None,
+        }),
+    };
+    let policy_json = format!(
+        r#"{{
+  "schema_version": 1,
+  "allowed_account_bindings": ["live:polymarket-main"],
+  "allowed_instruments": ["{SAMPLE_ID}"],
+  "hard_ceiling": {{
+    "max_order_notional_usdt": "50.00",
+    "max_position_notional_usdt": "150.00",
+    "max_daily_loss_usdt": "25.00",
+    "max_orders_per_minute": 6
+  }}
+}}"#
+    );
+    let policy = LiveDeploymentPolicy::from_json_or_toml_str(&policy_json, true).unwrap();
+    let approval = valid_approval(&spec, 1);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let fence = RunFence {
+        generation: 1,
+        spec_hash: canonical_spec_hash(&spec),
+    };
+    let counting_provider = CountingSecretProvider::new();
+
+    if !polymarket_live_execution_compiled() {
+        let err = match prepare_live_worker(
+            spec.clone(),
+            1,
+            Some(&approval),
+            NOW_MS,
+            &policy,
+            deadline,
+            fence,
+            worker_auth(&spec, deadline),
+            &counting_provider,
+            &DataTransportOptions::new(),
+        ) {
+            Ok(_) => panic!("expected Gate 1 FeatureUnavailable for Polymarket"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            LiveWorkerPrepareError::Gate(LiveGateError::FeatureUnavailable {
+                required_feature: "polymarket-live-exec",
+            })
+        );
+        assert_eq!(counting_provider.resolve_calls.load(Ordering::SeqCst), 0);
+        return;
+    }
+
+    // Gate 3 disarmed must reject BEFORE touching secret provider.
+    let disarmed = LiveDeploymentPolicy::from_json_or_toml_str(&policy_json, false).unwrap();
+    let err = match prepare_live_worker(
+        spec.clone(),
+        1,
+        Some(&approval),
+        NOW_MS,
+        &disarmed,
+        deadline,
+        fence,
+        worker_auth(&spec, deadline),
+        &counting_provider,
+        &DataTransportOptions::new(),
+    ) {
+        Ok(_) => panic!("disarmed policy must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err, LiveWorkerPrepareError::Gate(LiveGateError::NotArmed));
+    assert_eq!(counting_provider.resolve_calls.load(Ordering::SeqCst), 0);
+
+    // Cross-venue Binance Live secret must be rejected with ScopeMismatch and zero echo.
+    let wrong_provider = ScopedFileSecretProvider::from_toml_str(
+        r#"
+schema_version = 1
+
+[secrets."secret:polymarket:live:main"]
+api_key = "BINANCE_WRONG_VENUE_KEY_SENTINEL"
+api_secret = "BINANCE_WRONG_VENUE_SECRET_SENTINEL"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:polymarket-main"
+allowed_venue = "binance"
+allowed_product = "usd_m"
+allowed_purpose = "execution"
+"#,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let cross_err = match prepare_live_worker(
+        spec.clone(),
+        1,
+        Some(&approval),
+        NOW_MS,
+        &policy,
+        deadline,
+        fence,
+        worker_auth(&spec, deadline),
+        &wrong_provider,
+        &DataTransportOptions::new(),
+    ) {
+        Ok(_) => panic!("cross-venue secret must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        cross_err,
+        LiveWorkerPrepareError::Secret(SecretError::ScopeMismatch)
+    ));
+    let cross_msg = format!("{cross_err} {cross_err:?}");
+    assert!(!cross_msg.contains("BINANCE_WRONG_VENUE_KEY_SENTINEL"));
+    assert!(!cross_msg.contains("BINANCE_WRONG_VENUE_SECRET_SENTINEL"));
+
+    // Valid Polymarket poly_1271 Live secret prepares strictly offline without starting LiveNode.
+    let pm_provider = ScopedFileSecretProvider::from_toml_str(
+        &format!(
+            r#"
+schema_version = 1
+
+[secrets."secret:polymarket:live:main"]
+private_key = "{PK_SENTINEL}"
+api_key = "{KEY_SENTINEL}"
+api_secret = "{SECRET_SENTINEL}"
+passphrase = "{PASS_SENTINEL}"
+funder = "{FUNDER_ADDR}"
+signature_type = "poly_1271"
+signer_type = "owner"
+allowed_profile = "live"
+allowed_environment = "live"
+allowed_account_binding = "live:polymarket-main"
+allowed_venue = "polymarket"
+allowed_product = "prediction"
+allowed_purpose = "execution"
+"#
+        ),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let bootstrap = prepare_live_worker(
+        spec.clone(),
+        1,
+        Some(&approval),
+        NOW_MS,
+        &policy,
+        deadline,
+        fence,
+        worker_auth(&spec, deadline),
+        &pm_provider,
+        &DataTransportOptions::new(),
+    )
+    .expect(
+        "offline Polymarket Live preparation should succeed when all 4 gates + wallet secret pass",
+    );
+    assert_eq!(bootstrap.generation(), 1);
+    assert_eq!(bootstrap.spec_hash(), canonical_spec_hash(&spec));
+    assert_eq!(
+        bootstrap.registrations().data_client_ids(),
+        ["polymarket-live-md"]
+    );
+    assert_eq!(
+        bootstrap.registrations().venue_execution_client_ids(),
+        ["polymarket-live-exec"]
+    );
+    assert!(
+        !bootstrap.registrations().is_built(),
+        "LiveNode must NEVER be started during offline preparation"
+    );
+
+    // Control-plane approval + submit_live_run + claim_live_start end-to-end offline for Polymarket.
+    let clock = FixedClock::new(NOW_MS);
+    let control = LocalRunControl::new(InMemoryRunStore::new(), InMemoryAuditLog::new(), clock);
+    control
+        .approve_live_run(ApproveLiveRunCommand {
+            approval_ref: "apr-live-matrix-001".into(),
+            run_id: spec.run_id.clone(),
+            generation: 1,
+            spec_hash: canonical_spec_hash(&spec),
+            approved_by: "risk-officer".into(),
+            ttl_ms: 120_000,
+            reason: "polymarket offline stage-1 test".into(),
+        })
+        .unwrap();
+    control
+        .submit_live_run(
+            StartRunCommand {
+                idempotency_key: "pm-live-e2e-1".into(),
+                generation: 1,
+                spec: spec.clone(),
+            },
+            vec!["control-pm-live-auth-001".into()],
+        )
+        .unwrap();
+    let claimed = control
+        .claim_live_start(Some(&spec.run_id))
+        .unwrap()
+        .expect("approved Polymarket Live run should be claimable by live worker");
+    assert_eq!(claimed.command.run_id, spec.run_id);
+    assert_eq!(claimed.command.spec.execution.venue, Venue::Polymarket);
 }

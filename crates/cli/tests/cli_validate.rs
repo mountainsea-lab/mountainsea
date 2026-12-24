@@ -387,3 +387,43 @@ fn validate_polymarket_paper_without_feature_reports_required_polymarket_data_fe
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("polymarket-data"));
 }
+
+#[test]
+fn validate_polymarket_live_example_enforces_polymarket_live_exec_feature() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let example_path = repo_root.join("examples/polymarket-live.example.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_mountainsea-cli"))
+        .arg("validate")
+        .arg(&example_path)
+        .output()
+        .unwrap();
+
+    #[cfg(feature = "polymarket-live-exec")]
+    {
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("polymarket-live-execution"));
+        assert!(stdout.contains("polymarket-public-data"));
+        assert!(stdout.contains("static validation only"));
+    }
+
+    #[cfg(not(feature = "polymarket-live-exec"))]
+    {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        #[cfg(feature = "polymarket-data")]
+        assert!(
+            stderr.contains("polymarket-live-exec"),
+            "expected polymarket-live-exec error, got: {stderr}"
+        );
+        #[cfg(not(feature = "polymarket-data"))]
+        assert!(
+            stderr.contains("polymarket-data"),
+            "expected polymarket-data error, got: {stderr}"
+        );
+    }
+}

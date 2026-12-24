@@ -40,10 +40,13 @@ pub use backtest::{
 };
 pub use builders::{
     BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient, DataProxyUrl,
-    DataTransportOptions, VenueExecutionCredentials, build_binance_live_execution_client,
-    build_binance_venue_execution_client, build_data_client, build_data_client_with_transport,
-    build_paper_execution_client, from_nautilus_bar_specification,
-    map_account_binding_to_nautilus_id, to_nautilus_bar_specification, to_nautilus_bar_type,
+    DataTransportOptions, LiveExecutionCredentials, PolymarketExecutionCredentials,
+    PolymarketWalletSignatureType, PolymarketWalletSignerType, VenueExecutionCredentials,
+    build_binance_live_execution_client, build_binance_venue_execution_client, build_data_client,
+    build_data_client_with_transport, build_paper_execution_client,
+    build_polymarket_live_execution_client, from_nautilus_bar_specification,
+    map_account_binding_to_nautilus_id, map_polymarket_account_binding_to_nautilus_id,
+    to_nautilus_bar_specification, to_nautilus_bar_type,
 };
 pub use capabilities::{Capability, CapabilityInfo, CapabilitySet, compiled_capabilities};
 #[cfg(feature = "parquet-catalog")]
@@ -62,7 +65,8 @@ pub use nautilus_common::live::get_runtime as get_nautilus_runtime;
 #[cfg(feature = "paper-live-node")]
 pub use node::{
     PaperClientBuild, PaperNodeRegistrations, TradingNodeRegistrations, assemble_paper_node,
-    build_live_clients_with_transport, build_paper_clients, build_paper_clients_with_transport,
+    build_live_clients_for_venue_with_transport, build_live_clients_with_transport,
+    build_paper_clients, build_paper_clients_with_transport,
     build_venue_paper_clients_with_transport,
 };
 #[cfg(feature = "paper-live-node")]

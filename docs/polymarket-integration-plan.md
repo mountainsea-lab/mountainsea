@@ -1,6 +1,6 @@
 # Polymarket 交易所扩展集成设计方案与分期实施计划
 
-> **状态**：架构调研与设计已定稿，**Phase P1（领域模型 + 公共行情 + Paper/Sandbox 垂直切片）启动实施**；P2–P4 按阶段推进。  
+> **状态**：**Phase P1（领域模型 + 公共行情 + Paper/Sandbox，已完成并实网验证，`23f56c4`）** 与 **Phase P2（多字段钱包凭据 + `polymarket-live-exec` + 四重实盘门禁，已完成并 100% 离线验证）** 均已落地；P3–P4 待按阶段推进。  
 > **上游基线**：`../nautilus_trader` v0.70.0 (`crates/adapters/polymarket`) — **零改上游原则**。  
 > **设计目标**：严格沿用 MountainSea 既有 Binance USDⓈ-M 集成的分层抽象、配置驱动、编译特性物理隔离、Worker 内存密钥租约与四重实盘安全门禁体系，保持多交易所扩展一致性。
 
@@ -65,7 +65,7 @@
 
 ## 5. 分期实施路线图（Phase P1 – P4）
 
-### Phase P1：领域模型扩展 + Polymarket 公共行情 + Paper/Sandbox 垂直切片（当前实施）
+### Phase P1：领域模型扩展 + Polymarket 公共行情 + Paper/Sandbox 垂直切片（已完成 ✅，`23f56c4`）
 
 - **目标**：不引入任何钱包私钥，跑通「配置校验 -> 控制面提交 -> Polymarket 真实公共行情（含代理支持与显式/UpDown 发现） -> 本地 Cash (`pUSD`) Sandbox 撮合与观测」全链路。
 - **涉及模块与交付物**：
@@ -88,17 +88,21 @@
      - `worker/secrets.rs` 扩展解析 `allowed_venue = "polymarket"`、`allowed_product = "prediction"`（Paper 仍严格零凭据）；
      - `cli` 扩展 `validate_capabilities` 与 `capability_labels`。
   6. 示例与测试：新增零密钥示例 `examples/polymarket-paper-smoke.toml`，补齐各 crate 单测（含特性开/关双矩阵与既有 Binance `spec_hash` 回归锁），通过 `cargo test` 与 `cargo clippy -- -D warnings`。
+  7. **实网代理验收记录（2026-12-24，本地代理 `MOUNTAINSEA_DATA_PROXY_URL=http://127.0.0.1:7897`）**：
+     - `mountainsea-cli validate examples/polymarket-paper-smoke.toml` 通过（`capabilities=["sandbox-execution", "polymarket-public-data"]`）；
+     - `mountainsea-cli control submit-paper` + `mountainsea-trading-worker control-run` 经本地代理连上 Polymarket Gamma API 与 CLOB WebSocket，成功发现 `presidential-election-winner-2028` 合约并收到实时盘口报价（`bid=0.0850 / ask=0.0860`），到达 `Ready -> Running`，控制面成功投影 `venue=POLYMARKET` `10000.000000 pUSD` Cash 账户遥测与轮转日志，响应 `mountainsea-cli control stop` 后优雅停机（退出码 `0`）；
+     - 同步加固 Windows 主线程栈大小（`crates/worker/src/bin/trading-worker.rs` 使用 16 MiB Worker 线程栈，解决 Windows 默认 1 MiB 栈在 Debug 模式下 `PolymarketDataClient::connect()` 栈溢出问题）。
 
-### Phase P2：钱包多字段凭据体系 + Polymarket Live 执行客户端 + 四重安全门禁
+### Phase P2：钱包多字段凭据体系 + Polymarket Live 执行客户端 + 四重安全门禁（已完成 ✅，100% 离线验收）
 
 - **目标**：在不泄露任何私钥的前提下，对齐 Binance M5.3 安全标准，落地 Polymarket Mainnet Live 执行客户端。
 - **关键交付物**：
-  1. `crates/worker/src/secrets.rs`：扩展 `ScopedFileSecretProvider`（支持可选 `private_key`、`passphrase`、`funder`、`signature_type`、`signer_type` 字段与 `PolymarketCredentialLease`，`Zeroizing` 擦除、Unix `0600` 强检、`allowed_venue = "polymarket"` + `allowed_environment = "live"` 隔离）；补充 `ops/polymarket-live-secrets.example`。
+  1. `crates/worker/src/secrets.rs`：扩展 `ScopedFileSecretProvider`（支持可选 `private_key`、`passphrase`、`funder`、`signature_type`、`signer_type` 字段与 `PolymarketWalletCredentialLease`，`Zeroizing` 擦除、Unix `0600` 强检、`allowed_venue = "polymarket"` + `allowed_product = "prediction"` + `allowed_environment = "live"` 隔离，拒绝 Binance 条目混入钱包字段与非法签名/funder 组合）；新增零密钥模板 `ops/polymarket-live-secrets.example`（展示推荐 `poly_1271` Deposit Wallet、`poly_gnosis_safe`、委托 `session` 密钥与 `eoa` 样例）。
   2. `crates/nautilus`：
-     - 新增默认关闭特性 `polymarket-live-exec` 与 `PolymarketExecutionCredentials`（显式注入全部凭据，禁用 `POLYMARKET_*` 环境变量回退）；
-     - 新增 `build_polymarket_live_execution_client`：映射全部 4 种 `PolymarketSignatureType`（`0..=3`）与 `PolymarketSignerType`（`Owner`/`Session`），共享 `instrument_config`（含 `load_ids` 对账范围），透传 `proxy_url`，默认 `heartbeat_enabled = false`，并设置 `timeout_disconnection_secs = 30`、`delay_post_stop_secs = 30`；
-     - `LiveRiskEngineConfig.full_position_exit_venues` 纳入 `POLYMARKET`。
-  3. `crates/trading/src/live_gates.rs` 与 `crates/worker`：复用四重 Live 门禁（`polymarket-live-exec` 编译门 + `MOUNTAINSEA_LIVE_EXECUTION_ARMED=true` 武装门 + 控制面审批 `LiveApprovalRecordV1` + `LiveDeploymentPolicy` 账户/标的白名单与硬风控上限），新增 `ops/polymarket-live-policy.example.json` 与 `examples/polymarket-live.example.toml`；全程 100% 离线安全矩阵验收，严禁自动化向 Mainnet 发单。
+     - 新增默认关闭的独立编译特性 `polymarket-live-exec`（仅启用时暴露 `Capability::PolymarketLiveExecution`，与 `binance-usdm-live-exec` / `polymarket-data` 双向物理隔离）与零拷贝擦除载体 `PolymarketExecutionCredentials` / `LiveExecutionCredentials`；
+     - 新增 `build_polymarket_live_execution_client` 与 `build_live_clients_for_venue_with_transport`：离线密码学校验 `EvmPrivateKey` + `OrderSigner` + `PolymarketCredential`（URL-safe base64），完整映射全部 4 种 `PolymarketSignatureType`（`eoa`/`poly_proxy`/`poly_gnosis_safe`/`poly_1271`）与 `PolymarketSignerType`（`owner`/`session`），强制显式注入 `private_key`/`api_key`/`api_secret`/`passphrase`/`funder`（`eoa` 自动派生 `funder = signer_address`）以彻底禁止读取 `POLYMARKET_*` 环境变量，共享 `PolymarketInstrumentProviderConfig` 对账范围，透传 `proxy_url`，默认 `heartbeat_enabled = false`；
+     - `assemble_paper_node` 针对 Polymarket Live 自动配置 `timeout_disconnection_secs = 30`、`delay_post_stop_secs = 30` 与 `full_position_exit_venues = ["POLYMARKET"]`，`trading-worker` 同步将 Polymarket Live 的有界停机预算放宽至 `stop_deadline = 45s` + `finalization_grace = 10s`。
+  3. `crates/trading/src/live_gates.rs`、`crates/worker` 与 `crates/cli`：广义化四重 Live 安全门禁支持 `(Binance, UsdM)` 与 `(Polymarket, Prediction)` 双向独立特性门（`binance-usdm-live-exec` vs `polymarket-live-exec`），在 Gate 3 强制要求显式白名单 `instruments` 且拒绝通过动态 `polymarket_discovery` 绕过标的白名单；新增零密钥模板 `ops/polymarket-live-policy.example.json` 与 `examples/polymarket-live.example.toml`；全程 100% 离线通过 `nautilus` / `trading` / `worker` / `cli` 特性开/关与双向隔离安全矩阵测试及严格 Clippy 验收（严禁自动连 Mainnet CLOB 发单）。
 
 ### Phase P3：Polymarket 原生策略框架 + 预测市场离线回测支持
 

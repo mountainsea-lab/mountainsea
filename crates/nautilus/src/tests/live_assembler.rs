@@ -298,3 +298,100 @@ fn polymarket_paper_assembler_registers_data_and_cash_sandbox_without_starting_n
     assert_eq!(registrations.strategy_key(), "smoke.exec-tester");
     assert!(!registrations.is_built());
 }
+
+#[cfg(feature = "polymarket-live-exec")]
+#[test]
+fn polymarket_live_assembler_registers_clients_and_rejects_cross_venue_credentials_offline() {
+    use crate::{
+        DataTransportOptions, LiveExecutionCredentials, PolymarketExecutionCredentials,
+        PolymarketWalletSignatureType, PolymarketWalletSignerType, VenueExecutionCredentials,
+        build_live_clients_for_venue_with_transport,
+    };
+    use mountainsea_core::{
+        ApprovalRef, ExecutionEnvironment, ExecutionMode, ExecutionOmsMode, ReconciliationSpec,
+        RiskLimitsSpec, SecretRef, StopExecutionPolicy,
+    };
+
+    const SAMPLE_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    let mut spec = paper_spec();
+    spec.run_id = RunId("live-polymarket-offline".into());
+    spec.trading_profile = TradingProfile::Live;
+    spec.data_clients = vec![DataClientSpec {
+        id: ClientId("polymarket-live-md".into()),
+        venue: Venue::Polymarket,
+        product: Product::Prediction,
+        environment: DataEnvironment::Live,
+        market_data_profile: MarketDataProfile::PublicStream,
+        instruments: vec![InstrumentId(SAMPLE_ID.into())],
+        subscriptions: vec![
+            DataSubscription::Quotes,
+            DataSubscription::Trades,
+            DataSubscription::BookDeltas,
+        ],
+        credential_ref: None,
+        polymarket_discovery: None,
+    }];
+    spec.execution = ExecutionSpec {
+        id: ClientId("polymarket-live-exec".into()),
+        mode: ExecutionMode::Venue,
+        venue: Venue::Polymarket,
+        product: Product::Prediction,
+        account_binding: AccountBinding("live:polymarket-main".into()),
+        environment: Some(ExecutionEnvironment::Live),
+        credential_ref: Some(SecretRef("secret:polymarket:live:main".into())),
+        oms_mode: Some(ExecutionOmsMode::Netting),
+        margin_mode: None,
+        default_leverage: None,
+        use_ws_trading: None,
+        reconciliation: Some(ReconciliationSpec::default()),
+        on_stop_policy: Some(StopExecutionPolicy::CancelOpenOrders),
+        live_approval_ref: Some(ApprovalRef("apr-pm-live-001".into())),
+    };
+    spec.risk_limits = Some(RiskLimitsSpec {
+        max_order_notional_usdt: Some("25.00".into()),
+        max_position_notional_usdt: Some("100.00".into()),
+        max_daily_loss_usdt: Some("20.00".into()),
+        max_orders_per_minute: Some(4),
+        allowed_sides: None,
+    });
+
+    // Cross-venue credentials mismatch is rejected before creating clients.
+    let binance_creds = LiveExecutionCredentials::Binance(
+        VenueExecutionCredentials::new("BINANCE_KEY", "BINANCE_SECRET").unwrap(),
+    );
+    assert!(matches!(
+        build_live_clients_for_venue_with_transport(
+            &spec,
+            &binance_creds,
+            &DataTransportOptions::new(),
+        ),
+        Err(BuilderError::Unsupported {
+            path: "credentials",
+            ..
+        })
+    ));
+
+    let pm_creds = LiveExecutionCredentials::Polymarket(
+        PolymarketExecutionCredentials::new(
+            "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "PM_OFFLINE_KEY",
+            "dGVzdF9wb2x5bWFya2V0X3NlY3JldF8wMDE=",
+            "PM_OFFLINE_PASS",
+            Some("0x2222222222222222222222222222222222222222".into()),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Owner,
+        )
+        .unwrap(),
+    );
+    let plan =
+        build_live_clients_for_venue_with_transport(&spec, &pm_creds, &DataTransportOptions::new())
+            .unwrap();
+    let registrations = assemble_paper_node(plan).unwrap();
+    assert_eq!(registrations.data_client_ids(), ["polymarket-live-md"]);
+    assert!(registrations.simulated_execution_client_ids().is_empty());
+    assert_eq!(
+        registrations.venue_execution_client_ids(),
+        ["polymarket-live-exec"]
+    );
+    assert!(!registrations.is_built());
+}

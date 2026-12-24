@@ -3,7 +3,8 @@
 pub mod live_gates;
 pub use live_gates::{
     LIVE_POLICY_SCHEMA_VERSION_V1, LiveApprovalSnapshot, LiveDeploymentPolicy, LiveGateError,
-    LiveRiskHardCeiling, evaluate_live_execution_gates, live_execution_compiled,
+    LiveRiskHardCeiling, any_live_execution_compiled, evaluate_live_execution_gates,
+    live_execution_compiled, live_execution_compiled_for, polymarket_live_execution_compiled,
 };
 
 use mountainsea_core::{
@@ -145,11 +146,12 @@ pub fn validate_venue_paper_profile(spec: &RunSpec) -> Result<(), PaperOrchestra
 mod paper_runtime {
     use mountainsea_core::RunSpec;
     use mountainsea_nautilus::{
-        BuilderError, DataTransportOptions, PaperControlHooks, PaperNodeCoordinator,
-        PaperNodeRegistrations, PaperRunOutcome, ShutdownConfig, VenueExecutionCredentials,
-        assemble_paper_node, build_live_clients_with_transport, build_paper_clients_with_transport,
-        build_venue_paper_clients_with_transport, get_nautilus_runtime, run_paper_node,
-        run_paper_node_with_hooks,
+        BuilderError, DataTransportOptions, LiveExecutionCredentials, PaperControlHooks,
+        PaperNodeCoordinator, PaperNodeRegistrations, PaperRunOutcome, ShutdownConfig,
+        VenueExecutionCredentials, assemble_paper_node,
+        build_live_clients_for_venue_with_transport, build_live_clients_with_transport,
+        build_paper_clients_with_transport, build_venue_paper_clients_with_transport,
+        get_nautilus_runtime, run_paper_node, run_paper_node_with_hooks,
     };
 
     use crate::{
@@ -264,6 +266,37 @@ mod paper_runtime {
     }
 
     /// Evaluates all four Mainnet Live safety gates in strict fail-fast order, then builds the
+    /// venue-dispatched Live execution client (Binance USD-M with mandatory post-connect
+    /// position-mode guard, or Polymarket CLOB with explicit wallet/L2 credentials) and assembles
+    /// static unbuilt Nautilus node registrations. Never starts the node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_live_run_with_credentials(
+        spec: RunSpec,
+        generation: u64,
+        approval: Option<&LiveApprovalSnapshot>,
+        now_unix_ms: u64,
+        policy: &LiveDeploymentPolicy,
+        credentials: &LiveExecutionCredentials,
+        transport: &DataTransportOptions,
+    ) -> Result<PreparedPaperRun, LiveGateError> {
+        let _spec_hash =
+            evaluate_live_execution_gates(&spec, generation, approval, now_unix_ms, policy)?;
+        let clients = build_live_clients_for_venue_with_transport(&spec, credentials, transport)
+            .map_err(|error| match error {
+                BuilderError::FeatureUnavailable {
+                    required_feature, ..
+                } => LiveGateError::FeatureUnavailable { required_feature },
+                _ => LiveGateError::StaticValidationFailed,
+            })?;
+        let registrations =
+            assemble_paper_node(clients).map_err(|_| LiveGateError::StaticValidationFailed)?;
+        Ok(PreparedPaperRun {
+            spec,
+            registrations,
+        })
+    }
+
+    /// Evaluates all four Mainnet Live safety gates in strict fail-fast order, then builds the
     /// Live Binance USD-M execution client (with mandatory post-connect position-mode guard) and
     /// assembles static unbuilt Nautilus node registrations. Never starts the node.
     #[allow(clippy::too_many_arguments)]
@@ -317,7 +350,8 @@ mod paper_runtime {
 ))]
 pub use mountainsea_nautilus::{
     Capability, CapabilityInfo, CapabilitySet, DataProxyUrl, DataTransportOptions,
-    VenueExecutionCredentials, compiled_capabilities,
+    LiveExecutionCredentials, PolymarketExecutionCredentials, PolymarketWalletSignatureType,
+    PolymarketWalletSignerType, VenueExecutionCredentials, compiled_capabilities,
 };
 #[cfg(feature = "paper-live-node")]
 pub use mountainsea_nautilus::{
@@ -333,8 +367,8 @@ pub use mountainsea_nautilus::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use paper_runtime::{
-    PreparedPaperRun, prepare_live_run, prepare_local_public_paper_run, prepare_paper_run,
-    prepare_venue_paper_run,
+    PreparedPaperRun, prepare_live_run, prepare_live_run_with_credentials,
+    prepare_local_public_paper_run, prepare_paper_run, prepare_venue_paper_run,
 };
 
 #[cfg(test)]

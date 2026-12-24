@@ -53,6 +53,9 @@ fn capabilities_match_compiled_builders_without_claiming_live_execution_support(
     assert!(capabilities.contains(Capability::PolymarketPublicData));
     #[cfg(not(feature = "polymarket-data"))]
     assert!(!capabilities.contains(Capability::PolymarketPublicData));
+    #[cfg(feature = "polymarket-live-exec")]
+    assert!(capabilities.contains(Capability::PolymarketLiveExecution));
+    #[cfg(not(feature = "polymarket-live-exec"))]
     assert!(!capabilities.contains(Capability::PolymarketLiveExecution));
 }
 
@@ -678,5 +681,407 @@ fn polymarket_data_and_sandbox_builders_enforce_cash_pusd_discovery_proxy_and_fe
         assert!(!pure_provider.load_all);
         assert!(pure_provider.load_ids.is_none());
         assert!(pure_provider.event_slug_builder.is_some());
+    }
+}
+
+#[test]
+fn polymarket_live_execution_builder_enforces_feature_gate_wallet_modes_and_redaction() {
+    use crate::{
+        PolymarketExecutionCredentials, PolymarketWalletSignatureType, PolymarketWalletSignerType,
+        build_polymarket_live_execution_client, map_polymarket_account_binding_to_nautilus_id,
+    };
+    use mountainsea_core::{
+        ApprovalRef, ExecutionEnvironment, ExecutionMode, ExecutionOmsMode,
+        PolymarketDiscoverySpec, PolymarketUpDownSpec, ReconciliationSpec, SecretRef,
+        StopExecutionPolicy,
+    };
+
+    const SAMPLE_ID: &str = "0x7ad403c3508f8e3912940fd1a913f227591145ca0614074208e0b962d5fcc422-16040015440196279900485035793550429453516625694844857319147506590755961451627.POLYMARKET";
+    const PK_SENTINEL: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const KEY_SENTINEL: &str = "PM_KEY_SENTINEL_001";
+    const SECRET_SENTINEL: &str = "dGVzdF9wb2x5bWFya2V0X3NlY3JldF8wMDE=";
+    const PASS_SENTINEL: &str = "PM_PASS_SENTINEL_001";
+    const FUNDER_ADDR: &str = "0x2222222222222222222222222222222222222222";
+
+    assert_eq!(
+        map_polymarket_account_binding_to_nautilus_id(&AccountBinding(
+            "live:polymarket-main".into()
+        ))
+        .unwrap()
+        .to_string(),
+        "POLYMARKET-LIVE_LIVE_POLYMARKET_MAIN"
+    );
+
+    // Carrier validation & redaction.
+    assert!(
+        PolymarketExecutionCredentials::new(
+            "0x1234",
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Owner,
+        )
+        .is_err()
+    );
+    assert!(
+        PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            None,
+            PolymarketWalletSignatureType::PolyGnosisSafe,
+            PolymarketWalletSignerType::Owner,
+        )
+        .is_err()
+    );
+    assert!(
+        PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::PolyGnosisSafe,
+            PolymarketWalletSignerType::Session,
+        )
+        .is_err()
+    );
+
+    let creds_1271 = PolymarketExecutionCredentials::new(
+        PK_SENTINEL,
+        KEY_SENTINEL,
+        SECRET_SENTINEL,
+        PASS_SENTINEL,
+        Some(FUNDER_ADDR.into()),
+        PolymarketWalletSignatureType::Poly1271,
+        PolymarketWalletSignerType::Owner,
+    )
+    .unwrap();
+    let redacted = format!("{creds_1271:?} {creds_1271}");
+    for sentinel in [PK_SENTINEL, KEY_SENTINEL, SECRET_SENTINEL, PASS_SENTINEL] {
+        assert!(!redacted.contains(sentinel));
+    }
+
+    let exec_spec = ExecutionSpec {
+        id: ClientId("polymarket-live-exec".into()),
+        mode: ExecutionMode::Venue,
+        venue: Venue::Polymarket,
+        product: Product::Prediction,
+        account_binding: AccountBinding("live:polymarket-main".into()),
+        environment: Some(ExecutionEnvironment::Live),
+        credential_ref: Some(SecretRef("secret:polymarket:live:main".into())),
+        oms_mode: Some(ExecutionOmsMode::Netting),
+        margin_mode: None,
+        default_leverage: None,
+        use_ws_trading: None,
+        reconciliation: Some(ReconciliationSpec::default()),
+        on_stop_policy: Some(StopExecutionPolicy::CancelOpenOrders),
+        live_approval_ref: Some(ApprovalRef("apr-pm-live-001".into())),
+    };
+    let instruments = vec![InstrumentId(SAMPLE_ID.into())];
+    let discovery = PolymarketDiscoverySpec {
+        event_slugs: vec!["presidential-election-winner-2028".into()],
+        market_slugs: vec![],
+        series_ids: vec![],
+        updown: Some(PolymarketUpDownSpec {
+            assets: vec!["btc".into()],
+            interval_mins: 5,
+            periods: 2,
+            start_offset_periods: 0,
+        }),
+    };
+
+    #[cfg(not(feature = "polymarket-live-exec"))]
+    {
+        assert!(
+            !compiled_capabilities().contains(Capability::PolymarketLiveExecution),
+            "PolymarketLiveExecution must NOT be exposed without polymarket-live-exec feature"
+        );
+        assert!(matches!(
+            build_polymarket_live_execution_client(
+                &exec_spec,
+                &instruments,
+                Some(&discovery),
+                &creds_1271,
+                &DataTransportOptions::new(),
+            ),
+            Err(BuilderError::FeatureUnavailable {
+                required_feature: "polymarket-live-exec",
+                ..
+            })
+        ));
+    }
+
+    #[cfg(feature = "polymarket-live-exec")]
+    {
+        use nautilus_polymarket::{
+            common::enums::{PolymarketSignatureType, PolymarketSignerType},
+            config::PolymarketExecutionClientConfig,
+        };
+
+        assert!(compiled_capabilities().contains(Capability::PolymarketLiveExecution));
+        #[cfg(not(feature = "binance-usdm-live-exec"))]
+        assert!(
+            !compiled_capabilities().contains(Capability::BinanceUsdmLiveExecution),
+            "polymarket-live-exec must NEVER enable BinanceUsdmLiveExecution"
+        );
+
+        let proxy = DataProxyUrl::parse("http://user:PM_EXEC_PROXY_SECRET@127.0.0.1:7897").unwrap();
+        let built = build_polymarket_live_execution_client(
+            &exec_spec,
+            &instruments,
+            Some(&discovery),
+            &creds_1271,
+            &DataTransportOptions::with_proxy(proxy),
+        )
+        .unwrap();
+        let cfg = built
+            .config
+            .as_any()
+            .downcast_ref::<PolymarketExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(
+            cfg.account_id.to_string(),
+            "POLYMARKET-LIVE_LIVE_POLYMARKET_MAIN"
+        );
+        assert_eq!(cfg.signature_type, PolymarketSignatureType::Poly1271);
+        assert_eq!(cfg.signer_type, PolymarketSignerType::Owner);
+        assert_eq!(cfg.funder.as_deref(), Some(FUNDER_ADDR));
+        assert!(cfg.private_key.is_some());
+        assert!(cfg.api_key.is_some());
+        assert!(cfg.api_secret.is_some());
+        assert!(cfg.passphrase.is_some());
+        assert!(!cfg.heartbeat_enabled);
+        assert_eq!(
+            cfg.proxy_url.as_ref().map(|s| s.expose_secret()),
+            Some("http://user:PM_EXEC_PROXY_SECRET@127.0.0.1:7897")
+        );
+        let provider = cfg.instrument_config.as_ref().unwrap();
+        assert!(!provider.load_all);
+        assert_eq!(provider.load_ids.as_ref().unwrap().len(), 1);
+        assert!(provider.event_slug_builder.is_some());
+        let cfg_debug = format!("{cfg:?}");
+        for sentinel in [
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            "PM_EXEC_PROXY_SECRET",
+        ] {
+            assert!(!cfg_debug.contains(sentinel));
+        }
+
+        // Delegated session key on Poly1271.
+        let creds_session = PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Session,
+        )
+        .unwrap();
+        let built_session = build_polymarket_live_execution_client(
+            &exec_spec,
+            &instruments,
+            None,
+            &creds_session,
+            &DataTransportOptions::new(),
+        )
+        .unwrap();
+        let cfg_session = built_session
+            .config
+            .as_any()
+            .downcast_ref::<PolymarketExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(
+            cfg_session.signature_type,
+            PolymarketSignatureType::Poly1271
+        );
+        assert_eq!(cfg_session.signer_type, PolymarketSignerType::Session);
+
+        // Gnosis Safe & PolyProxy.
+        for (sig_type, expected) in [
+            (
+                PolymarketWalletSignatureType::PolyGnosisSafe,
+                PolymarketSignatureType::PolyGnosisSafe,
+            ),
+            (
+                PolymarketWalletSignatureType::PolyProxy,
+                PolymarketSignatureType::PolyProxy,
+            ),
+        ] {
+            let creds = PolymarketExecutionCredentials::new(
+                PK_SENTINEL,
+                KEY_SENTINEL,
+                SECRET_SENTINEL,
+                PASS_SENTINEL,
+                Some(FUNDER_ADDR.into()),
+                sig_type,
+                PolymarketWalletSignerType::Owner,
+            )
+            .unwrap();
+            let built_mode = build_polymarket_live_execution_client(
+                &exec_spec,
+                &instruments,
+                None,
+                &creds,
+                &DataTransportOptions::new(),
+            )
+            .unwrap();
+            let cfg_mode = built_mode
+                .config
+                .as_any()
+                .downcast_ref::<PolymarketExecutionClientConfig>()
+                .unwrap();
+            assert_eq!(cfg_mode.signature_type, expected);
+        }
+
+        // EOA derives maker address explicitly as `cfg.funder = Some(signer_address)` so ambient
+        // `POLYMARKET_FUNDER` env vars can never leak in.
+        let creds_eoa = PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            None,
+            PolymarketWalletSignatureType::Eoa,
+            PolymarketWalletSignerType::Owner,
+        )
+        .unwrap();
+        let built_eoa = build_polymarket_live_execution_client(
+            &exec_spec,
+            &instruments,
+            None,
+            &creds_eoa,
+            &DataTransportOptions::new(),
+        )
+        .unwrap();
+        let cfg_eoa = built_eoa
+            .config
+            .as_any()
+            .downcast_ref::<PolymarketExecutionClientConfig>()
+            .unwrap();
+        assert_eq!(cfg_eoa.signature_type, PolymarketSignatureType::Eoa);
+        let derived_signer = cfg_eoa
+            .funder
+            .clone()
+            .expect("EOA builder must inject derived signer address to disable env fallback");
+        assert!(derived_signer.starts_with("0x"));
+        assert_eq!(derived_signer.len(), 42);
+
+        // EOA with mismatched funder must fail.
+        let creds_eoa_mismatch = PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::Eoa,
+            PolymarketWalletSignerType::Owner,
+        )
+        .unwrap();
+        assert!(matches!(
+            build_polymarket_live_execution_client(
+                &exec_spec,
+                &instruments,
+                None,
+                &creds_eoa_mismatch,
+                &DataTransportOptions::new(),
+            ),
+            Err(BuilderError::Unsupported {
+                path: "credentials.funder",
+                ..
+            })
+        ));
+
+        // Non-EOA where funder == signer address must fail.
+        let creds_same_funder = PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            Some(derived_signer),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Owner,
+        )
+        .unwrap();
+        assert!(matches!(
+            build_polymarket_live_execution_client(
+                &exec_spec,
+                &instruments,
+                None,
+                &creds_same_funder,
+                &DataTransportOptions::new(),
+            ),
+            Err(BuilderError::Unsupported {
+                path: "credentials.funder",
+                ..
+            })
+        ));
+
+        // Zero private key (used in example placeholder) fails secp256k1 cryptographic validation.
+        let zero_pk_creds = PolymarketExecutionCredentials::new(
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+            KEY_SENTINEL,
+            SECRET_SENTINEL,
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Owner,
+        )
+        .unwrap();
+        assert!(matches!(
+            build_polymarket_live_execution_client(
+                &exec_spec,
+                &instruments,
+                None,
+                &zero_pk_creds,
+                &DataTransportOptions::new(),
+            ),
+            Err(BuilderError::Unsupported {
+                path: "credentials.private_key",
+                ..
+            })
+        ));
+
+        // Malformed base64 secret fails PolymarketCredential decoding.
+        let bad_b64_creds = PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            "not-valid-base64!",
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Owner,
+        );
+        assert!(bad_b64_creds.is_err());
+        let bad_b64_len_creds = PolymarketExecutionCredentials::new(
+            PK_SENTINEL,
+            KEY_SENTINEL,
+            "a",
+            PASS_SENTINEL,
+            Some(FUNDER_ADDR.into()),
+            PolymarketWalletSignatureType::Poly1271,
+            PolymarketWalletSignerType::Owner,
+        )
+        .unwrap();
+        assert!(matches!(
+            build_polymarket_live_execution_client(
+                &exec_spec,
+                &instruments,
+                None,
+                &bad_b64_len_creds,
+                &DataTransportOptions::new(),
+            ),
+            Err(BuilderError::Unsupported {
+                path: "credentials.api_secret",
+                ..
+            })
+        ));
     }
 }

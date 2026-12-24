@@ -124,6 +124,20 @@ pub fn compiled_capabilities() -> CapabilitySet {
         entries
     };
 
+    #[cfg(feature = "polymarket-live-exec")]
+    let entries = {
+        let mut entries = entries;
+        entries.push(CapabilityInfo {
+            capability: Capability::PolymarketLiveExecution,
+            venue: Some(Venue::Polymarket),
+            product: Some(Product::Prediction),
+            data_environment: Some(DataEnvironment::Live),
+            execution_mode: Some(ExecutionMode::Venue),
+            required_feature: Some("polymarket-live-exec"),
+        });
+        entries
+    };
+
     #[cfg(feature = "backtest-engine")]
     let entries = {
         let mut entries = entries;
