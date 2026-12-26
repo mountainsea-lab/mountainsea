@@ -524,16 +524,28 @@ impl PaperNodeCoordinator {
             .iter()
             .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
             .collect::<Vec<_>>();
-        let allow_dynamic_instruments = expected_instruments.is_empty()
-            && run_spec.trading_profile == mountainsea_core::TradingProfile::Paper
+        let is_polymarket_paper_sandbox = run_spec.trading_profile
+            == mountainsea_core::TradingProfile::Paper
             && run_spec.execution.mode == mountainsea_core::ExecutionMode::Sandbox
+            && run_spec
+                .data_clients
+                .iter()
+                .any(|client| client.venue == mountainsea_core::Venue::Polymarket);
+        let allow_dynamic_instruments = expected_instruments.is_empty()
+            && is_polymarket_paper_sandbox
             && run_spec.data_clients.iter().any(|client| {
-                client.venue == mountainsea_core::Venue::Polymarket
-                    && client
-                        .polymarket_discovery
-                        .as_ref()
-                        .is_some_and(|d| !d.is_empty())
+                client
+                    .polymarket_discovery
+                    .as_ref()
+                    .is_some_and(|d| !d.is_empty())
             });
+        let observer_dynamic_instruments = allow_dynamic_instruments
+            || (is_polymarket_paper_sandbox
+                && run_spec
+                    .strategy_parameters
+                    .get("allow_dynamic_instruments")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false));
         let (telemetry_sink, telemetry_handle) = PaperTelemetrySink::pair();
         let risk_limits =
             PlatformRiskLimits::from_profile(&run_spec.risk_profile, run_spec.risk_limits.as_ref())
@@ -603,7 +615,7 @@ impl PaperNodeCoordinator {
                         Some(client_id),
                         Arc::new(SharedStrategyMetrics::default()),
                     )
-                    .with_dynamic_instruments(allow_dynamic_instruments)
+                    .with_dynamic_instruments(observer_dynamic_instruments)
                     .with_readiness(reporter)
                     .with_telemetry(telemetry_sink)
                     .with_strategy_metrics(strategy_metrics.clone())
