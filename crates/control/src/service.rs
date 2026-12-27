@@ -35,9 +35,10 @@ use crate::{
         RunStore, StoredRunSpec, WorkerLeaseV1,
     },
     telemetry::{
-        ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord,
-        ControlPositionSnapshot, ControlTelemetrySummary, FillEventInput, InMemoryTelemetryStore,
-        JsonlTelemetryStore, OrderEventInput, TelemetryQuery, TelemetryStore,
+        ControlAccountSnapshot, ControlEquitySampleRecord, ControlFillRecord,
+        ControlOrderEventRecord, ControlPositionSnapshot, ControlTelemetrySummary,
+        EquitySampleInput, FillEventInput, InMemoryTelemetryStore, JsonlTelemetryStore,
+        OrderEventInput, TelemetryQuery, TelemetryStore,
     },
     wire::{
         ApiSubmitRunRequestV1, LiveApprovalRecordV1, LiveApprovalValidationError,
@@ -3644,6 +3645,9 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             )?;
         }
 
+        let equity_sample_input =
+            extract_equity_sample_input(update.account.as_ref(), &update.positions);
+
         let mut updated = existing;
         updated.updated_at_unix_ms = now_ms;
         updated.telemetry = Some(ControlTelemetrySummary {
@@ -3673,6 +3677,15 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
             .runs
             .insert(updated.run_id.0.clone(), updated.clone());
         self.store.save_snapshot(&snapshot)?;
+
+        if let Some(sample_input) = equity_sample_input {
+            self.telemetry.record_equity_sample(
+                now_ms,
+                &updated.run_id.0,
+                updated.generation,
+                sample_input,
+            )?;
+        }
 
         if new_fill_count > 0 {
             self.audit.append(AuditEventDraft {
@@ -3708,6 +3721,22 @@ impl<S: RunStore, A: AuditLog, C: Clock> LocalRunControl<S, A, C> {
     ) -> Result<Vec<ControlFillRecord>, ControlError> {
         let _guard = self.lock()?;
         self.telemetry.list_fills(query)
+    }
+
+    pub fn list_equity_curve(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<(Vec<ControlEquitySampleRecord>, f64), ControlError> {
+        let _guard = self.lock()?;
+        let samples = self.telemetry.list_equity_samples(query)?;
+        let Some(first) = samples.first() else {
+            return Ok((samples, 0.0));
+        };
+        let run_id = query.run_id.as_deref().unwrap_or(first.run_id.as_str());
+        let peak_baseline = self
+            .telemetry
+            .equity_peak_baseline(run_id, query.generation, first.seq)?;
+        Ok((samples, peak_baseline))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, ControlError> {
@@ -3912,6 +3941,62 @@ fn advance_to_stopped(current: RunState, run_id: &str) -> Result<RunState, Contr
             Ok(state)
         }
     }
+}
+
+fn parse_leading_f64(raw: &str) -> Option<f64> {
+    raw.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn pick_preferred_money(
+    map: &std::collections::BTreeMap<String, String>,
+) -> (Option<String>, Option<f64>) {
+    for preferred in ["USDT", "pUSD", "USDC", "USDC.e"] {
+        if let Some(raw) = map.get(preferred)
+            && let Some(val) = parse_leading_f64(raw)
+        {
+            return (Some(preferred.to_owned()), Some(val));
+        }
+    }
+    for (currency, raw) in map {
+        if let Some(val) = parse_leading_f64(raw) {
+            return (Some(currency.clone()), Some(val));
+        }
+    }
+    (None, None)
+}
+
+fn extract_equity_sample_input(
+    account: Option<&ControlAccountSnapshot>,
+    positions: &[ControlPositionSnapshot],
+) -> Option<EquitySampleInput> {
+    let acc = account?;
+    let (currency, equity) = pick_preferred_money(&acc.equity);
+    let currency = currency?;
+    let equity = equity?;
+    // Skip transient unpriced open-position snapshots where Nautilus returns empty PnL maps
+    // while omitting the unpriced open position's mark value from cash-account equity.
+    let has_open_position = positions
+        .iter()
+        .any(|pos| parse_leading_f64(&pos.net_position).is_some_and(|qty| qty.abs() > 1e-9));
+    let (_, unrealized_opt) = pick_preferred_money(&acc.unrealized_pnls);
+    let (_, total_opt) = pick_preferred_money(&acc.total_pnls);
+    if has_open_position && unrealized_opt.is_none() && total_opt.is_none() {
+        return None;
+    }
+    let (_, locked_opt) = pick_preferred_money(&acc.balances_locked);
+    let (_, realized_opt) = pick_preferred_money(&acc.realized_pnls);
+    Some(EquitySampleInput {
+        currency,
+        equity,
+        locked_balance: locked_opt.unwrap_or(0.0),
+        unrealized_pnl: unrealized_opt.unwrap_or(0.0),
+        realized_pnl: realized_opt.unwrap_or(0.0),
+        total_pnl: total_opt.unwrap_or(0.0),
+    })
 }
 
 fn runtime_action_to_idempotency_op(action: RuntimeControlAction) -> IdempotencyOperation {

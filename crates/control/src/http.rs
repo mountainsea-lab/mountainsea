@@ -781,6 +781,9 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         ("GET", ["v1", "runs", run_id, "telemetry"]) => handle_get_telemetry(run_id, control),
         ("GET", ["v1", "runs", run_id, "orders"]) => handle_list_orders(request, run_id, control),
         ("GET", ["v1", "runs", run_id, "fills"]) => handle_list_fills(request, run_id, control),
+        ("GET", ["v1", "runs", run_id, "equity-curve"]) => {
+            handle_list_equity_curve(request, run_id, control)
+        }
         ("POST", ["v1", "runs", run_id, "stop"]) => handle_stop_run(request, run_id, control),
         ("POST", ["v1", "runs", run_id, "pause"]) => handle_runtime_control(
             request,
@@ -846,6 +849,7 @@ fn route_request<S: RunStore, A: AuditLog, C: Clock>(
         | (_, ["v1", "runs", _, "telemetry"])
         | (_, ["v1", "runs", _, "orders"])
         | (_, ["v1", "runs", _, "fills"])
+        | (_, ["v1", "runs", _, "equity-curve"])
         | (_, ["v1", "runs", _, "stop"])
         | (_, ["v1", "runs", _, "pause"])
         | (_, ["v1", "runs", _, "resume"])
@@ -1549,6 +1553,66 @@ fn handle_list_fills<S: RunStore, A: AuditLog, C: Clock>(
     }
 }
 
+fn handle_list_equity_curve<S: RunStore, A: AuditLog, C: Clock>(
+    request: &HttpRequest,
+    run_id: &str,
+    control: &LocalRunControl<S, A, C>,
+) -> HttpResponse {
+    let run_key = RunId(run_id.to_owned());
+    if let Err(error) = control.get_run(&run_key) {
+        return map_control_error(error);
+    }
+    let query = match parse_telemetry_query(request, run_id) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
+    match control.list_equity_curve(&query) {
+        Ok((samples, peak_baseline)) => {
+            let mut peak = peak_baseline;
+            let points: Vec<serde_json::Value> = samples
+                .into_iter()
+                .map(|s| {
+                    if s.equity > peak {
+                        peak = s.equity;
+                    }
+                    let dd_pct = if peak > 0.0 {
+                        (((peak - s.equity) / peak) * 100.0).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let dd_rounded = (dd_pct * 10_000.0).round() / 10_000.0;
+                    let ts_ns = i64::try_from(s.recorded_at_unix_ms)
+                        .unwrap_or(0)
+                        .saturating_mul(1_000_000);
+                    json!({
+                        "seq": s.seq,
+                        "recorded_at_unix_ms": s.recorded_at_unix_ms,
+                        "ts_ns": ts_ns,
+                        "generation": s.generation,
+                        "currency": s.currency,
+                        "equity": s.equity,
+                        "locked_balance": s.locked_balance,
+                        "unrealized_pnl": s.unrealized_pnl,
+                        "realized_pnl": s.realized_pnl,
+                        "total_pnl": s.total_pnl,
+                        "drawdown_pct": dd_rounded,
+                    })
+                })
+                .collect();
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "run_id": run_id,
+                    "peak_baseline": peak_baseline,
+                    "samples": points,
+                }),
+            )
+        }
+        Err(error) => map_control_error(error),
+    }
+}
+
 fn parse_telemetry_query(
     request: &HttpRequest,
     run_id: &str,
@@ -1709,7 +1773,7 @@ fn handle_get_capabilities(scope: AuthScope, config: &ControlHttpConfig) -> Http
                 "strategy_metadata": true,
                 "runtime_control": true,
                 "live_approvals": true,
-                "equity_history": false
+                "equity_history": true
             }
         }),
     )
@@ -1798,6 +1862,7 @@ fn is_read_only_route(method: &str, segments: &[&str]) -> bool {
             | ["v1", "runs", _, "telemetry"]
             | ["v1", "runs", _, "orders"]
             | ["v1", "runs", _, "fills"]
+            | ["v1", "runs", _, "equity-curve"]
             | ["v1", "audit"]
             | ["v1", "outbox"]
             | ["v1", "approvals"]

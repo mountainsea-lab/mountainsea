@@ -51,8 +51,9 @@ pub use store::{
     PaperOutcomeRecord, RunRecord, RunStore, StoredRunSpec, WorkerLeaseV1,
 };
 pub use telemetry::{
-    ControlAccountSnapshot, ControlFillRecord, ControlOrderEventRecord, ControlPositionSnapshot,
-    ControlTelemetrySummary, FillEventInput, InMemoryTelemetryStore, JsonlTelemetryStore,
+    ControlAccountSnapshot, ControlEquitySampleRecord, ControlFillRecord, ControlOrderEventRecord,
+    ControlPositionSnapshot, ControlTelemetrySummary, EQUITY_HEARTBEAT_INTERVAL_MS,
+    EquitySampleInput, FillEventInput, InMemoryTelemetryStore, JsonlTelemetryStore,
     OrderEventInput, TELEMETRY_SCHEMA_VERSION_V1, TelemetryQuery, TelemetryStore,
 };
 pub use wire::{

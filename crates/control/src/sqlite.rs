@@ -13,20 +13,23 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::{
     AUDIT_SCHEMA_VERSION_V1, AuditEventDraft, AuditEventV1, AuditLog, AuditQuery,
-    CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlError, ControlFillRecord,
-    ControlOrderEventRecord, ControlStateSnapshot, FillEventInput, IdempotencyEntry,
-    LiveApprovalRecordV1, OrderEventInput, RunRecord, RunStore, TELEMETRY_SCHEMA_VERSION_V1,
-    TelemetryQuery, TelemetryStore,
+    CONTROL_STATE_SCHEMA_VERSION_V1, CommandOutboxEntry, ControlEquitySampleRecord, ControlError,
+    ControlFillRecord, ControlOrderEventRecord, ControlStateSnapshot, EquitySampleInput,
+    FillEventInput, IdempotencyEntry, LiveApprovalRecordV1, OrderEventInput, RunRecord, RunStore,
+    TELEMETRY_SCHEMA_VERSION_V1, TelemetryQuery, TelemetryStore,
+    telemetry::should_persist_equity_sample,
 };
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION_0001_SQL: &str = include_str!("../migrations/0001_control_plane_v1.sql");
 const MIGRATION_0002_SQL: &str = include_str!("../migrations/0002_live_approvals_v1.sql");
+const MIGRATION_0003_SQL: &str = include_str!("../migrations/0003_equity_history_v1.sql");
 
 /// Versioned embedded SQL migrations applied atomically on database open.
 pub const SQLITE_MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_control_plane_v1", MIGRATION_0001_SQL),
     (2, "0002_live_approvals_v1", MIGRATION_0002_SQL),
+    (3, "0003_equity_history_v1", MIGRATION_0003_SQL),
 ];
 
 /// Shared handle to a WAL-mode SQLite control-plane database with versioned migrations.
@@ -752,6 +755,331 @@ impl TelemetryStore for SqliteTelemetryStore {
     fn list_fills(&self, query: &TelemetryQuery) -> Result<Vec<ControlFillRecord>, ControlError> {
         list_telemetry_table(&self.db, "telemetry_fills", query)
     }
+
+    fn record_equity_sample(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        input: EquitySampleInput,
+    ) -> Result<Option<ControlEquitySampleRecord>, ControlError> {
+        let mut conn = self
+            .db
+            .conn
+            .lock()
+            .map_err(|_| ControlError::Storage("sqlite telemetry lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ControlError::Storage("failed to begin sqlite equity tx".into()))?;
+        let gen_i64 = i64::try_from(generation)
+            .map_err(|_| ControlError::Storage("generation exceeds sqlite integer range".into()))?;
+
+        let prev: Option<ControlEquitySampleRecord> = match tx.query_row(
+            "SELECT seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                    locked_balance, unrealized_pnl, realized_pnl, total_pnl
+             FROM telemetry_equity_samples
+             WHERE run_id = ?1 AND generation = ?2
+             ORDER BY seq DESC
+             LIMIT 1",
+            params![run_id, gen_i64],
+            decode_sqlite_equity_row,
+        ) {
+            Ok(row) => Some(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(_) => {
+                return Err(ControlError::Storage(
+                    "failed to query latest sqlite equity sample".into(),
+                ));
+            }
+        };
+
+        if !should_persist_equity_sample(prev.as_ref(), recorded_at_unix_ms, &input) {
+            return Ok(None);
+        }
+
+        let next_seq_i64: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM telemetry_equity_samples",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ControlError::Storage("failed to allocate sqlite equity seq".into()))?;
+        let seq = u64::try_from(next_seq_i64)
+            .map_err(|_| ControlError::Storage("invalid sqlite equity seq".into()))?;
+        let ts = i64::try_from(recorded_at_unix_ms)
+            .map_err(|_| ControlError::Storage("timestamp exceeds sqlite integer range".into()))?;
+
+        let record = ControlEquitySampleRecord {
+            schema_version: TELEMETRY_SCHEMA_VERSION_V1,
+            seq,
+            recorded_at_unix_ms,
+            run_id: run_id.to_owned(),
+            generation,
+            currency: input.currency,
+            equity: input.equity,
+            locked_balance: input.locked_balance,
+            unrealized_pnl: input.unrealized_pnl,
+            realized_pnl: input.realized_pnl,
+            total_pnl: input.total_pnl,
+        };
+        tx.execute(
+            "INSERT INTO telemetry_equity_samples
+               (seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                locked_balance, unrealized_pnl, realized_pnl, total_pnl)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                next_seq_i64,
+                ts,
+                &record.run_id,
+                gen_i64,
+                &record.currency,
+                record.equity,
+                record.locked_balance,
+                record.unrealized_pnl,
+                record.realized_pnl,
+                record.total_pnl,
+            ],
+        )
+        .map_err(|_| ControlError::Storage("failed to insert sqlite equity sample".into()))?;
+        tx.commit()
+            .map_err(|_| ControlError::Storage("failed to commit sqlite equity sample".into()))?;
+        Ok(Some(record))
+    }
+
+    fn list_equity_samples(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlEquitySampleRecord>, ControlError> {
+        let conn = self
+            .db
+            .conn
+            .lock()
+            .map_err(|_| ControlError::Storage("sqlite telemetry lock poisoned".into()))?;
+        let limit_i64 = query
+            .limit
+            .map(|l| i64::try_from(l.clamp(1, 5_000)).unwrap_or(5_000));
+        let mut rows_out = Vec::new();
+        match (query.run_id.as_deref(), query.generation, limit_i64) {
+            (Some(run_id), Some(generation), Some(lim)) => {
+                let gen_i64 = i64::try_from(generation).map_err(|_| {
+                    ControlError::Storage("generation exceeds sqlite integer range".into())
+                })?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                                locked_balance, unrealized_pnl, realized_pnl, total_pnl
+                         FROM telemetry_equity_samples
+                         WHERE run_id = ?1 AND generation = ?2
+                         ORDER BY seq DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(|_| ControlError::Storage("failed to prepare equity query".into()))?;
+                let rows = stmt
+                    .query_map(params![run_id, gen_i64, lim], decode_sqlite_equity_row)
+                    .map_err(|_| ControlError::Storage("failed to query equity rows".into()))?;
+                for row in rows {
+                    rows_out.push(row.map_err(|_| {
+                        ControlError::Storage("failed to decode sqlite equity row".into())
+                    })?);
+                }
+                rows_out.reverse();
+            }
+            (Some(run_id), None, Some(lim)) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                                locked_balance, unrealized_pnl, realized_pnl, total_pnl
+                         FROM telemetry_equity_samples
+                         WHERE run_id = ?1
+                         ORDER BY seq DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(|_| ControlError::Storage("failed to prepare equity query".into()))?;
+                let rows = stmt
+                    .query_map(params![run_id, lim], decode_sqlite_equity_row)
+                    .map_err(|_| ControlError::Storage("failed to query equity rows".into()))?;
+                for row in rows {
+                    rows_out.push(row.map_err(|_| {
+                        ControlError::Storage("failed to decode sqlite equity row".into())
+                    })?);
+                }
+                rows_out.reverse();
+            }
+            (Some(run_id), Some(generation), None) => {
+                let gen_i64 = i64::try_from(generation).map_err(|_| {
+                    ControlError::Storage("generation exceeds sqlite integer range".into())
+                })?;
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                                locked_balance, unrealized_pnl, realized_pnl, total_pnl
+                         FROM telemetry_equity_samples
+                         WHERE run_id = ?1 AND generation = ?2
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(|_| ControlError::Storage("failed to prepare equity query".into()))?;
+                let rows = stmt
+                    .query_map(params![run_id, gen_i64], decode_sqlite_equity_row)
+                    .map_err(|_| ControlError::Storage("failed to query equity rows".into()))?;
+                for row in rows {
+                    rows_out.push(row.map_err(|_| {
+                        ControlError::Storage("failed to decode sqlite equity row".into())
+                    })?);
+                }
+            }
+            (Some(run_id), None, None) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                                locked_balance, unrealized_pnl, realized_pnl, total_pnl
+                         FROM telemetry_equity_samples
+                         WHERE run_id = ?1
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(|_| ControlError::Storage("failed to prepare equity query".into()))?;
+                let rows = stmt
+                    .query_map(params![run_id], decode_sqlite_equity_row)
+                    .map_err(|_| ControlError::Storage("failed to query equity rows".into()))?;
+                for row in rows {
+                    rows_out.push(row.map_err(|_| {
+                        ControlError::Storage("failed to decode sqlite equity row".into())
+                    })?);
+                }
+            }
+            (None, _, _) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, recorded_at_unix_ms, run_id, generation, currency, equity,
+                                locked_balance, unrealized_pnl, realized_pnl, total_pnl
+                         FROM telemetry_equity_samples
+                         ORDER BY seq ASC",
+                    )
+                    .map_err(|_| ControlError::Storage("failed to prepare equity query".into()))?;
+                let rows = stmt
+                    .query_map([], decode_sqlite_equity_row)
+                    .map_err(|_| ControlError::Storage("failed to query equity rows".into()))?;
+                for row in rows {
+                    rows_out.push(row.map_err(|_| {
+                        ControlError::Storage("failed to decode sqlite equity row".into())
+                    })?);
+                }
+                if let Some(limit) = query.limit
+                    && rows_out.len() > limit
+                {
+                    let start = rows_out.len() - limit;
+                    rows_out.drain(..start);
+                }
+            }
+        }
+        Ok(rows_out)
+    }
+
+    fn equity_peak_baseline(
+        &self,
+        run_id: &str,
+        generation: Option<u64>,
+        before_seq: u64,
+    ) -> Result<f64, ControlError> {
+        let conn = self
+            .db
+            .conn
+            .lock()
+            .map_err(|_| ControlError::Storage("sqlite telemetry lock poisoned".into()))?;
+        let before_i64 = i64::try_from(before_seq).unwrap_or(i64::MAX);
+        let (prior_max, earliest): (Option<f64>, Option<(f64, f64)>) = match generation {
+            Some(target_gen) => {
+                let gen_i64 = i64::try_from(target_gen).map_err(|_| {
+                    ControlError::Storage("generation exceeds sqlite integer range".into())
+                })?;
+                let prior: Option<f64> = conn
+                    .query_row(
+                        "SELECT MAX(equity) FROM telemetry_equity_samples
+                         WHERE run_id = ?1 AND generation = ?2 AND seq < ?3",
+                        params![run_id, gen_i64, before_i64],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| ControlError::Storage("failed to query prior equity max".into()))?;
+                let first = match conn.query_row(
+                    "SELECT equity, total_pnl FROM telemetry_equity_samples
+                     WHERE run_id = ?1 AND generation = ?2
+                     ORDER BY seq ASC LIMIT 1",
+                    params![run_id, gen_i64],
+                    |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                ) {
+                    Ok(pair) => Some(pair),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(_) => {
+                        return Err(ControlError::Storage(
+                            "failed to query earliest equity sample".into(),
+                        ));
+                    }
+                };
+                (prior, first)
+            }
+            None => {
+                let prior: Option<f64> = conn
+                    .query_row(
+                        "SELECT MAX(equity) FROM telemetry_equity_samples
+                         WHERE run_id = ?1 AND seq < ?2",
+                        params![run_id, before_i64],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| ControlError::Storage("failed to query prior equity max".into()))?;
+                let first = match conn.query_row(
+                    "SELECT equity, total_pnl FROM telemetry_equity_samples
+                     WHERE run_id = ?1
+                     ORDER BY seq ASC LIMIT 1",
+                    params![run_id],
+                    |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                ) {
+                    Ok(pair) => Some(pair),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(_) => {
+                        return Err(ControlError::Storage(
+                            "failed to query earliest equity sample".into(),
+                        ));
+                    }
+                };
+                (prior, first)
+            }
+        };
+
+        let mut peak = prior_max.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if let Some((first_eq, first_tpnl)) = earliest
+            && first_eq.is_finite()
+            && first_tpnl.is_finite()
+        {
+            let implied_start = first_eq - first_tpnl;
+            if implied_start.is_finite() && implied_start > peak {
+                peak = implied_start;
+            }
+            if first_eq > peak {
+                peak = first_eq;
+            }
+        }
+        Ok(peak)
+    }
+}
+
+fn decode_sqlite_equity_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ControlEquitySampleRecord> {
+    let seq_i64: i64 = row.get(0)?;
+    let ts_i64: i64 = row.get(1)?;
+    let gen_i64: i64 = row.get(3)?;
+    Ok(ControlEquitySampleRecord {
+        schema_version: TELEMETRY_SCHEMA_VERSION_V1,
+        seq: u64::try_from(seq_i64).unwrap_or(0),
+        recorded_at_unix_ms: u64::try_from(ts_i64).unwrap_or(0),
+        run_id: row.get(2)?,
+        generation: u64::try_from(gen_i64).unwrap_or(0),
+        currency: row.get(4)?,
+        equity: row.get(5)?,
+        locked_balance: row.get(6)?,
+        unrealized_pnl: row.get(7)?,
+        realized_pnl: row.get(8)?,
+        total_pnl: row.get(9)?,
+    })
 }
 
 fn list_telemetry_table<T>(
@@ -1049,7 +1377,7 @@ mod tests {
 
         let sqlite_dir = tempfile::tempdir().unwrap();
         let sqlite_db = SqliteControlDatabase::in_state_dir(sqlite_dir.path()).unwrap();
-        assert_eq!(sqlite_db.applied_migrations().unwrap(), vec![1, 2]);
+        assert_eq!(sqlite_db.applied_migrations().unwrap(), vec![1, 2, 3]);
         let sqlite_clock = Arc::new(FixedClock::new(20_000));
         let sqlite_control =
             LocalRunControl::new(sqlite_db.run_store(), sqlite_db.audit_log(), sqlite_clock)
@@ -1061,7 +1389,7 @@ mod tests {
 
         // Reopen the same SQLite database file and verify durable persistence + idempotent migrations.
         let reopened = SqliteControlDatabase::in_state_dir(sqlite_dir.path()).unwrap();
-        assert_eq!(reopened.applied_migrations().unwrap(), vec![1, 2]);
+        assert_eq!(reopened.applied_migrations().unwrap(), vec![1, 2, 3]);
         let persisted_snapshot = reopened.run_store().load_snapshot().unwrap();
         assert_eq!(
             persisted_snapshot.runs.get("paper-contract"),

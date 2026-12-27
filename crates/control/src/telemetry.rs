@@ -154,6 +154,90 @@ pub struct ControlFillRecord {
     pub ts_event_ns: u64,
 }
 
+/// Unsequenced point-in-time account equity sample input derived from Paper/Live telemetry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquitySampleInput {
+    pub currency: String,
+    pub equity: f64,
+    pub locked_balance: f64,
+    pub unrealized_pnl: f64,
+    pub realized_pnl: f64,
+    pub total_pnl: f64,
+}
+
+/// Sequenced, versioned, append-only mark-to-market equity sample record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlEquitySampleRecord {
+    pub schema_version: u32,
+    pub seq: u64,
+    pub recorded_at_unix_ms: u64,
+    pub run_id: String,
+    pub generation: u64,
+    pub currency: String,
+    pub equity: f64,
+    pub locked_balance: f64,
+    pub unrealized_pnl: f64,
+    pub realized_pnl: f64,
+    pub total_pnl: f64,
+}
+
+/// Minimum interval (5 minutes) between identical flat equity heartbeats for active runs.
+pub const EQUITY_HEARTBEAT_INTERVAL_MS: u64 = 300_000;
+
+/// Returns `true` when `input` should be persisted relative to the latest stored sample `prev`.
+#[must_use]
+pub fn should_persist_equity_sample(
+    prev: Option<&ControlEquitySampleRecord>,
+    recorded_at_unix_ms: u64,
+    input: &EquitySampleInput,
+) -> bool {
+    let Some(last) = prev else {
+        return true;
+    };
+    let changed = last.currency != input.currency
+        || (last.equity - input.equity).abs() > 1e-6
+        || (last.locked_balance - input.locked_balance).abs() > 1e-6
+        || (last.unrealized_pnl - input.unrealized_pnl).abs() > 1e-6
+        || (last.realized_pnl - input.realized_pnl).abs() > 1e-6
+        || (last.total_pnl - input.total_pnl).abs() > 1e-6;
+    let aged = recorded_at_unix_ms.saturating_sub(last.recorded_at_unix_ms)
+        >= EQUITY_HEARTBEAT_INTERVAL_MS;
+    changed || aged
+}
+
+/// Computes the historical equity peak baseline from a run's full sample slice up to `before_seq`.
+#[must_use]
+pub fn compute_equity_peak_baseline<'a>(
+    samples: impl Iterator<Item = &'a ControlEquitySampleRecord>,
+    before_seq: u64,
+) -> f64 {
+    let mut peak = 0.0_f64;
+    let mut earliest: Option<&ControlEquitySampleRecord> = None;
+    for s in samples {
+        if earliest.is_none_or(|e| s.seq < e.seq) {
+            earliest = Some(s);
+        }
+        if s.seq < before_seq && s.equity.is_finite() && s.equity > peak {
+            peak = s.equity;
+        }
+    }
+    if let Some(first) = earliest
+        && first.equity.is_finite()
+        && first.total_pnl.is_finite()
+    {
+        let implied_start = first.equity - first.total_pnl;
+        if implied_start.is_finite() && implied_start > peak {
+            peak = implied_start;
+        }
+        if first.equity > peak {
+            peak = first.equity;
+        }
+    }
+    peak
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TelemetryQuery {
     pub run_id: Option<String>,
@@ -187,6 +271,41 @@ pub trait TelemetryStore: Send + Sync {
     ) -> Result<Vec<ControlOrderEventRecord>, ControlError>;
 
     fn list_fills(&self, query: &TelemetryQuery) -> Result<Vec<ControlFillRecord>, ControlError>;
+
+    /// Persists a mark-to-market equity sample if values changed or the heartbeat interval elapsed.
+    fn record_equity_sample(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        input: EquitySampleInput,
+    ) -> Result<Option<ControlEquitySampleRecord>, ControlError> {
+        let _ = (recorded_at_unix_ms, run_id, generation, input);
+        Ok(None)
+    }
+
+    fn list_equity_samples(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlEquitySampleRecord>, ControlError> {
+        let _ = query;
+        Ok(Vec::new())
+    }
+
+    /// Returns the historical peak baseline prior to `before_seq` (including implied start capital).
+    fn equity_peak_baseline(
+        &self,
+        run_id: &str,
+        generation: Option<u64>,
+        before_seq: u64,
+    ) -> Result<f64, ControlError> {
+        let all = self.list_equity_samples(&TelemetryQuery {
+            run_id: Some(run_id.to_owned()),
+            generation,
+            limit: None,
+        })?;
+        Ok(compute_equity_peak_baseline(all.iter(), before_seq))
+    }
 }
 
 /// Thread-safe in-memory [`TelemetryStore`] for tests and ephemeral control instances.
@@ -194,6 +313,7 @@ pub trait TelemetryStore: Send + Sync {
 pub struct InMemoryTelemetryStore {
     orders: Mutex<Vec<ControlOrderEventRecord>>,
     fills: Mutex<Vec<ControlFillRecord>>,
+    equity_samples: Mutex<Vec<ControlEquitySampleRecord>>,
 }
 
 impl InMemoryTelemetryStore {
@@ -276,13 +396,51 @@ impl TelemetryStore for InMemoryTelemetryStore {
             (&r.run_id, r.generation)
         }))
     }
+
+    fn record_equity_sample(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        input: EquitySampleInput,
+    ) -> Result<Option<ControlEquitySampleRecord>, ControlError> {
+        let mut guard = self
+            .equity_samples
+            .lock()
+            .map_err(|_| ControlError::Storage("in-memory equity telemetry lock poisoned".into()))?;
+        let prev = guard
+            .iter()
+            .rev()
+            .find(|r| r.run_id == run_id && r.generation == generation);
+        if !should_persist_equity_sample(prev, recorded_at_unix_ms, &input) {
+            return Ok(None);
+        }
+        let seq = guard.last().map_or(1, |record| record.seq + 1);
+        let record = materialize_equity_sample(seq, recorded_at_unix_ms, run_id, generation, input);
+        guard.push(record.clone());
+        Ok(Some(record))
+    }
+
+    fn list_equity_samples(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlEquitySampleRecord>, ControlError> {
+        let guard = self
+            .equity_samples
+            .lock()
+            .map_err(|_| ControlError::Storage("in-memory equity telemetry lock poisoned".into()))?;
+        Ok(filter_records(guard.iter().cloned(), query, |r| {
+            (&r.run_id, r.generation)
+        }))
+    }
 }
 
-/// Append-only JSONL file-backed [`TelemetryStore`] storing `orders.jsonl` and `fills.jsonl`.
+/// Append-only JSONL file-backed [`TelemetryStore`] storing `orders.jsonl`, `fills.jsonl`, and `equity.jsonl`.
 #[derive(Debug)]
 pub struct JsonlTelemetryStore {
     orders_path: PathBuf,
     fills_path: PathBuf,
+    equity_path: PathBuf,
     io_lock: Mutex<()>,
 }
 
@@ -293,6 +451,7 @@ impl JsonlTelemetryStore {
         Self {
             orders_path: dir.join("orders.jsonl"),
             fills_path: dir.join("fills.jsonl"),
+            equity_path: dir.join("equity.jsonl"),
             io_lock: Mutex::new(()),
         }
     }
@@ -400,6 +559,76 @@ impl TelemetryStore for JsonlTelemetryStore {
         Ok(filter_records(records.into_iter(), query, |r| {
             (&r.run_id, r.generation)
         }))
+    }
+
+    fn record_equity_sample(
+        &self,
+        recorded_at_unix_ms: u64,
+        run_id: &str,
+        generation: u64,
+        input: EquitySampleInput,
+    ) -> Result<Option<ControlEquitySampleRecord>, ControlError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("telemetry store lock poisoned".into()))?;
+        let existing: Vec<ControlEquitySampleRecord> = read_jsonl_records(
+            &self.equity_path,
+            "equity telemetry",
+            |r: &ControlEquitySampleRecord| (r.schema_version, r.seq),
+        )?;
+        let prev = existing
+            .iter()
+            .rev()
+            .find(|r| r.run_id == run_id && r.generation == generation);
+        if !should_persist_equity_sample(prev, recorded_at_unix_ms, &input) {
+            return Ok(None);
+        }
+        let next_seq = existing.last().map_or(1, |record| record.seq + 1);
+        let record =
+            materialize_equity_sample(next_seq, recorded_at_unix_ms, run_id, generation, input);
+        append_jsonl_record(&self.equity_path, "equity telemetry", &record)?;
+        Ok(Some(record))
+    }
+
+    fn list_equity_samples(
+        &self,
+        query: &TelemetryQuery,
+    ) -> Result<Vec<ControlEquitySampleRecord>, ControlError> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .map_err(|_| ControlError::Storage("telemetry store lock poisoned".into()))?;
+        let records: Vec<ControlEquitySampleRecord> = read_jsonl_records(
+            &self.equity_path,
+            "equity telemetry",
+            |r: &ControlEquitySampleRecord| (r.schema_version, r.seq),
+        )?;
+        Ok(filter_records(records.into_iter(), query, |r| {
+            (&r.run_id, r.generation)
+        }))
+    }
+}
+
+fn materialize_equity_sample(
+    seq: u64,
+    recorded_at_unix_ms: u64,
+    run_id: &str,
+    generation: u64,
+    input: EquitySampleInput,
+) -> ControlEquitySampleRecord {
+    ControlEquitySampleRecord {
+        schema_version: TELEMETRY_SCHEMA_VERSION_V1,
+        seq,
+        recorded_at_unix_ms,
+        run_id: run_id.to_owned(),
+        generation,
+        currency: input.currency,
+        equity: input.equity,
+        locked_balance: input.locked_balance,
+        unrealized_pnl: input.unrealized_pnl,
+        realized_pnl: input.realized_pnl,
+        total_pnl: input.total_pnl,
     }
 }
 

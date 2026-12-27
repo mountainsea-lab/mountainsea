@@ -677,3 +677,148 @@ fn http_api_exposes_capabilities_strategy_metadata_and_enforces_read_only_token(
 
     handle.shutdown();
 }
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn http_api_persists_equity_curve_in_sqlite_with_read_only_access_and_peak_baseline() {
+    use mountainsea_control::{
+        Clock, ControlAccountSnapshot, PaperTelemetryProjection, SqliteControlDatabase,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestClock(Arc<AtomicU64>);
+    impl Clock for TestClock {
+        fn now_unix_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let db = SqliteControlDatabase::open_in_memory().unwrap();
+    let control = Arc::new(
+        LocalRunControl::new(db.run_store(), db.audit_log(), TestClock(Arc::clone(&clock_ms)))
+            .with_telemetry_store(Arc::new(db.telemetry_store())),
+    );
+    let op_token = "OP_EQ_TEST_TOKEN";
+    let ro_token = "RO_EQ_TEST_TOKEN";
+    let server = ControlHttpServer::bind(
+        "127.0.0.1:0",
+        Arc::clone(&control),
+        ControlHttpConfig {
+            bearer_token: Some(op_token.into()),
+            read_only_token: Some(ro_token.into()),
+            storage_backend: Some("sqlite".into()),
+            ..ControlHttpConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = server.spawn();
+    let addr = handle.local_addr();
+    let op_auth = format!("Bearer {op_token}");
+    let ro_auth = format!("Bearer {ro_token}");
+
+    let (cap_status, caps) = send_http(addr, "GET", "/v1/capabilities", None, Some(&ro_auth));
+    assert_eq!(cap_status, 200);
+    assert_eq!(caps["features"]["equity_history"], true);
+
+    let submit_body =
+        serde_json::to_string(&valid_paper_submit_body("eq-run-1", "idem-eq-1")).unwrap();
+    let (status, submitted) = send_http(addr, "POST", "/v1/runs", Some(&submit_body), Some(&op_auth));
+    assert_eq!(status, 201);
+    let spec_hash = submitted["spec_hash_hex"].as_str().unwrap();
+    let spec_hash_bytes = hex_to_array(spec_hash);
+
+    let push_snap = |eq: &str, upnl: &str, rpnl: &str, tpnl: &str| {
+        control
+            .record_paper_telemetry(PaperTelemetryProjection {
+                run_id: mountainsea_core::RunId("eq-run-1".into()),
+                generation: 1,
+                spec_hash: mountainsea_core::SpecHash(spec_hash_bytes),
+                quotes_received: 1,
+                trades_received: 0,
+                bars_received: 0,
+                orders_submitted: 0,
+                orders_accepted: 0,
+                orders_rejected: 0,
+                orders_canceled: 0,
+                fills_observed: 0,
+                last_quote_bid: None,
+                last_quote_ask: None,
+                last_trade_price: None,
+                last_bar_close: None,
+                last_market_data_ts_ns: None,
+                account: Some(ControlAccountSnapshot {
+                    venue: "POLYMARKET".into(),
+                    equity: BTreeMap::from([("pUSD".into(), format!("{eq} pUSD"))]),
+                    balances_locked: BTreeMap::from([("pUSD".into(), "0.00 pUSD".into())]),
+                    unrealized_pnls: BTreeMap::from([("pUSD".into(), format!("{upnl} pUSD"))]),
+                    realized_pnls: BTreeMap::from([("pUSD".into(), format!("{rpnl} pUSD"))]),
+                    total_pnls: BTreeMap::from([("pUSD".into(), format!("{tpnl} pUSD"))]),
+                }),
+                positions: Vec::new(),
+                strategy_paused: false,
+                risk_kill_switch_tripped: false,
+                risk_denials: 0,
+                strategy_metrics: None,
+                new_orders: Vec::new(),
+                new_fills: Vec::new(),
+            })
+            .unwrap();
+    };
+
+    // t=0: 10000
+    push_snap("10000.00", "0.00", "0.00", "0.00");
+    // t=+10s: unchanged => deduplicated
+    clock_ms.fetch_add(10_000, Ordering::Relaxed);
+    push_snap("10000.00", "0.00", "0.00", "0.00");
+    // t=+20s: peak 10100
+    clock_ms.fetch_add(10_000, Ordering::Relaxed);
+    push_snap("10100.00", "100.00", "0.00", "100.00");
+    // t=+30s: drop to 9999 => dd = 101 / 10100 = 1.0000%
+    clock_ms.fetch_add(10_000, Ordering::Relaxed);
+    push_snap("9999.00", "-1.00", "0.00", "-1.00");
+    // t=+350s (5m+20s after last): flat heartbeat recorded
+    clock_ms.fetch_add(320_000, Ordering::Relaxed);
+    push_snap("9999.00", "-1.00", "0.00", "-1.00");
+
+    // Full query with read-only token
+    let (status, curve) = send_http(
+        addr,
+        "GET",
+        "/v1/runs/eq-run-1/equity-curve?limit=100",
+        None,
+        Some(&ro_auth),
+    );
+    assert_eq!(status, 200);
+    let samples = curve["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 4);
+    assert_eq!(samples[2]["equity"], 9999.0);
+    assert_eq!(samples[2]["drawdown_pct"], 1.0);
+
+    // Windowed query (limit=2) MUST still keep peak_baseline=10100 from prior samples!
+    let (status2, windowed) = send_http(
+        addr,
+        "GET",
+        "/v1/runs/eq-run-1/equity-curve?limit=2",
+        None,
+        Some(&ro_auth),
+    );
+    assert_eq!(status2, 200);
+    assert_eq!(windowed["peak_baseline"], 10100.0);
+    let win_samples = windowed["samples"].as_array().unwrap();
+    assert_eq!(win_samples.len(), 2);
+    assert_eq!(win_samples[0]["drawdown_pct"], 1.0);
+    assert_eq!(win_samples[1]["drawdown_pct"], 1.0);
+
+    handle.shutdown();
+}
+
+#[cfg(feature = "sqlite")]
+fn hex_to_array(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    out
+}

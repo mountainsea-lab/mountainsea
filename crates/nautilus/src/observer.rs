@@ -638,9 +638,15 @@ impl MountainSeaRuntimeObserver {
         let cache = self.cache();
         let positions = sorted_instruments
             .into_iter()
-            .map(|instrument_id| {
+            .filter_map(|instrument_id| {
+                let net_pos = portfolio.net_position(&instrument_id);
+                let cached_instrument = cache.instrument(&instrument_id);
+                if cached_instrument.is_none() && net_pos.is_zero() {
+                    return None;
+                }
                 let condition_id = extract_polymarket_condition_id(&instrument_id);
-                let (outcome, expiration_ns) = match cache.instrument(&instrument_id) {
+                let has_cached_instrument = cached_instrument.is_some();
+                let (outcome, expiration_ns) = match cached_instrument {
                     Some(InstrumentAny::BinaryOption(opt)) => (
                         opt.outcome.map(|u| u.to_string()),
                         Some(opt.expiration_ns.as_u64()),
@@ -665,27 +671,38 @@ impl MountainSeaRuntimeObserver {
                             .map(|q| (Some(q.bid_price.to_string()), Some(q.ask_price.to_string())))
                     })
                     .unwrap_or((None, None));
-                PaperPositionSnapshot {
+                let (net_exposure, unrealized_pnl, realized_pnl, total_pnl) =
+                    if has_cached_instrument {
+                        (
+                            portfolio
+                                .net_exposure(&instrument_id, None)
+                                .map(|money| money.to_string()),
+                            portfolio
+                                .unrealized_pnl(&instrument_id)
+                                .map(|money| money.to_string()),
+                            portfolio
+                                .realized_pnl(&instrument_id)
+                                .map(|money| money.to_string()),
+                            portfolio
+                                .total_pnl(&instrument_id)
+                                .map(|money| money.to_string()),
+                        )
+                    } else {
+                        (None, None, None, None)
+                    };
+                Some(PaperPositionSnapshot {
                     instrument_id: instrument_id.to_string(),
-                    net_position: portfolio.net_position(&instrument_id).to_string(),
-                    net_exposure: portfolio
-                        .net_exposure(&instrument_id, None)
-                        .map(|money| money.to_string()),
-                    unrealized_pnl: portfolio
-                        .unrealized_pnl(&instrument_id)
-                        .map(|money| money.to_string()),
-                    realized_pnl: portfolio
-                        .realized_pnl(&instrument_id)
-                        .map(|money| money.to_string()),
-                    total_pnl: portfolio
-                        .total_pnl(&instrument_id)
-                        .map(|money| money.to_string()),
+                    net_position: net_pos.to_string(),
+                    net_exposure,
+                    unrealized_pnl,
+                    realized_pnl,
+                    total_pnl,
                     condition_id,
                     outcome,
                     expiration_ns,
                     best_bid,
                     best_ask,
-                }
+                })
             })
             .collect();
         telemetry.update_portfolio(account, positions);
