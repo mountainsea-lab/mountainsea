@@ -451,31 +451,92 @@ pub fn run_trading_worker_args(
     Ok(())
 }
 
+fn is_direct_proxy_sentinel(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "direct" | "none" | "off"
+    )
+}
+
 fn parse_deployment_transport(
     proxy_env: Option<String>,
 ) -> Result<mountainsea_trading::DataTransportOptions, &'static str> {
     match proxy_env {
         None => Ok(mountainsea_trading::DataTransportOptions::new()),
-        Some(raw) if raw.trim().is_empty() => Ok(mountainsea_trading::DataTransportOptions::new()),
+        Some(raw) if raw.trim().is_empty() || is_direct_proxy_sentinel(&raw) => {
+            Ok(mountainsea_trading::DataTransportOptions::new())
+        }
         Some(raw) => {
             let proxy = mountainsea_trading::DataProxyUrl::parse(raw).map_err(
-                |_| "invalid MOUNTAINSEA_DATA_PROXY_URL (expected http:// or https:// proxy URL)",
+                |_| "invalid MOUNTAINSEA_DATA_PROXY_URL (expected http:// or https:// proxy URL, or 'direct')",
             )?;
             Ok(mountainsea_trading::DataTransportOptions::with_proxy(proxy))
         }
     }
 }
 
+fn resolve_deployment_transport(
+    explicit_proxy: Option<String>,
+    ambient_proxy: Option<String>,
+) -> Result<(mountainsea_trading::DataTransportOptions, Option<&'static str>), &'static str> {
+    if let Some(raw) = explicit_proxy
+        && !raw.trim().is_empty()
+    {
+        let transport = parse_deployment_transport(Some(raw))?;
+        let source = transport.has_proxy().then_some("MOUNTAINSEA_DATA_PROXY_URL");
+        return Ok((transport, source));
+    }
+
+    if let Some(raw) = ambient_proxy
+        && !raw.trim().is_empty()
+        && !is_direct_proxy_sentinel(&raw)
+    {
+        if let Ok(proxy) = mountainsea_trading::DataProxyUrl::parse(raw) {
+            return Ok((
+                mountainsea_trading::DataTransportOptions::with_proxy(proxy),
+                Some("HTTPS_PROXY/HTTP_PROXY"),
+            ));
+        }
+        // Ambient proxy env vars (e.g. socks5:// set alongside a host TUN client) should not break
+        // direct/TUN connectivity when MOUNTAINSEA_DATA_PROXY_URL is not explicitly configured.
+        return Ok((mountainsea_trading::DataTransportOptions::new(), None));
+    }
+
+    Ok((mountainsea_trading::DataTransportOptions::new(), None))
+}
+
+fn read_ambient_http_proxy_env() -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+        .into_iter()
+        .find_map(|key| env::var(key).ok().filter(|val| !val.trim().is_empty()))
+}
+
+fn resolve_deployment_transport_from_env()
+-> Result<(mountainsea_trading::DataTransportOptions, Option<&'static str>), &'static str> {
+    let explicit = env::var("MOUNTAINSEA_DATA_PROXY_URL").ok();
+    let ambient = read_ambient_http_proxy_env();
+    let (transport, source) = resolve_deployment_transport(explicit.clone(), ambient.clone())?;
+    if source.is_none()
+        && explicit.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && ambient
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty() && !is_direct_proxy_sentinel(raw))
+    {
+        eprintln!(
+            "Ignoring unsupported ambient HTTPS_PROXY/HTTP_PROXY scheme (expected http:// or https://); using direct/TUN transport."
+        );
+    }
+    Ok((transport, source))
+}
+
 fn run_paper(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
     let spec = mountainsea_core::config::parse_local_run_file_safe(&text)?;
     mountainsea_core::config::validate_static(&spec)?;
-    let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
+    let (transport, proxy_source) = resolve_deployment_transport_from_env()?;
     let prepared = crate::bootstrap::prepare_local_public_paper_with_transport(spec, &transport)?;
-    if transport.has_proxy() {
-        eprintln!(
-            "Using explicit worker deployment data proxy from MOUNTAINSEA_DATA_PROXY_URL (value redacted)."
-        );
+    if let Some(source) = proxy_source {
+        eprintln!("Using worker deployment data proxy from {source} (value redacted).");
     }
     eprintln!(
         "Starting explicit Paper/Sandbox smoke run: Binance public market data only; no credentials; no live execution."
@@ -506,7 +567,7 @@ fn run_venue_paper(
         &secrets_path,
         Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS),
     )?;
-    let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
+    let (transport, proxy_source) = resolve_deployment_transport_from_env()?;
     let spec_hash = mountainsea_core::config::canonical_spec_hash(&spec);
     let deadline = Instant::now() + Duration::from_secs(DEFAULT_SECRET_LEASE_TTL_SECS);
     let authorization = WorkerAuthorizationContext {
@@ -530,10 +591,8 @@ fn run_venue_paper(
         &provider,
         &transport,
     )?;
-    if transport.has_proxy() {
-        eprintln!(
-            "Using explicit worker deployment proxy from MOUNTAINSEA_DATA_PROXY_URL (value redacted)."
-        );
+    if let Some(source) = proxy_source {
+        eprintln!("Using worker deployment proxy from {source} (value redacted).");
     }
     eprintln!(
         "Starting Binance USD-M simulated-venue run: run_id={} env={:?} exec_clients={:?} (Testnet/Demo only; no Mainnet live execution).",
@@ -763,8 +822,8 @@ fn run_control_paper(
         return Err(format!("failed to acquire worker lease: {error}").into());
     }
 
-    let transport = match parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok()) {
-        Ok(transport) => transport,
+    let (transport, proxy_source) = match resolve_deployment_transport_from_env() {
+        Ok(res) => res,
         Err(reason) => {
             let _ = control.record_worker_state(WorkerStateProjection {
                 run_id,
@@ -777,6 +836,9 @@ fn run_control_paper(
             return Err(reason.into());
         }
     };
+    if let Some(source) = proxy_source {
+        eprintln!("Using worker deployment data proxy from {source} (value redacted).");
+    }
 
     let prepared = match claimed {
         ClaimedTradingStart::Sandbox(cmd) => {
@@ -930,7 +992,10 @@ fn run_control_live(
     let secrets_path = resolve_secrets_path(secrets_file).ok_or(
         "live-control-run requires --secrets-file <live-secrets.toml> or MOUNTAINSEA_SECRETS_FILE (never reads ambient BINANCE_* or POLYMARKET_* env vars)",
     )?;
-    let transport = parse_deployment_transport(env::var("MOUNTAINSEA_DATA_PROXY_URL").ok())?;
+    let (transport, proxy_source) = resolve_deployment_transport_from_env()?;
+    if let Some(source) = proxy_source {
+        eprintln!("Using worker deployment data proxy from {source} (value redacted).");
+    }
     let control = WorkerControlClient::from_endpoint(endpoint)?;
     let target = run_id.map(RunId);
 
@@ -1473,7 +1538,7 @@ fn report_paper_outcome(
 mod tests {
     use super::{
         Command, ControlEndpoint, DEFAULT_POLL_MS, DEFAULT_WORKER_LEASE_TTL_MS, parse_args,
-        parse_deployment_transport,
+        parse_deployment_transport, resolve_deployment_transport,
     };
     use std::{ffi::OsString, path::PathBuf};
 
@@ -1635,6 +1700,11 @@ mod tests {
                 .has_proxy()
         );
         assert!(
+            !parse_deployment_transport(Some("direct".into()))
+                .unwrap()
+                .has_proxy()
+        );
+        assert!(
             parse_deployment_transport(Some("http://127.0.0.1:7897".into()))
                 .unwrap()
                 .has_proxy()
@@ -1643,6 +1713,47 @@ mod tests {
             parse_deployment_transport(Some("socks5://user:TOP_SECRET@127.0.0.1:7897".into()))
                 .unwrap_err();
         assert!(!err.contains("TOP_SECRET"));
+    }
+
+    #[test]
+    fn resolves_explicit_and_ambient_proxy_without_breaking_tun_direct_mode() {
+        // 1. Neither set (pure TUN mode) -> direct transport
+        let (t, src) = resolve_deployment_transport(None, None).unwrap();
+        assert!(!t.has_proxy());
+        assert_eq!(src, None);
+
+        // 2. Explicit 'direct' overrides ambient HTTPS_PROXY so TUN stays clean
+        let (t, src) = resolve_deployment_transport(
+            Some("direct".into()),
+            Some("http://127.0.0.1:7890".into()),
+        )
+        .unwrap();
+        assert!(!t.has_proxy());
+        assert_eq!(src, None);
+
+        // 3. Explicit MOUNTAINSEA_DATA_PROXY_URL takes precedence over ambient
+        let (t, src) = resolve_deployment_transport(
+            Some("http://host.docker.internal:7890".into()),
+            Some("http://127.0.0.1:9999".into()),
+        )
+        .unwrap();
+        assert!(t.has_proxy());
+        assert_eq!(src, Some("MOUNTAINSEA_DATA_PROXY_URL"));
+
+        // 4. Ambient HTTPS_PROXY/HTTP_PROXY adopted when explicit is unset or blank
+        let (t, src) = resolve_deployment_transport(
+            Some("   ".into()),
+            Some("http://host.docker.internal:7890".into()),
+        )
+        .unwrap();
+        assert!(t.has_proxy());
+        assert_eq!(src, Some("HTTPS_PROXY/HTTP_PROXY"));
+
+        // 5. Unsupported ambient socks5:// falls back safely to direct/TUN instead of failing
+        let (t, src) =
+            resolve_deployment_transport(None, Some("socks5://127.0.0.1:7891".into())).unwrap();
+        assert!(!t.has_proxy());
+        assert_eq!(src, None);
     }
 
     #[test]
