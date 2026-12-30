@@ -496,11 +496,19 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     if let Some(summary) = logging_options.file_logging_summary(&build.spec.run_id.0) {
         eprintln!("mountainsea trading worker file logging enabled: {summary}");
     }
+    let (cache_config, cache_customized) = resolve_live_cache_config_from_env();
+    if cache_customized {
+        eprintln!(
+            "mountainsea trading worker cache config: data_capacity={} bar_capacity={}",
+            cache_config.data_capacity, cache_config.bar_capacity
+        );
+    }
     let mut builder = nautilus_live::node::LiveNode::builder(
         TraderId::from("MOUNTAINSEA-001"),
         Environment::Live,
     )?
     .with_logging(logger_config)
+    .with_cache_config(cache_config)
     .with_delay_post_stop_secs(if is_polymarket_venue_exec {
         POLYMARKET_LIVE_DELAY_POST_STOP_SECS
     } else if is_venue_exec {
@@ -719,4 +727,82 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         data_observer,
         exec_observer,
     })
+}
+
+#[cfg(feature = "paper-live-node")]
+const MAX_CACHE_CAPACITY: usize = 1_000_000;
+
+#[cfg(feature = "paper-live-node")]
+fn parse_cache_capacity_override(var_name: &str, raw: Option<&str>) -> Option<usize> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(val) if (1..=MAX_CACHE_CAPACITY).contains(&val) => Some(val),
+        Ok(val) => {
+            eprintln!(
+                "warn: {var_name}={val} is out of valid range [1, {MAX_CACHE_CAPACITY}]; using Nautilus default"
+            );
+            None
+        }
+        Err(_) => {
+            eprintln!(
+                "warn: invalid {var_name}='{trimmed}' (expected integer in [1, {MAX_CACHE_CAPACITY}]); using Nautilus default"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "paper-live-node")]
+fn build_live_cache_config(
+    data_capacity_raw: Option<&str>,
+    bar_capacity_raw: Option<&str>,
+) -> (nautilus_common::cache::CacheConfig, bool) {
+    let mut cfg = nautilus_common::cache::CacheConfig::default();
+    let mut customized = false;
+    if let Some(cap) =
+        parse_cache_capacity_override("MOUNTAINSEA_CACHE_DATA_CAPACITY", data_capacity_raw)
+    {
+        cfg.data_capacity = cap;
+        customized = true;
+    }
+    if let Some(cap) =
+        parse_cache_capacity_override("MOUNTAINSEA_CACHE_BAR_CAPACITY", bar_capacity_raw)
+    {
+        cfg.bar_capacity = cap;
+        customized = true;
+    }
+    (cfg, customized)
+}
+
+#[cfg(feature = "paper-live-node")]
+fn resolve_live_cache_config_from_env() -> (nautilus_common::cache::CacheConfig, bool) {
+    let data_cap = std::env::var("MOUNTAINSEA_CACHE_DATA_CAPACITY").ok();
+    let bar_cap = std::env::var("MOUNTAINSEA_CACHE_BAR_CAPACITY").ok();
+    build_live_cache_config(data_cap.as_deref(), bar_cap.as_deref())
+}
+
+#[cfg(all(test, feature = "paper-live-node"))]
+mod cache_config_tests {
+    use super::*;
+
+    #[test]
+    fn live_cache_config_defaults_and_valid_overrides_apply_cleanly() {
+        let (def, customized) = build_live_cache_config(None, None);
+        assert!(!customized);
+        assert_eq!(def.data_capacity, 10_000);
+        assert_eq!(def.bar_capacity, 10_000);
+
+        let (custom, customized) = build_live_cache_config(Some("500"), Some("1500"));
+        assert!(customized);
+        assert_eq!(custom.data_capacity, 500);
+        assert_eq!(custom.bar_capacity, 1_500);
+
+        let (fallback, customized) = build_live_cache_config(Some("0"), Some("invalid"));
+        assert!(!customized);
+        assert_eq!(fallback.data_capacity, 10_000);
+        assert_eq!(fallback.bar_capacity, 10_000);
+    }
 }

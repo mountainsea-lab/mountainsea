@@ -2,9 +2,13 @@
 //! positions, and market-data counters) decoupled from disk/network hot paths.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
+
+/// Default maximum number of already-drained order or fill events retained in worker memory.
+/// Undrained events are never dropped even if the control plane is temporarily unreachable.
+const DEFAULT_MAX_RETAINED_EVENTS: usize = 2_000;
 
 /// Order lifecycle fact captured from Nautilus strategy callbacks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,15 +99,52 @@ pub struct PaperTelemetryDelta {
     pub changed: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TelemetryState {
     snapshot: PaperTelemetrySnapshot,
-    orders: Vec<PaperOrderEvent>,
-    fills: Vec<PaperFillEvent>,
+    orders: VecDeque<PaperOrderEvent>,
+    fills: VecDeque<PaperFillEvent>,
     orders_drained: usize,
     fills_drained: usize,
+    max_retained_events: usize,
     version: u64,
     last_drained_version: u64,
+}
+
+impl Default for TelemetryState {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_RETAINED_EVENTS)
+    }
+}
+
+impl TelemetryState {
+    fn with_capacity(max_retained_events: usize) -> Self {
+        Self {
+            snapshot: PaperTelemetrySnapshot::default(),
+            orders: VecDeque::new(),
+            fills: VecDeque::new(),
+            orders_drained: 0,
+            fills_drained: 0,
+            max_retained_events: max_retained_events.max(1),
+            version: 0,
+            last_drained_version: 0,
+        }
+    }
+
+    fn trim_drained_events(&mut self) {
+        if self.orders.len() > self.max_retained_events && self.orders_drained > 0 {
+            let excess = self.orders.len() - self.max_retained_events;
+            let drop_count = excess.min(self.orders_drained);
+            self.orders.drain(..drop_count);
+            self.orders_drained = self.orders_drained.saturating_sub(drop_count);
+        }
+        if self.fills.len() > self.max_retained_events && self.fills_drained > 0 {
+            let excess = self.fills.len() - self.max_retained_events;
+            let drop_count = excess.min(self.fills_drained);
+            self.fills.drain(..drop_count);
+            self.fills_drained = self.fills_drained.saturating_sub(drop_count);
+        }
+    }
 }
 
 /// Strategy-side write handle for recording Paper runtime observations in memory without blocking
@@ -122,7 +163,14 @@ pub struct PaperTelemetryHandle {
 impl PaperTelemetrySink {
     #[must_use]
     pub fn pair() -> (Self, PaperTelemetryHandle) {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
+        Self::pair_with_capacity(DEFAULT_MAX_RETAINED_EVENTS)
+    }
+
+    #[must_use]
+    pub fn pair_with_capacity(max_retained_events: usize) -> (Self, PaperTelemetryHandle) {
+        let state = Arc::new(Mutex::new(TelemetryState::with_capacity(
+            max_retained_events,
+        )));
         (
             Self {
                 state: Arc::clone(&state),
@@ -195,7 +243,8 @@ impl PaperTelemetrySink {
                 }
                 _ => {}
             }
-            guard.orders.push(event);
+            guard.orders.push_back(event);
+            guard.trim_drained_events();
             guard.version = guard.version.saturating_add(1);
         }
     }
@@ -203,7 +252,8 @@ impl PaperTelemetrySink {
     pub fn record_fill(&self, fill: PaperFillEvent) {
         if let Ok(mut guard) = self.state.lock() {
             guard.snapshot.fills_observed = guard.snapshot.fills_observed.saturating_add(1);
-            guard.fills.push(fill);
+            guard.fills.push_back(fill);
+            guard.trim_drained_events();
             guard.version = guard.version.saturating_add(1);
         }
     }
@@ -265,7 +315,7 @@ impl PaperTelemetryHandle {
     pub fn all_orders(&self) -> Vec<PaperOrderEvent> {
         self.state
             .lock()
-            .map(|guard| guard.orders.clone())
+            .map(|guard| guard.orders.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -273,7 +323,7 @@ impl PaperTelemetryHandle {
     pub fn all_fills(&self) -> Vec<PaperFillEvent> {
         self.state
             .lock()
-            .map(|guard| guard.fills.clone())
+            .map(|guard| guard.fills.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -284,10 +334,13 @@ impl PaperTelemetryHandle {
         let Ok(mut guard) = self.state.lock() else {
             return PaperTelemetryDelta::default();
         };
-        let new_orders = guard.orders[guard.orders_drained..].to_vec();
+        let new_orders: Vec<PaperOrderEvent> =
+            guard.orders.iter().skip(guard.orders_drained).cloned().collect();
         guard.orders_drained = guard.orders.len();
-        let new_fills = guard.fills[guard.fills_drained..].to_vec();
+        let new_fills: Vec<PaperFillEvent> =
+            guard.fills.iter().skip(guard.fills_drained).cloned().collect();
         guard.fills_drained = guard.fills.len();
+        guard.trim_drained_events();
         let changed = guard.version != guard.last_drained_version
             || !new_orders.is_empty()
             || !new_fills.is_empty();
@@ -350,5 +403,77 @@ mod tests {
         assert!(second.new_fills.is_empty());
         assert_eq!(handle.all_orders().len(), 1);
         assert_eq!(handle.all_fills().len(), 1);
+    }
+
+    #[test]
+    fn telemetry_sink_trims_only_drained_events_to_capacity_and_never_drops_undrained() {
+        let (sink, handle) = PaperTelemetrySink::pair_with_capacity(3);
+        let mk_order = |i: u64| PaperOrderEvent {
+            client_order_id: format!("O-{i}"),
+            venue_order_id: None,
+            instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+            status: "submitted".into(),
+            side: Some("buy".into()),
+            quantity: Some("0.010".into()),
+            price: None,
+            reason: None,
+            ts_event_ns: i,
+        };
+        let mk_fill = |i: u64| PaperFillEvent {
+            client_order_id: format!("O-{i}"),
+            venue_order_id: None,
+            trade_id: Some(format!("T-{i}")),
+            instrument_id: "BTCUSDT-PERP.BINANCE".into(),
+            side: "buy".into(),
+            quantity: "0.010".into(),
+            price: "50000.00".into(),
+            commission: "0.01 USDT".into(),
+            liquidity_side: "TAKER".into(),
+            ts_event_ns: i,
+        };
+
+        // Record 5 events before draining: none may be dropped while undrained.
+        for i in 1..=5 {
+            sink.record_order_event(mk_order(i));
+            sink.record_fill(mk_fill(i));
+        }
+        assert_eq!(handle.all_orders().len(), 5);
+        assert_eq!(handle.all_fills().len(), 5);
+
+        // Drain receives all 5 events, then trims retained buffers down to capacity (3).
+        let d1 = handle.drain_delta();
+        assert_eq!(d1.new_orders.len(), 5);
+        assert_eq!(d1.new_fills.len(), 5);
+        assert_eq!(handle.all_orders().len(), 3);
+        assert_eq!(handle.all_fills().len(), 3);
+        assert_eq!(handle.all_orders()[0].client_order_id, "O-3");
+        assert_eq!(handle.all_fills()[0].trade_id.as_deref(), Some("T-3"));
+
+        // Recording 2 more events and draining yields ONLY the 2 new events and stays capped at 3.
+        for i in 6..=7 {
+            sink.record_order_event(mk_order(i));
+            sink.record_fill(mk_fill(i));
+        }
+        let d2 = handle.drain_delta();
+        assert_eq!(
+            d2.new_orders
+                .iter()
+                .map(|o| o.client_order_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["O-6", "O-7"]
+        );
+        assert_eq!(
+            d2.new_fills
+                .iter()
+                .filter_map(|f| f.trade_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["T-6", "T-7"]
+        );
+        assert_eq!(handle.all_orders().len(), 3);
+        assert_eq!(handle.all_orders()[0].client_order_id, "O-5");
+        assert_eq!(handle.all_fills().len(), 3);
+        assert_eq!(handle.all_fills()[0].trade_id.as_deref(), Some("T-5"));
+        assert_eq!(d2.snapshot.orders_submitted, 7);
+        assert_eq!(d2.snapshot.fills_observed, 7);
     }
 }
