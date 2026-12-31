@@ -637,11 +637,19 @@ impl InstrumentEngine {
         let equity = self.effective_equity(params, portfolio.total_equity_usdt);
         if le.dca_equity_stop_enabled && equity > 0.0 {
             let pos_equity_pnl = pos.unrealized_pnl_usdt(rate) / equity;
-            let mins_since_last = self.minutes_since_last_entry(bar.ts_event_ns);
+            // Reconciled positions surviving a worker restart start with `entries_count == 0`
+            // and `last_entry_ts_ns == None`; treat them as at least 1 active entry past entry
+            // cooldown so per-position equity stops still protect them cleanly.
+            let effective_entries = self.entries_count.max(1);
+            let mins_since_last = if self.last_entry_ts_ns.is_some() {
+                self.minutes_since_last_entry(bar.ts_event_ns)
+            } else {
+                u64::MAX
+            };
             if mins_since_last > le.dca_stop_cooldown_mins
-                && ((self.entries_count > le.dca_stop_tier1_entries
+                && ((effective_entries > le.dca_stop_tier1_entries
                     && pos_equity_pnl < le.dca_stop_tier1_equity_loss)
-                    || (self.entries_count > le.dca_stop_tier2_entries
+                    || (effective_entries > le.dca_stop_tier2_entries
                         && pos_equity_pnl < le.dca_stop_tier2_equity_loss))
             {
                 self.pending_order = true;
