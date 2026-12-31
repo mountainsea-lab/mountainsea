@@ -40,7 +40,7 @@ zeroize = "1"
 default = []
 # This controls MountainSea's Binance data builder. The upstream Binance adapter crate
 # currently includes both data and execution implementations and has no data-only feature.
-binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "nautilus-live/node"]
+binance-usdm-data = ["dep:nautilus-binance", "dep:nautilus-live", "dep:serde_json", "nautilus-live/node"]
 # Opt-in Polymarket public Gamma/CLOB data builder (never enables Live venue execution).
 polymarket-data = ["dep:nautilus-polymarket", "dep:nautilus-live", "nautilus-live/node"]
 paper-live-node = ["dep:async-trait", "dep:nautilus-core", "dep:nautilus-live", "dep:nautilus-portfolio", "dep:nautilus-trading", "dep:mountainsea-strategy", "mountainsea-strategy/nautilus", "dep:serde_json", "dep:tokio", "dep:log", "nautilus-live/node"]

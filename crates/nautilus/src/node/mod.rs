@@ -11,10 +11,21 @@ use crate::{
     BuilderError, BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient,
     DataConnectionObserver, DataTransportOptions, ExecutionLifecycleObserver,
     LiveExecutionCredentials, ObservedDataClientFactory, ObservedExecutionClientFactory,
-    VenueExecutionCredentials, build_binance_live_execution_client,
-    build_binance_venue_execution_client, build_data_client_with_transport,
-    build_paper_execution_client, build_polymarket_live_execution_client,
+    VenueExecutionCredentials, build_paper_execution_client,
+    build_polymarket_live_execution_client,
+    builders::{
+        build_binance_live_execution_client_with_options,
+        build_binance_venue_execution_client_with_options, build_data_client_with_options,
+    },
 };
+
+fn binance_dynamic_universe_enabled(spec: &RunSpec) -> bool {
+    spec.strategy_parameters
+        .get("dynamic_universe")
+        .and_then(|value| value.get("enabled"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
 
 enum BuiltExecutionClientKind {
     Simulated(BuiltSimulatedExecutionClient),
@@ -213,10 +224,13 @@ pub fn build_paper_clients_with_transport(
             });
         }
     }
+    let load_all_binance_usdt_perps = binance_dynamic_universe_enabled(spec);
     let data_clients = spec
         .data_clients
         .iter()
-        .map(|client| build_data_client_with_transport(client, transport))
+        .map(|client| {
+            build_data_client_with_options(client, transport, load_all_binance_usdt_perps)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let execution_client = build_paper_execution_client(&spec.execution)?;
     Ok(PaperClientBuild {
@@ -255,21 +269,25 @@ pub fn build_venue_paper_clients_with_transport(
         });
     }
     validate_common_trading_spec(spec)?;
+    let load_all_binance_usdt_perps = binance_dynamic_universe_enabled(spec);
     let data_clients = spec
         .data_clients
         .iter()
-        .map(|client| build_data_client_with_transport(client, transport))
+        .map(|client| {
+            build_data_client_with_options(client, transport, load_all_binance_usdt_perps)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let instruments = spec
         .data_clients
         .iter()
         .flat_map(|client| client.instruments.iter().cloned())
         .collect::<Vec<_>>();
-    let execution_client = build_binance_venue_execution_client(
+    let execution_client = build_binance_venue_execution_client_with_options(
         &spec.execution,
         &instruments,
         credentials,
         transport,
+        load_all_binance_usdt_perps,
     )?;
     Ok(PaperClientBuild {
         spec: spec.clone(),
@@ -296,18 +314,26 @@ pub fn build_live_clients_with_transport(
         });
     }
     validate_common_trading_spec(spec)?;
+    let load_all_binance_usdt_perps = binance_dynamic_universe_enabled(spec);
     let data_clients = spec
         .data_clients
         .iter()
-        .map(|client| build_data_client_with_transport(client, transport))
+        .map(|client| {
+            build_data_client_with_options(client, transport, load_all_binance_usdt_perps)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let instruments = spec
         .data_clients
         .iter()
         .flat_map(|client| client.instruments.iter().cloned())
         .collect::<Vec<_>>();
-    let execution_client =
-        build_binance_live_execution_client(&spec.execution, &instruments, credentials, transport)?;
+    let execution_client = build_binance_live_execution_client_with_options(
+        &spec.execution,
+        &instruments,
+        credentials,
+        transport,
+        load_all_binance_usdt_perps,
+    )?;
     Ok(PaperClientBuild {
         spec: spec.clone(),
         spec_hash: canonical_spec_hash(spec),
@@ -335,10 +361,13 @@ pub fn build_live_clients_for_venue_with_transport(
         });
     }
     validate_common_trading_spec(spec)?;
+    let load_all_binance_usdt_perps = binance_dynamic_universe_enabled(spec);
     let data_clients = spec
         .data_clients
         .iter()
-        .map(|client| build_data_client_with_transport(client, transport))
+        .map(|client| {
+            build_data_client_with_options(client, transport, load_all_binance_usdt_perps)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let instruments = spec
         .data_clients
@@ -347,11 +376,12 @@ pub fn build_live_clients_for_venue_with_transport(
         .collect::<Vec<_>>();
     let execution_client = match (spec.execution.venue, credentials) {
         (Venue::Binance, LiveExecutionCredentials::Binance(binance_creds)) => {
-            build_binance_live_execution_client(
+            build_binance_live_execution_client_with_options(
                 &spec.execution,
                 &instruments,
                 binance_creds,
                 transport,
+                load_all_binance_usdt_perps,
             )?
         }
         (Venue::Polymarket, LiveExecutionCredentials::Polymarket(pm_creds)) => {

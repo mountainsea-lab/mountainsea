@@ -1,5 +1,5 @@
 //! Pure, local mappings from validated domain client specs to Nautilus config/factory pairs.
-#[cfg(feature = "binance-usdm-exec")]
+#[cfg(feature = "binance-usdm-data")]
 use std::collections::HashMap;
 #[cfg(any(feature = "binance-usdm-data", feature = "polymarket-data"))]
 use std::str::FromStr;
@@ -623,6 +623,34 @@ pub fn build_data_client(spec: &DataClientSpec) -> Result<BuiltDataClient, Build
     build_data_client_with_transport(spec, &DataTransportOptions::new())
 }
 
+#[cfg(feature = "binance-usdm-data")]
+fn build_binance_usdm_instrument_provider(
+    load_ids: Vec<String>,
+    load_all_usdt_perps: bool,
+) -> BinanceInstrumentProviderConfig {
+    if load_all_usdt_perps {
+        let mut filters = HashMap::new();
+        filters.insert("quotes".to_owned(), serde_json::json!(["USDT"]));
+        filters.insert(
+            "contract_types".to_owned(),
+            serde_json::json!(["PERPETUAL"]),
+        );
+        BinanceInstrumentProviderConfig {
+            load_all: true,
+            load_ids: None,
+            filters,
+            log_warnings: false,
+            ..Default::default()
+        }
+    } else {
+        BinanceInstrumentProviderConfig {
+            load_all: false,
+            load_ids: Some(load_ids),
+            ..Default::default()
+        }
+    }
+}
+
 /// Constructs a public market-data client config (Binance USD-M or Polymarket Prediction) with
 /// explicit worker-deployment transport options (such as an HTTP/HTTPS `CONNECT` proxy) without
 /// starting a client or touching the network.
@@ -631,10 +659,19 @@ pub fn build_data_client(spec: &DataClientSpec) -> Result<BuiltDataClient, Build
 ///
 /// Returns an error if the requested route is unsupported, the canonical instrument is invalid,
 /// the required feature is absent, or the Nautilus config fails local validation.
-#[allow(clippy::needless_return)]
 pub fn build_data_client_with_transport(
     spec: &DataClientSpec,
+    transport: &DataTransportOptions,
+) -> Result<BuiltDataClient, BuilderError> {
+    build_data_client_with_options(spec, transport, false)
+}
+
+#[cfg_attr(not(feature = "paper-live-node"), allow(dead_code))]
+#[allow(clippy::needless_return)]
+pub(crate) fn build_data_client_with_options(
+    spec: &DataClientSpec,
     #[allow(unused_variables)] transport: &DataTransportOptions,
+    #[allow(unused_variables)] load_all_binance_usdt_perps: bool,
 ) -> Result<BuiltDataClient, BuilderError> {
     if spec.id.0.trim().is_empty() {
         return Err(BuilderError::Unsupported {
@@ -681,7 +718,9 @@ pub fn build_data_client_with_transport(
     }
 
     match (spec.venue, spec.product) {
-        (Venue::Binance, Product::UsdM) => build_binance_usdm_data_client(spec, transport),
+        (Venue::Binance, Product::UsdM) => {
+            build_binance_usdm_data_client(spec, transport, load_all_binance_usdt_perps)
+        }
         (Venue::Polymarket, Product::Prediction) => {
             build_polymarket_prediction_data_client(spec, transport)
         }
@@ -696,6 +735,7 @@ pub fn build_data_client_with_transport(
 fn build_binance_usdm_data_client(
     spec: &DataClientSpec,
     #[allow(unused_variables)] transport: &DataTransportOptions,
+    #[allow(unused_variables)] load_all_usdt_perps: bool,
 ) -> Result<BuiltDataClient, BuilderError> {
     if !matches!(
         spec.environment,
@@ -759,11 +799,10 @@ fn build_binance_usdm_data_client(
             proxy_url: transport
                 .proxy_url()
                 .map(|proxy| proxy.expose().to_owned().into()),
-            instrument_provider: BinanceInstrumentProviderConfig {
-                load_all: false,
-                load_ids: Some(load_ids),
-                ..Default::default()
-            },
+            instrument_provider: build_binance_usdm_instrument_provider(
+                load_ids,
+                load_all_usdt_perps,
+            ),
             ..Default::default()
         };
         config
@@ -1106,12 +1145,29 @@ fn map_venue_account_binding_to_nautilus_id(
 ///
 /// Returns an error if the execution spec, environment, instruments, feature gate, or Nautilus
 /// adapter config validation fails.
-#[allow(clippy::needless_return)]
 pub fn build_binance_venue_execution_client(
+    spec: &ExecutionSpec,
+    instruments: &[DomainInstrumentId],
+    credentials: &VenueExecutionCredentials,
+    transport: &DataTransportOptions,
+) -> Result<BuiltVenueExecutionClient, BuilderError> {
+    build_binance_venue_execution_client_with_options(
+        spec,
+        instruments,
+        credentials,
+        transport,
+        false,
+    )
+}
+
+#[cfg_attr(not(feature = "paper-live-node"), allow(dead_code))]
+#[allow(clippy::needless_return)]
+pub(crate) fn build_binance_venue_execution_client_with_options(
     spec: &ExecutionSpec,
     instruments: &[DomainInstrumentId],
     #[allow(unused_variables)] credentials: &VenueExecutionCredentials,
     #[allow(unused_variables)] transport: &DataTransportOptions,
+    #[allow(unused_variables)] load_all_usdt_perps: bool,
 ) -> Result<BuiltVenueExecutionClient, BuilderError> {
     if spec.id.0.trim().is_empty() {
         return Err(BuilderError::Unsupported {
@@ -1220,11 +1276,10 @@ pub fn build_binance_venue_execution_client(
                 .proxy_url()
                 .map(|proxy| proxy.expose().to_owned().into()),
             use_ws_trading: spec.effective_use_ws_trading(),
-            instrument_provider: BinanceInstrumentProviderConfig {
-                load_all: false,
-                load_ids: Some(load_ids),
-                ..Default::default()
-            },
+            instrument_provider: build_binance_usdm_instrument_provider(
+                load_ids,
+                load_all_usdt_perps,
+            ),
             oms_type,
             futures_leverages,
             futures_margin_types,
@@ -1261,12 +1316,29 @@ pub fn build_binance_venue_execution_client(
 /// Strictly separated from [`build_binance_venue_execution_client`] and compiled ONLY behind the
 /// opt-in `binance-usdm-live-exec` Cargo feature. Callers MUST enforce the 4-layer Live approval,
 /// arming, allowlist, and hard risk-ceiling gates before invoking this builder.
-#[allow(clippy::needless_return)]
 pub fn build_binance_live_execution_client(
+    spec: &ExecutionSpec,
+    instruments: &[DomainInstrumentId],
+    credentials: &VenueExecutionCredentials,
+    transport: &DataTransportOptions,
+) -> Result<BuiltVenueExecutionClient, BuilderError> {
+    build_binance_live_execution_client_with_options(
+        spec,
+        instruments,
+        credentials,
+        transport,
+        false,
+    )
+}
+
+#[cfg_attr(not(feature = "paper-live-node"), allow(dead_code))]
+#[allow(clippy::needless_return)]
+pub(crate) fn build_binance_live_execution_client_with_options(
     spec: &ExecutionSpec,
     instruments: &[DomainInstrumentId],
     #[allow(unused_variables)] credentials: &VenueExecutionCredentials,
     #[allow(unused_variables)] transport: &DataTransportOptions,
+    #[allow(unused_variables)] load_all_usdt_perps: bool,
 ) -> Result<BuiltVenueExecutionClient, BuilderError> {
     if spec.id.0.trim().is_empty() {
         return Err(BuilderError::Unsupported {
@@ -1373,11 +1445,10 @@ pub fn build_binance_live_execution_client(
             api_secret: Some(SecretString::from(credentials.api_secret().to_owned())),
             proxy_url: proxy_url_string.clone().map(SecretString::from),
             use_ws_trading: spec.effective_use_ws_trading(),
-            instrument_provider: BinanceInstrumentProviderConfig {
-                load_all: false,
-                load_ids: Some(load_ids),
-                ..Default::default()
-            },
+            instrument_provider: build_binance_usdm_instrument_provider(
+                load_ids,
+                load_all_usdt_perps,
+            ),
             oms_type,
             futures_leverages,
             futures_margin_types,

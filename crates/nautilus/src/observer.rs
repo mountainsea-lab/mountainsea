@@ -27,7 +27,7 @@ use nautilus_common::{
 #[cfg(feature = "paper-live-node")]
 use nautilus_core::DurationNanos;
 #[cfg(feature = "paper-live-node")]
-use nautilus_model::{data::TradeTick, instruments::Instrument};
+use nautilus_model::{data::TradeTick, instruments::Instrument, orders::Order};
 use nautilus_model::{
     data::{Bar, OrderBookDeltas, QuoteTick},
     enums::{BookType, OrderSide as NautilusOrderSide},
@@ -510,6 +510,27 @@ impl MountainSeaRuntimeObserver {
         }
     }
 
+    /// Returns the union of statically configured instruments plus any dynamically traded
+    /// instruments currently holding open positions or active orders for the target strategy.
+    #[cfg(feature = "paper-live-node")]
+    fn effective_instruments(&self) -> Vec<InstrumentId> {
+        let mut combined = self.instruments.clone();
+        let cache = self.cache();
+        for pos in cache.positions_open(None, None, Some(&self.target_strategy_id), None, None) {
+            combined.push(pos.instrument_id);
+        }
+        for order in cache
+            .orders_open(None, None, Some(&self.target_strategy_id), None, None)
+            .into_iter()
+            .chain(cache.orders_inflight(None, None, Some(&self.target_strategy_id), None, None))
+        {
+            combined.push(order.instrument_id());
+        }
+        combined.sort_by_key(|id| id.to_string());
+        combined.dedup();
+        combined
+    }
+
     #[cfg(feature = "paper-live-node")]
     fn process_runtime_control_commands(&mut self) {
         let Some(control) = self.runtime_control.clone() else {
@@ -519,7 +540,7 @@ impl MountainSeaRuntimeObserver {
         if pending.is_empty() {
             return;
         }
-        let instruments = self.instruments.clone();
+        let instruments = self.effective_instruments();
         for cmd in pending {
             let (succeeded, detail) = match cmd.kind {
                 RuntimeControlCommandKind::PauseStrategy => {
@@ -632,9 +653,7 @@ impl MountainSeaRuntimeObserver {
             realized_pnls,
             total_pnls,
         });
-        let mut sorted_instruments = self.instruments.clone();
-        sorted_instruments.sort_by_key(|id| id.to_string());
-        sorted_instruments.dedup();
+        let sorted_instruments = self.effective_instruments();
         let cache = self.cache();
         let positions = sorted_instruments
             .into_iter()

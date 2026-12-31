@@ -1085,3 +1085,48 @@ fn polymarket_live_execution_builder_enforces_feature_gate_wallet_modes_and_reda
         ));
     }
 }
+
+#[cfg(feature = "binance-usdm-data")]
+#[test]
+fn binance_dynamic_universe_enables_load_all_usdt_perpetuals_filter() {
+    let spec = data_spec();
+
+    // Default (dynamic_universe disabled): strictly pinned load_ids.
+    let fixed =
+        crate::builders::build_data_client_with_options(&spec, &DataTransportOptions::new(), false)
+            .unwrap();
+    let fixed_cfg = fixed
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert!(!fixed_cfg.instrument_provider.load_all);
+    assert_eq!(
+        fixed_cfg.instrument_provider.load_ids,
+        Some(vec!["BTCUSDT-PERP.BINANCE".to_owned()])
+    );
+
+    // Dynamic universe enabled: loads all Binance USD-M USDT perpetuals in one exchangeInfo call.
+    let dynamic =
+        crate::builders::build_data_client_with_options(&spec, &DataTransportOptions::new(), true)
+            .unwrap();
+    let dynamic_cfg = dynamic
+        .config
+        .as_any()
+        .downcast_ref::<nautilus_binance::config::BinanceDataClientConfig>()
+        .unwrap();
+    assert!(dynamic_cfg.instrument_provider.load_all);
+    assert!(dynamic_cfg.instrument_provider.load_ids.is_none());
+    assert_eq!(
+        dynamic_cfg.instrument_provider.filters.get("quotes"),
+        Some(&serde_json::json!(["USDT"]))
+    );
+    assert_eq!(
+        dynamic_cfg
+            .instrument_provider
+            .filters
+            .get("contract_types"),
+        Some(&serde_json::json!(["PERPETUAL"]))
+    );
+    assert!(!dynamic_cfg.instrument_provider.log_warnings);
+}
