@@ -75,9 +75,10 @@ pub use node::{
 };
 #[cfg(feature = "paper-live-node")]
 pub use observed_client::{
-    DataConnectionObserver, DataConnectionOutcome, ExecutionConnectionOutcome,
-    ExecutionLifecycleObserver, ObservedDataClientFactory, ObservedExecutionClientFactory,
-    PositionModeMismatchError, PositionModeProbe, ReconciliationOutcome,
+    DataConnectionObserver, DataConnectionOutcome, DynamicSymbolConfigSync,
+    ExecutionConnectionOutcome, ExecutionLifecycleObserver, ObservedDataClientFactory,
+    ObservedExecutionClientFactory, PositionModeMismatchError, PositionModeProbe,
+    ReconciliationOutcome, SymbolConfigApplier, extract_binance_usdm_raw_symbol,
     verify_binance_position_mode_alignment,
 };
 #[cfg(any(feature = "paper-live-node", feature = "backtest-engine"))]

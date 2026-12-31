@@ -196,18 +196,192 @@ impl DataConnectionObserver {
     }
 }
 
+/// Async hook invoked on-demand when a dynamically subscribed instrument needs venue-side
+/// futures configuration (e.g. `default_leverage` and `margin_mode`) applied before trading.
+pub type SymbolConfigApplier = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync,
+>;
+
+/// Extracts the raw Binance USD-M Futures symbol (e.g. `"ACUUSDT"`) from a canonical Nautilus
+/// instrument ID (`"ACUUSDT-PERP.BINANCE"`).
+#[must_use]
+pub fn extract_binance_usdm_raw_symbol(instrument_id: InstrumentId) -> Option<String> {
+    if instrument_id.venue.as_str() != "BINANCE" {
+        return None;
+    }
+    instrument_id
+        .symbol
+        .as_str()
+        .strip_suffix("-PERP")
+        .filter(|sym| !sym.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+#[derive(Debug)]
+struct DynamicSymbolSyncState {
+    configured: BTreeSet<String>,
+    in_flight: BTreeSet<String>,
+}
+
+struct DynamicSymbolConfigSyncInner {
+    state: Mutex<DynamicSymbolSyncState>,
+    applier: SymbolConfigApplier,
+}
+
+impl std::fmt::Debug for DynamicSymbolConfigSyncInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("DynamicSymbolConfigSync")
+            .field("configured_count", &state.configured.len())
+            .field("in_flight_count", &state.in_flight.len())
+            .finish()
+    }
+}
+
+/// Thread-safe, deduplicating coordinator that lazily syncs venue-side futures configuration
+/// (`default_leverage` & `margin_mode`) for dynamically subscribed Binance USD-M instruments
+/// without blocking the Nautilus reactor or re-configuring pre-seeded core symbols.
+#[derive(Clone, Debug)]
+pub struct DynamicSymbolConfigSync {
+    inner: Arc<DynamicSymbolConfigSyncInner>,
+}
+
+impl DynamicSymbolConfigSync {
+    #[must_use]
+    pub fn new(
+        initial_configured_symbols: impl IntoIterator<Item = String>,
+        applier: SymbolConfigApplier,
+    ) -> Self {
+        Self {
+            inner: Arc::new(DynamicSymbolConfigSyncInner {
+                state: Mutex::new(DynamicSymbolSyncState {
+                    configured: initial_configured_symbols.into_iter().collect(),
+                    in_flight: BTreeSet::new(),
+                }),
+                applier,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn is_configured(&self, raw_symbol: &str) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .configured
+            .contains(raw_symbol)
+    }
+
+    #[must_use]
+    pub fn configured_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .configured
+            .len()
+    }
+
+    fn try_claim_symbol(&self, raw_symbol: &str) -> bool {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.configured.contains(raw_symbol) || state.in_flight.contains(raw_symbol) {
+            return false;
+        }
+        state.in_flight.insert(raw_symbol.to_owned());
+        true
+    }
+
+    fn finish_symbol(&self, raw_symbol: &str, succeeded: bool) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight.remove(raw_symbol);
+        if succeeded {
+            state.configured.insert(raw_symbol.to_owned());
+        }
+    }
+
+    /// Applies futures configuration for `raw_symbol` if not already configured or in flight.
+    ///
+    /// Returns `Ok(true)` if the applier was invoked and succeeded, `Ok(false)` if skipped as
+    /// already configured/in-flight, or `Err` (clearing `in_flight` for future retry) on failure.
+    pub async fn sync_symbol_now(&self, raw_symbol: String) -> anyhow::Result<bool> {
+        if !self.try_claim_symbol(&raw_symbol) {
+            return Ok(false);
+        }
+        match (self.inner.applier)(raw_symbol.clone()).await {
+            Ok(()) => {
+                self.finish_symbol(&raw_symbol, true);
+                Ok(true)
+            }
+            Err(error) => {
+                self.finish_symbol(&raw_symbol, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Non-blocking trigger invoked from `ObservedDataClient` subscription paths and
+    /// `ObservedExecutionClient::submit_order`.
+    pub fn ensure_instrument_configured(&self, instrument_id: InstrumentId) {
+        let Some(raw_symbol) = extract_binance_usdm_raw_symbol(instrument_id) else {
+            return;
+        };
+        if !self.try_claim_symbol(&raw_symbol) {
+            return;
+        }
+        let sync = self.clone();
+        nautilus_common::live::get_runtime().spawn(async move {
+            match (sync.inner.applier)(raw_symbol.clone()).await {
+                Ok(()) => {
+                    sync.finish_symbol(&raw_symbol, true);
+                }
+                Err(error) => {
+                    sync.finish_symbol(&raw_symbol, false);
+                    log::warn!(
+                        "Dynamic futures config sync failed for {raw_symbol}: {error:#}; will retry on next subscribe/order"
+                    );
+                }
+            }
+        });
+    }
+}
+
 /// Wraps any Nautilus `DataClientFactory` so the created `DataClient` reports real `connect()`
 /// and `is_connected()` outcomes into a [`DataConnectionObserver`].
 #[derive(Debug)]
 pub struct ObservedDataClientFactory {
     inner: Box<dyn DataClientFactory>,
     observer: DataConnectionObserver,
+    symbol_config_sync: Option<DynamicSymbolConfigSync>,
 }
 
 impl ObservedDataClientFactory {
     #[must_use]
     pub fn wrap(inner: Box<dyn DataClientFactory>, observer: DataConnectionObserver) -> Self {
-        Self { inner, observer }
+        Self {
+            inner,
+            observer,
+            symbol_config_sync: None,
+        }
+    }
+
+    /// Attaches a dynamic symbol futures config synchronizer triggered proactively whenever a
+    /// non-core Binance USD-M instrument is subscribed at runtime.
+    #[must_use]
+    pub fn with_symbol_config_sync(mut self, sync: DynamicSymbolConfigSync) -> Self {
+        self.symbol_config_sync = Some(sync);
+        self
     }
 }
 
@@ -224,6 +398,7 @@ impl DataClientFactory for ObservedDataClientFactory {
             inner,
             observer: self.observer.clone(),
             connect_attempted: false,
+            symbol_config_sync: self.symbol_config_sync.clone(),
         }))
     }
 
@@ -254,6 +429,7 @@ struct ObservedDataClient {
     inner: Box<dyn DataClient>,
     observer: DataConnectionObserver,
     connect_attempted: bool,
+    symbol_config_sync: Option<DynamicSymbolConfigSync>,
 }
 
 #[async_trait(?Send)]
@@ -332,6 +508,11 @@ impl DataClient for ObservedDataClient {
     }
 
     fn subscribe_instrument(&mut self, cmd: SubscribeInstrument) -> anyhow::Result<()> {
+        if let Some(ref sync) = self.symbol_config_sync {
+            for &instrument_id in &cmd.instrument_ids {
+                sync.ensure_instrument_configured(instrument_id);
+            }
+        }
         self.inner.subscribe_instrument(cmd)
     }
 
@@ -344,6 +525,11 @@ impl DataClient for ObservedDataClient {
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
+        if let Some(ref sync) = self.symbol_config_sync {
+            for &instrument_id in &cmd.instrument_ids {
+                sync.ensure_instrument_configured(instrument_id);
+            }
+        }
         self.inner.subscribe_quotes(cmd)
     }
 
@@ -364,6 +550,11 @@ impl DataClient for ObservedDataClient {
     }
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
+        if let Some(ref sync) = self.symbol_config_sync {
+            for bar_type in &cmd.bar_types {
+                sync.ensure_instrument_configured(bar_type.instrument_id());
+            }
+        }
         self.inner.subscribe_bars(cmd)
     }
 
@@ -818,6 +1009,7 @@ pub struct ObservedExecutionClientFactory {
     inner: Box<dyn ExecutionClientFactory>,
     observer: ExecutionLifecycleObserver,
     position_mode_guard: Option<(ExecutionOmsMode, PositionModeProbe)>,
+    symbol_config_sync: Option<DynamicSymbolConfigSync>,
 }
 
 impl std::fmt::Debug for ObservedExecutionClientFactory {
@@ -829,6 +1021,7 @@ impl std::fmt::Debug for ObservedExecutionClientFactory {
                 "position_mode_guard",
                 &self.position_mode_guard.as_ref().map(|(mode, _)| mode),
             )
+            .field("symbol_config_sync", &self.symbol_config_sync)
             .finish()
     }
 }
@@ -843,6 +1036,7 @@ impl ObservedExecutionClientFactory {
             inner,
             observer,
             position_mode_guard: None,
+            symbol_config_sync: None,
         }
     }
 
@@ -855,6 +1049,14 @@ impl ObservedExecutionClientFactory {
         probe: PositionModeProbe,
     ) -> Self {
         self.position_mode_guard = Some((expected_oms_mode, probe));
+        self
+    }
+
+    /// Attaches a dynamic symbol futures config synchronizer used as a self-healing fallback
+    /// whenever an order is submitted for a dynamic symbol not yet marked configured.
+    #[must_use]
+    pub fn with_symbol_config_sync(mut self, sync: DynamicSymbolConfigSync) -> Self {
+        self.symbol_config_sync = Some(sync);
         self
     }
 }
@@ -875,6 +1077,7 @@ impl ExecutionClientFactory for ObservedExecutionClientFactory {
             connect_attempted: false,
             position_mode_guard: self.position_mode_guard.clone(),
             position_mode_verified: self.position_mode_guard.is_none(),
+            symbol_config_sync: self.symbol_config_sync.clone(),
         }))
     }
 
@@ -923,6 +1126,7 @@ struct ObservedExecutionClient {
     connect_attempted: bool,
     position_mode_guard: Option<(ExecutionOmsMode, PositionModeProbe)>,
     position_mode_verified: bool,
+    symbol_config_sync: Option<DynamicSymbolConfigSync>,
 }
 
 #[async_trait(?Send)]
@@ -1068,10 +1272,16 @@ impl ExecutionClient for ObservedExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        if let Some(ref sync) = self.symbol_config_sync {
+            sync.ensure_instrument_configured(cmd.instrument_id);
+        }
         self.inner.submit_order(cmd)
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        if let Some(ref sync) = self.symbol_config_sync {
+            sync.ensure_instrument_configured(cmd.instrument_id);
+        }
         self.inner.submit_order_list(cmd)
     }
 
@@ -1309,5 +1519,95 @@ mod tests {
                 failed_client_ids: vec!["binance-testnet-exec".into()],
             }
         );
+    }
+
+    #[tokio::test]
+    async fn dynamic_symbol_sync_skips_preconfigured_and_non_binance_instruments() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(
+            extract_binance_usdm_raw_symbol(InstrumentId::from("ACUUSDT-PERP.BINANCE")),
+            Some("ACUUSDT".into())
+        );
+        assert_eq!(
+            extract_binance_usdm_raw_symbol(InstrumentId::from("BTCUSDT.BINANCE")),
+            None
+        );
+        assert_eq!(
+            extract_binance_usdm_raw_symbol(InstrumentId::from("ACUUSDT-PERP.BYBIT")),
+            None
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let sync = DynamicSymbolConfigSync::new(
+            ["BTCUSDT".to_owned(), "ETHUSDT".to_owned()],
+            Arc::new(move |_sym| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+        );
+
+        assert!(sync.is_configured("BTCUSDT"));
+        assert!(!sync.is_configured("ACUUSDT"));
+        assert!(!sync.sync_symbol_now("BTCUSDT".into()).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        assert!(sync.sync_symbol_now("ACUUSDT".into()).await.unwrap());
+        assert!(sync.is_configured("ACUUSDT"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second sync for the same symbol is deduplicated.
+        assert!(!sync.sync_symbol_now("ACUUSDT".into()).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dynamic_symbol_sync_retries_after_transient_error_and_spawns_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = attempts.clone();
+        let done = Arc::new(Notify::new());
+        let done_ref = done.clone();
+
+        let sync = DynamicSymbolConfigSync::new(
+            ["BTCUSDT".to_owned()],
+            Arc::new(move |_sym| {
+                let n = attempts_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let notify = done_ref.clone();
+                Box::pin(async move {
+                    if n == 1 {
+                        anyhow::bail!("transient transport timeout");
+                    }
+                    notify.notify_one();
+                    Ok(())
+                })
+            }),
+        );
+
+        // First call fails transiently -> symbol must NOT be marked configured so retry succeeds.
+        assert!(sync.sync_symbol_now("YBUSDT".into()).await.is_err());
+        assert!(!sync.is_configured("YBUSDT"));
+
+        // Non-blocking spawn retries and marks YBUSDT configured.
+        sync.ensure_instrument_configured(InstrumentId::from("YBUSDT-PERP.BINANCE"));
+        // Concurrent duplicate call while in flight is dropped.
+        sync.ensure_instrument_configured(InstrumentId::from("YBUSDT-PERP.BINANCE"));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), done.notified())
+            .await
+            .expect("spawned dynamic sync should complete");
+
+        // Wait briefly for `finish_symbol` lock update after `notify_one`.
+        for _ in 0..50 {
+            if sync.is_configured("YBUSDT") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sync.is_configured("YBUSDT"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }

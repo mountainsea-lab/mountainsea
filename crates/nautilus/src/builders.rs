@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 #[cfg(any(feature = "binance-usdm-data", feature = "polymarket-data"))]
 use std::str::FromStr;
-#[cfg(feature = "binance-usdm-live-exec")]
+#[cfg(feature = "binance-usdm-exec")]
 use std::sync::Arc;
 
 #[cfg(feature = "binance-usdm-data")]
@@ -89,6 +89,8 @@ pub struct BuiltVenueExecutionClient {
         mountainsea_core::ExecutionOmsMode,
         crate::observed_client::PositionModeProbe,
     )>,
+    #[cfg(feature = "paper-live-node")]
+    pub symbol_config_sync: Option<crate::observed_client::DynamicSymbolConfigSync>,
 }
 
 /// Process-local, zeroizing carrier for venue API credentials passed directly into an execution
@@ -1160,6 +1162,142 @@ pub fn build_binance_venue_execution_client(
     )
 }
 
+#[cfg(feature = "binance-usdm-exec")]
+fn build_binance_dynamic_symbol_config_sync(
+    environment: BinanceEnvironment,
+    initial_raw_symbols: &[String],
+    default_leverage: Option<u32>,
+    margin_mode: Option<ExecutionMarginMode>,
+    credentials: &VenueExecutionCredentials,
+    proxy_url: Option<String>,
+) -> Option<crate::observed_client::DynamicSymbolConfigSync> {
+    if default_leverage.is_none() && margin_mode.is_none() {
+        return None;
+    }
+
+    let binance_margin = margin_mode.map(|mode| match mode {
+        ExecutionMarginMode::Cross => BinanceMarginType::Cross,
+        ExecutionMarginMode::Isolated => BinanceMarginType::Isolated,
+    });
+    let sync_key = Arc::new(Zeroizing::new(credentials.api_key().to_owned()));
+    let sync_secret = Arc::new(Zeroizing::new(credentials.api_secret().to_owned()));
+    let sync_proxy = Arc::new(proxy_url);
+    let http_cell = Arc::new(tokio::sync::OnceCell::<
+        nautilus_binance::futures::http::client::BinanceFuturesHttpClient,
+    >::new());
+
+    let applier: crate::observed_client::SymbolConfigApplier = Arc::new(move |symbol: String| {
+        let key = Arc::clone(&sync_key);
+        let secret = Arc::clone(&sync_secret);
+        let proxy = Arc::clone(&sync_proxy);
+        let cell = Arc::clone(&http_cell);
+        Box::pin(async move {
+            use nautilus_binance::futures::http::{
+                BinanceFuturesHttpError,
+                client::BinanceFuturesHttpClient,
+                query::{BinanceSetLeverageParams, BinanceSetMarginTypeParams},
+            };
+
+            let http_client = cell
+                .get_or_try_init(|| async {
+                    let clock = nautilus_core::time::get_atomic_clock_realtime();
+                    BinanceFuturesHttpClient::new(
+                        BinanceProductType::UsdM,
+                        environment,
+                        clock,
+                        Some(key.as_str().to_owned()),
+                        Some(secret.as_str().to_owned()),
+                        None,
+                        Some(5_000),
+                        None,
+                        proxy.as_ref().clone(),
+                        true,
+                    )
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "failed to construct Binance Futures HTTP client for dynamic symbol sync"
+                        )
+                    })
+                })
+                .await?;
+
+            if let Some(margin_type) = binance_margin {
+                let params = BinanceSetMarginTypeParams {
+                    symbol: symbol.clone(),
+                    margin_type,
+                    recv_window: None,
+                };
+                match http_client.set_margin_type(&params).await {
+                    Ok(_) => {
+                        log::info!(
+                            "Dynamic symbol futures sync: set {symbol} margin type to {margin_type:?}"
+                        );
+                    }
+                    Err(BinanceFuturesHttpError::BinanceError { code: -4046, .. }) => {
+                        log::debug!(
+                            "Dynamic symbol futures sync: {symbol} margin type already {margin_type:?}"
+                        );
+                    }
+                    Err(BinanceFuturesHttpError::BinanceError {
+                        code: -4048,
+                        message,
+                        ..
+                    }) => {
+                        log::warn!(
+                            "Dynamic symbol futures sync: cannot change {symbol} margin type to {margin_type:?} while position exists: [-4048] {message}"
+                        );
+                    }
+                    Err(BinanceFuturesHttpError::BinanceError { code, message, .. }) => {
+                        log::warn!(
+                            "Dynamic symbol futures sync: unable to set {symbol} margin type to {margin_type:?}: [{code}] {message}; continuing"
+                        );
+                    }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!(
+                            "transport error setting margin type for {symbol}: {err}"
+                        ));
+                    }
+                }
+            }
+
+            if let Some(leverage) = default_leverage {
+                let params = BinanceSetLeverageParams {
+                    symbol: symbol.clone(),
+                    leverage,
+                    recv_window: None,
+                };
+                match http_client.set_leverage(&params).await {
+                    Ok(response) => {
+                        log::info!(
+                            "Dynamic symbol futures sync: set {} leverage to {}x (max_notional={})",
+                            response.symbol,
+                            response.leverage,
+                            response.max_notional_value.as_deref().unwrap_or("unknown"),
+                        );
+                    }
+                    Err(BinanceFuturesHttpError::BinanceError { code, message, .. }) => {
+                        log::warn!(
+                            "Dynamic symbol futures sync: unable to set {symbol} leverage to {leverage}x: [{code}] {message}; skipping"
+                        );
+                    }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!(
+                            "transport error setting leverage for {symbol}: {err}"
+                        ));
+                    }
+                }
+            }
+
+            Ok(())
+        })
+    });
+
+    Some(crate::observed_client::DynamicSymbolConfigSync::new(
+        initial_raw_symbols.iter().cloned(),
+        applier,
+    ))
+}
+
 #[cfg_attr(not(feature = "paper-live-node"), allow(dead_code))]
 #[allow(clippy::needless_return)]
 pub(crate) fn build_binance_venue_execution_client_with_options(
@@ -1266,15 +1404,14 @@ pub(crate) fn build_binance_venue_execution_client_with_options(
                 .collect::<HashMap<_, _>>()
         });
 
+        let proxy_url_string = transport.proxy_url().map(|proxy| proxy.expose().to_owned());
         let config = BinanceExecutionClientConfig {
             account_id,
             product_type: BinanceProductType::UsdM,
             environment: binance_env,
             api_key: Some(SecretString::from(credentials.api_key().to_owned())),
             api_secret: Some(SecretString::from(credentials.api_secret().to_owned())),
-            proxy_url: transport
-                .proxy_url()
-                .map(|proxy| proxy.expose().to_owned().into()),
+            proxy_url: proxy_url_string.clone().map(SecretString::from),
             use_ws_trading: spec.effective_use_ws_trading(),
             instrument_provider: build_binance_usdm_instrument_provider(
                 load_ids,
@@ -1293,6 +1430,18 @@ pub(crate) fn build_binance_venue_execution_client_with_options(
                 client_id: spec.id.0.clone(),
                 adapter: "binance execution",
             })?;
+        let symbol_config_sync = if load_all_usdt_perps {
+            build_binance_dynamic_symbol_config_sync(
+                binance_env,
+                &raw_symbols,
+                spec.default_leverage,
+                spec.margin_mode,
+                credentials,
+                proxy_url_string,
+            )
+        } else {
+            None
+        };
         Ok(BuiltVenueExecutionClient {
             client_id: spec.id.0.clone(),
             environment,
@@ -1300,6 +1449,8 @@ pub(crate) fn build_binance_venue_execution_client_with_options(
             config: Box::new(config),
             #[cfg(feature = "paper-live-node")]
             position_mode_guard: None,
+            #[cfg(feature = "paper-live-node")]
+            symbol_config_sync,
         })
     }
 
@@ -1463,6 +1614,19 @@ pub(crate) fn build_binance_live_execution_client_with_options(
                 adapter: "binance live execution",
             })?;
 
+        let symbol_config_sync = if load_all_usdt_perps {
+            build_binance_dynamic_symbol_config_sync(
+                BinanceEnvironment::Live,
+                &raw_symbols,
+                spec.default_leverage,
+                spec.margin_mode,
+                credentials,
+                proxy_url_string.clone(),
+            )
+        } else {
+            None
+        };
+
         // Build a lazy post-connect hedge-mode verification probe (zero network I/O until connect).
         let probe_key = Zeroizing::new(credentials.api_key().to_owned());
         let probe_secret = Zeroizing::new(credentials.api_secret().to_owned());
@@ -1506,6 +1670,7 @@ pub(crate) fn build_binance_live_execution_client_with_options(
             factory: Box::new(BinanceExecutionClientFactory::new()),
             config: Box::new(config),
             position_mode_guard: Some((expected_oms_mode, position_mode_probe)),
+            symbol_config_sync,
         })
     }
 
@@ -1725,6 +1890,7 @@ pub fn build_polymarket_live_execution_client(
             factory: Box::new(PolymarketExecutionClientFactory),
             config: Box::new(config),
             position_mode_guard: None,
+            symbol_config_sync: None,
         })
     }
 

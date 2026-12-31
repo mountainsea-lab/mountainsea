@@ -551,6 +551,11 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
     } else {
         PAPER_TIMEOUT_DISCONNECTION_SECS
     });
+    let dynamic_binance_universe = binance_dynamic_universe_enabled(&build.spec);
+    let symbol_config_sync = match &build.execution_client {
+        BuiltExecutionClientKind::Venue(exec) => exec.symbol_config_sync.clone(),
+        BuiltExecutionClientKind::Simulated(_) => None,
+    };
     let data_client_ids = build
         .data_clients
         .iter()
@@ -558,11 +563,11 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         .collect::<Vec<_>>();
     let data_observer = DataConnectionObserver::new(data_client_ids.clone());
     for client in build.data_clients {
-        let factory = Box::new(ObservedDataClientFactory::wrap(
-            client.factory,
-            data_observer.clone(),
-        ));
-        builder = builder.add_data_client(Some(client.client_id), factory, client.config)?;
+        let mut factory = ObservedDataClientFactory::wrap(client.factory, data_observer.clone());
+        if let Some(ref sync) = symbol_config_sync {
+            factory = factory.with_symbol_config_sync(sync.clone());
+        }
+        builder = builder.add_data_client(Some(client.client_id), Box::new(factory), client.config)?;
     }
 
     let mut simulated_execution_client_ids = Vec::new();
@@ -584,17 +589,24 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
                 .reconciliation
                 .clone()
                 .unwrap_or_default();
-            let reconciliation_instrument_ids = build
-                .spec
-                .data_clients
-                .iter()
-                .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
-                .collect::<Vec<_>>();
+            // When `dynamic_universe` is enabled, keep `reconciliation_instrument_ids = None` so
+            // open positions/orders on dynamically added satellite symbols survive worker restarts
+            // instead of being filtered out by the static core instrument list.
+            let reconciliation_instrument_ids = if dynamic_binance_universe {
+                None
+            } else {
+                let ids = build
+                    .spec
+                    .data_clients
+                    .iter()
+                    .flat_map(|client| client.instruments.iter().map(|id| id.0.clone()))
+                    .collect::<Vec<_>>();
+                (!ids.is_empty()).then_some(ids)
+            };
             let exec_engine_config = LiveExecutionEngineConfig {
                 reconciliation: true,
                 reconciliation_lookback_mins: rec.lookback_mins,
-                reconciliation_instrument_ids: (!reconciliation_instrument_ids.is_empty())
-                    .then_some(reconciliation_instrument_ids),
+                reconciliation_instrument_ids,
                 open_check_interval_secs: rec.open_check_interval_secs.map(|s| s as f64),
                 position_check_interval_secs: rec.position_check_interval_secs.map(|s| s as f64),
                 ..Default::default()
@@ -614,6 +626,9 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
             if let Some((expected_oms_mode, probe)) = exec.position_mode_guard {
                 wrapped_factory =
                     wrapped_factory.with_position_mode_guard(expected_oms_mode, probe);
+            }
+            if let Some(sync) = exec.symbol_config_sync {
+                wrapped_factory = wrapped_factory.with_symbol_config_sync(sync);
             }
             let wrapped_factory = Box::new(wrapped_factory);
             builder = builder

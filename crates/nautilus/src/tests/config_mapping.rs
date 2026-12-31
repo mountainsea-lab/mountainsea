@@ -1130,3 +1130,58 @@ fn binance_dynamic_universe_enables_load_all_usdt_perpetuals_filter() {
     );
     assert!(!dynamic_cfg.instrument_provider.log_warnings);
 }
+
+#[cfg(feature = "binance-usdm-exec")]
+#[test]
+fn binance_dynamic_universe_attaches_preseeded_leverage_margin_sync() {
+    use mountainsea_core::{
+        ExecutionEnvironment, ExecutionMarginMode, ExecutionMode, ExecutionOmsMode,
+    };
+
+    let spec = ExecutionSpec {
+        id: ClientId("binance-demo-exec".into()),
+        mode: ExecutionMode::Venue,
+        venue: Venue::Binance,
+        product: Product::UsdM,
+        account_binding: AccountBinding("demo:btc-sim".into()),
+        environment: Some(ExecutionEnvironment::Demo),
+        credential_ref: Some(SecretRef("secret:binance:demo:btc-sim".into())),
+        oms_mode: Some(ExecutionOmsMode::Netting),
+        margin_mode: Some(ExecutionMarginMode::Cross),
+        default_leverage: Some(5),
+        use_ws_trading: None,
+        reconciliation: None,
+        on_stop_policy: None,
+        live_approval_ref: None,
+    };
+    let instruments = vec![InstrumentId("BTCUSDT-PERP.BINANCE".into())];
+    let creds = crate::VenueExecutionCredentials::new("test-api-key", "test-api-secret").unwrap();
+
+    // Fixed universe: no dynamic symbol sync attached.
+    let fixed = crate::builders::build_binance_venue_execution_client_with_options(
+        &spec,
+        &instruments,
+        &creds,
+        &DataTransportOptions::new(),
+        false,
+    )
+    .unwrap();
+    assert!(fixed.symbol_config_sync.is_none());
+
+    // Dynamic universe: sync is attached, pre-seeded with core BTCUSDT, and omits dynamic symbols.
+    let dynamic = crate::builders::build_binance_venue_execution_client_with_options(
+        &spec,
+        &instruments,
+        &creds,
+        &DataTransportOptions::new(),
+        true,
+    )
+    .unwrap();
+    let sync = dynamic
+        .symbol_config_sync
+        .as_ref()
+        .expect("dynamic universe should attach Binance futures symbol config sync");
+    assert!(sync.is_configured("BTCUSDT"));
+    assert!(!sync.is_configured("ACUUSDT"));
+    assert_eq!(sync.configured_count(), 1);
+}
