@@ -511,18 +511,19 @@ impl MountainSeaRuntimeObserver {
     }
 
     /// Returns the union of statically configured instruments plus any dynamically traded
-    /// instruments currently holding open positions or active orders for the target strategy.
+    /// instruments currently holding open positions or active orders (including venue-reconciled
+    /// `EXTERNAL` positions/orders surviving a worker restart).
     #[cfg(feature = "paper-live-node")]
     fn effective_instruments(&self) -> Vec<InstrumentId> {
         let mut combined = self.instruments.clone();
         let cache = self.cache();
-        for pos in cache.positions_open(None, None, Some(&self.target_strategy_id), None, None) {
+        for pos in cache.positions_open(None, None, None, None, None) {
             combined.push(pos.instrument_id);
         }
         for order in cache
-            .orders_open(None, None, Some(&self.target_strategy_id), None, None)
+            .orders_open(None, None, None, None, None)
             .into_iter()
-            .chain(cache.orders_inflight(None, None, Some(&self.target_strategy_id), None, None))
+            .chain(cache.orders_inflight(None, None, None, None, None))
         {
             combined.push(order.instrument_id());
         }
