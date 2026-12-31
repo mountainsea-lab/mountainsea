@@ -19,6 +19,10 @@
 - [Paper Readiness 生命周期接线设计](superpowers/specs/2026-12-14-paper-readiness-wiring-design.md)（TASK7 V6 纯 MountainSea 零改上游设计）
 - [TASK1–TASK3 伪代码实现草案](data-execution-clients/config-driven-client-builders-tasks-1-3-pseudocode.md)（历史审查草案）
 
+## 回测与策略优化报告
+
+- [回测报告索引 (`docs/backtest-reports/`)](backtest-reports/README.md)（含 [EWO-Lambo Gated 180 天多周期回测、消融与双策略组合诊断报告](backtest-reports/2026-12-31-ewo-lambo-gated-180d-optimization.md)）
+
 ## 初始架构基线
 - [MountainSea 纯 Rust 交易应用平台：架构基线](trading-platform-architecture.md)
 
