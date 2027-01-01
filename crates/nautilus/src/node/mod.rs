@@ -11,7 +11,7 @@ use crate::{
     BuilderError, BuiltDataClient, BuiltSimulatedExecutionClient, BuiltVenueExecutionClient,
     DataConnectionObserver, DataTransportOptions, ExecutionLifecycleObserver,
     LiveExecutionCredentials, ObservedDataClientFactory, ObservedExecutionClientFactory,
-    VenueExecutionCredentials, build_paper_execution_client,
+    StartupExternalClaimProbe, VenueExecutionCredentials, build_paper_execution_client,
     build_polymarket_live_execution_client,
     builders::{
         build_binance_live_execution_client_with_options,
@@ -64,6 +64,7 @@ pub struct PaperNodeRegistrations {
     strategy_version: String,
     data_observer: DataConnectionObserver,
     exec_observer: Option<ExecutionLifecycleObserver>,
+    startup_claim_probe: Option<StartupExternalClaimProbe>,
 }
 
 impl PaperNodeRegistrations {
@@ -106,6 +107,7 @@ impl PaperNodeRegistrations {
         Vec<String>,
         DataConnectionObserver,
         Option<ExecutionLifecycleObserver>,
+        Option<StartupExternalClaimProbe>,
     ) {
         (
             self.builder,
@@ -114,6 +116,7 @@ impl PaperNodeRegistrations {
             self.venue_execution_client_ids,
             self.data_observer,
             self.exec_observer,
+            self.startup_claim_probe,
         )
     }
 }
@@ -572,7 +575,7 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
 
     let mut simulated_execution_client_ids = Vec::new();
     let mut venue_execution_client_ids = Vec::new();
-    let exec_observer = match build.execution_client {
+    let (exec_observer, startup_claim_probe) = match build.execution_client {
         BuiltExecutionClientKind::Simulated(exec) => {
             simulated_execution_client_ids.push(exec.client_id.clone());
             builder = builder.add_simulated_exec_client(
@@ -580,7 +583,7 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
                 exec.factory,
                 exec.config,
             )?;
-            None
+            (None, None)
         }
         BuiltExecutionClientKind::Venue(exec) => {
             let rec = build
@@ -630,6 +633,7 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
             if let Some(sync) = exec.symbol_config_sync {
                 wrapped_factory = wrapped_factory.with_symbol_config_sync(sync);
             }
+            let startup_claim_probe = exec.startup_claim_probe;
             let wrapped_factory = Box::new(wrapped_factory);
             builder = builder
                 .with_exec_engine_config(exec_engine_config)
@@ -641,7 +645,7 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
             if let Some(mins) = rec.lookback_mins {
                 builder = builder.with_reconciliation_lookback_mins(mins);
             }
-            Some(observer)
+            (Some(observer), startup_claim_probe)
         }
     };
     let spec = build.spec;
@@ -771,6 +775,7 @@ pub fn assemble_paper_node(build: PaperClientBuild) -> anyhow::Result<PaperNodeR
         strategy_version,
         data_observer,
         exec_observer,
+        startup_claim_probe,
     })
 }
 

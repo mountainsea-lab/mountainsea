@@ -1,8 +1,13 @@
 use std::{
-    collections::BTreeMap, future::Future, pin::Pin, str::FromStr, sync::Arc, time::Duration,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
 };
 
-use mountainsea_core::{DataSubscription, StopExecutionPolicy};
+use mountainsea_core::{DataSubscription, ExecutionMode, StopExecutionPolicy};
 use mountainsea_strategy::{
     NativeStrategyLaunchContext, NativeStrategyRegistrar, StrategyMetricsSink, is_native_strategy,
     register_native_strategy,
@@ -27,7 +32,7 @@ use crate::{
     builders::to_nautilus_bar_type,
     observed_client::{
         DataConnectionObserver, DataConnectionOutcome, ExecutionConnectionOutcome,
-        ExecutionLifecycleObserver, ReconciliationOutcome,
+        ExecutionLifecycleObserver, ReconciliationOutcome, StartupExternalClaimProbe,
     },
     observer::{MountainSeaRuntimeObserver, NATIVE_STRATEGY_ID, extract_polymarket_condition_id},
     readiness::{
@@ -413,6 +418,35 @@ struct ObservedLiveNode {
     node: LiveNode,
     data_observer: DataConnectionObserver,
     exec_observer: Option<ExecutionLifecycleObserver>,
+    external_claim_target: Option<(StrategyId, BTreeSet<NautilusInstrumentId>)>,
+    startup_claim_probe: Option<StartupExternalClaimProbe>,
+}
+
+const STARTUP_CLAIM_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn register_external_claims_best_effort(
+    node: &LiveNode,
+    strategy_id: StrategyId,
+    instrument_ids: &[NautilusInstrumentId],
+) {
+    if instrument_ids.is_empty() {
+        return;
+    }
+    if node
+        .register_external_order_claims(strategy_id, instrument_ids)
+        .is_ok()
+    {
+        return;
+    }
+    // Fallback to per-instrument registration if a strategy already claimed a subset via
+    // `StrategyConfig::external_order_instrument_ids`, ensuring remaining instruments still claim.
+    for &id in instrument_ids {
+        if let Err(err) = node.register_external_order_claims(strategy_id, &[id]) {
+            log::debug!(
+                "Skipping external order claim for {id} on {strategy_id} (already claimed or unavailable): {err}"
+            );
+        }
+    }
 }
 
 impl HostedLifecycle for ObservedLiveNode {
@@ -474,7 +508,42 @@ impl HostedLifecycle for ObservedLiveNode {
     }
 
     fn run_hosted(&mut self) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + '_>> {
-        Box::pin(self.node.run_with_mode(NodeRunMode::Hosted))
+        Box::pin(async move {
+            if let (Some((strategy_id, claimed)), Some(probe)) = (
+                &mut self.external_claim_target,
+                self.startup_claim_probe.take(),
+            ) {
+                match tokio::time::timeout(STARTUP_CLAIM_PROBE_TIMEOUT, probe()).await {
+                    Ok(Ok(discovered)) => {
+                        let extra: Vec<NautilusInstrumentId> = discovered
+                            .into_iter()
+                            .filter(|id| claimed.insert(*id))
+                            .collect();
+                        if !extra.is_empty() {
+                            register_external_claims_best_effort(&self.node, *strategy_id, &extra);
+                            log::info!(
+                                "Registered {} dynamic startup external order claim(s) for {}: {:?}",
+                                extra.len(),
+                                strategy_id,
+                                extra,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            "Dynamic startup external claim probe failed (static claims remain active): {err}"
+                        );
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "Dynamic startup external claim probe timed out after {}s (static claims remain active)",
+                            STARTUP_CLAIM_PROBE_TIMEOUT.as_secs()
+                        );
+                    }
+                }
+            }
+            self.node.run_with_mode(NodeRunMode::Hosted).await
+        })
     }
 
     fn is_running(&self) -> bool {
@@ -517,7 +586,30 @@ impl PaperNodeCoordinator {
             venue_execution_client_ids,
             data_observer,
             exec_observer,
+            startup_claim_probe,
         ) = registrations.into_parts();
+        let is_venue_exec = run_spec.execution.mode == ExecutionMode::Venue;
+        let hosted_strategy_id = if run_spec.strategy.key == mountainsea_strategy::SMOKE_STRATEGY_KEY
+        {
+            StrategyId::from("SMOKE-001")
+        } else if is_native_strategy(&run_spec.strategy.key, &run_spec.strategy.version) {
+            StrategyId::from(NATIVE_STRATEGY_ID)
+        } else {
+            StrategyId::from("SHARED-001")
+        };
+        let static_claim_ids: Vec<NautilusInstrumentId> = if is_venue_exec {
+            let mut seen = BTreeSet::new();
+            run_spec
+                .data_clients
+                .iter()
+                .flat_map(|client| client.instruments.iter())
+                .filter_map(|raw| NautilusInstrumentId::from_str(&raw.0).ok())
+                .filter(|id| seen.insert(*id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let static_claim_ids_for_attach = static_claim_ids.clone();
         let stop_policy = run_spec.execution.on_stop_policy;
         let expected_instruments = run_spec
             .data_clients
@@ -570,7 +662,15 @@ impl PaperNodeCoordinator {
                         Some(reporter),
                     )?
                     .with_telemetry(telemetry_sink);
-                    node.add_strategy(strategy)
+                    node.add_strategy(strategy)?;
+                    if is_venue_exec && !static_claim_ids_for_attach.is_empty() {
+                        register_external_claims_best_effort(
+                            node,
+                            hosted_strategy_id,
+                            &static_claim_ids_for_attach,
+                        );
+                    }
+                    Ok(())
                 } else if is_native_strategy(&run_spec.strategy.key, &run_spec.strategy.version) {
                     let data_client = run_spec
                         .data_clients
@@ -653,6 +753,13 @@ impl PaperNodeCoordinator {
                     if !registered {
                         anyhow::bail!("native Paper strategy is not registered");
                     }
+                    if is_venue_exec && !static_claim_ids_for_attach.is_empty() {
+                        register_external_claims_best_effort(
+                            node,
+                            hosted_strategy_id,
+                            &static_claim_ids_for_attach,
+                        );
+                    }
                     Ok(())
                 } else {
                     let signal_strategy = mountainsea_strategy::static_signal_strategy(
@@ -692,10 +799,23 @@ impl PaperNodeCoordinator {
                     .with_readiness(reporter)
                     .with_telemetry(telemetry_sink)
                     .with_runtime_control(runtime_control_for_strategy);
-                    node.add_strategy(strategy)
+                    node.add_strategy(strategy)?;
+                    if is_venue_exec && !static_claim_ids_for_attach.is_empty() {
+                        register_external_claims_best_effort(
+                            node,
+                            hosted_strategy_id,
+                            &static_claim_ids_for_attach,
+                        );
+                    }
+                    Ok(())
                 }
             },
         )?;
+        if is_venue_exec {
+            coordinator.node.external_claim_target =
+                Some((hosted_strategy_id, static_claim_ids.into_iter().collect()));
+            coordinator.node.startup_claim_probe = startup_claim_probe;
+        }
         coordinator.telemetry = telemetry_handle;
         coordinator.runtime_control = runtime_control;
         coordinator.stop_policy = stop_policy;
@@ -796,6 +916,8 @@ impl PaperNodeCoordinator {
                 node,
                 data_observer,
                 exec_observer,
+                external_claim_target: None,
+                startup_claim_probe: None,
             },
             sink,
             readiness,

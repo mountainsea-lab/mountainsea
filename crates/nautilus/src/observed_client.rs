@@ -202,6 +202,18 @@ pub type SymbolConfigApplier = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync,
 >;
 
+/// Async probe queried once right before `LiveNode::run_with_mode` enters startup reconciliation
+/// to discover any open venue positions or working orders on dynamically traded symbols outside
+/// the static core instrument list. Claiming those instruments under the hosted strategy's
+/// `StrategyId` via `LiveNode::register_external_order_claims` prevents Nautilus from splitting
+/// pre-restart positions into `EXTERNAL` vs strategy legs (which would otherwise leave phantom
+/// opposing positions and corrupt unrealized PnL / equity).
+pub type StartupExternalClaimProbe = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<InstrumentId>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Extracts the raw Binance USD-M Futures symbol (e.g. `"ACUUSDT"`) from a canonical Nautilus
 /// instrument ID (`"ACUUSDT-PERP.BINANCE"`).
 #[must_use]
@@ -215,6 +227,24 @@ pub fn extract_binance_usdm_raw_symbol(instrument_id: InstrumentId) -> Option<St
         .strip_suffix("-PERP")
         .filter(|sym| !sym.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Converts a raw Binance USD-M perpetual symbol (e.g. `"ICNTUSDT"`, `"1000PEPEUSDT"`) returned
+/// by `/fapi/v2/positionRisk` or `/fapi/v1/openOrders` into its canonical Nautilus `InstrumentId`
+/// (`"ICNTUSDT-PERP.BINANCE"`), skipping delivery contracts containing `'_'` or malformed symbols.
+#[must_use]
+pub fn parse_binance_usdm_claim_instrument_id(raw_symbol: &str) -> Option<InstrumentId> {
+    let trimmed = raw_symbol.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('_')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    let canonical = format!("{trimmed}-PERP.BINANCE");
+    canonical.parse::<InstrumentId>().ok()
 }
 
 #[derive(Debug)]
@@ -1609,5 +1639,20 @@ mod tests {
         }
         assert!(sync.is_configured("YBUSDT"));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn parse_binance_usdm_claim_instrument_id_filters_delivery_and_invalid_symbols() {
+        assert_eq!(
+            parse_binance_usdm_claim_instrument_id("ICNTUSDT"),
+            Some(InstrumentId::from("ICNTUSDT-PERP.BINANCE"))
+        );
+        assert_eq!(
+            parse_binance_usdm_claim_instrument_id(" 1000PEPEUSDT "),
+            Some(InstrumentId::from("1000PEPEUSDT-PERP.BINANCE"))
+        );
+        assert_eq!(parse_binance_usdm_claim_instrument_id("BTCUSDT_260626"), None);
+        assert_eq!(parse_binance_usdm_claim_instrument_id(""), None);
+        assert_eq!(parse_binance_usdm_claim_instrument_id("btcusdt"), None);
     }
 }

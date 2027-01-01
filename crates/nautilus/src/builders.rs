@@ -91,6 +91,8 @@ pub struct BuiltVenueExecutionClient {
     )>,
     #[cfg(feature = "paper-live-node")]
     pub symbol_config_sync: Option<crate::observed_client::DynamicSymbolConfigSync>,
+    #[cfg(feature = "paper-live-node")]
+    pub startup_claim_probe: Option<crate::observed_client::StartupExternalClaimProbe>,
 }
 
 /// Process-local, zeroizing carrier for venue API credentials passed directly into an execution
@@ -1298,6 +1300,97 @@ fn build_binance_dynamic_symbol_config_sync(
     ))
 }
 
+#[cfg(feature = "binance-usdm-exec")]
+fn build_binance_startup_claim_probe(
+    environment: BinanceEnvironment,
+    credentials: &VenueExecutionCredentials,
+    proxy_url: Option<String>,
+) -> crate::observed_client::StartupExternalClaimProbe {
+    let claim_key = Arc::new(Zeroizing::new(credentials.api_key().to_owned()));
+    let claim_secret = Arc::new(Zeroizing::new(credentials.api_secret().to_owned()));
+    let claim_proxy = Arc::new(proxy_url);
+
+    Arc::new(move || {
+        let key = Arc::clone(&claim_key);
+        let secret = Arc::clone(&claim_secret);
+        let proxy = Arc::clone(&claim_proxy);
+        Box::pin(async move {
+            use std::collections::BTreeSet;
+
+            use nautilus_binance::futures::http::{
+                client::BinanceFuturesHttpClient,
+                query::{BinanceOpenOrdersParams, BinancePositionRiskParams},
+            };
+
+            let clock = nautilus_core::time::get_atomic_clock_realtime();
+            let http_client = BinanceFuturesHttpClient::new(
+                BinanceProductType::UsdM,
+                environment,
+                clock,
+                Some(key.as_str().to_owned()),
+                Some(secret.as_str().to_owned()),
+                None,
+                Some(5_000),
+                None,
+                proxy.as_ref().clone(),
+                true,
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to construct Binance Futures HTTP client for startup external claims"
+                )
+            })?;
+
+            let mut discovered = BTreeSet::new();
+
+            let positions = http_client
+                .query_positions(&BinancePositionRiskParams::default())
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("Binance Futures startup positionRisk query failed: {err}")
+                })?;
+            for pos in positions {
+                let non_zero = pos
+                    .position_amt
+                    .trim()
+                    .parse::<Decimal>()
+                    .is_ok_and(|amt| !amt.is_zero());
+                if non_zero
+                    && let Some(id) = crate::observed_client::parse_binance_usdm_claim_instrument_id(
+                        pos.symbol.as_str(),
+                    )
+                {
+                    discovered.insert(id);
+                }
+            }
+
+            match http_client
+                .query_open_orders(&BinanceOpenOrdersParams::default())
+                .await
+            {
+                Ok(orders) => {
+                    for ord in orders {
+                        if let Some(id) =
+                            crate::observed_client::parse_binance_usdm_claim_instrument_id(
+                                ord.symbol.as_str(),
+                            )
+                        {
+                            discovered.insert(id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Binance Futures startup openOrders query for external claims failed (continuing with positionRisk claims): {err}"
+                    );
+                }
+            }
+
+            Ok(discovered.into_iter().collect())
+        })
+    })
+}
+
 #[cfg_attr(not(feature = "paper-live-node"), allow(dead_code))]
 #[allow(clippy::needless_return)]
 pub(crate) fn build_binance_venue_execution_client_with_options(
@@ -1437,11 +1530,14 @@ pub(crate) fn build_binance_venue_execution_client_with_options(
                 spec.default_leverage,
                 spec.margin_mode,
                 credentials,
-                proxy_url_string,
+                proxy_url_string.clone(),
             )
         } else {
             None
         };
+        let startup_claim_probe = load_all_usdt_perps.then(|| {
+            build_binance_startup_claim_probe(binance_env, credentials, proxy_url_string)
+        });
         Ok(BuiltVenueExecutionClient {
             client_id: spec.id.0.clone(),
             environment,
@@ -1451,6 +1547,8 @@ pub(crate) fn build_binance_venue_execution_client_with_options(
             position_mode_guard: None,
             #[cfg(feature = "paper-live-node")]
             symbol_config_sync,
+            #[cfg(feature = "paper-live-node")]
+            startup_claim_probe,
         })
     }
 
@@ -1626,6 +1724,13 @@ pub(crate) fn build_binance_live_execution_client_with_options(
         } else {
             None
         };
+        let startup_claim_probe = load_all_usdt_perps.then(|| {
+            build_binance_startup_claim_probe(
+                BinanceEnvironment::Live,
+                credentials,
+                proxy_url_string.clone(),
+            )
+        });
 
         // Build a lazy post-connect hedge-mode verification probe (zero network I/O until connect).
         let probe_key = Zeroizing::new(credentials.api_key().to_owned());
@@ -1671,6 +1776,7 @@ pub(crate) fn build_binance_live_execution_client_with_options(
             config: Box::new(config),
             position_mode_guard: Some((expected_oms_mode, position_mode_probe)),
             symbol_config_sync,
+            startup_claim_probe,
         })
     }
 
@@ -1891,6 +1997,7 @@ pub fn build_polymarket_live_execution_client(
             config: Box::new(config),
             position_mode_guard: None,
             symbol_config_sync: None,
+            startup_claim_probe: None,
         })
     }
 
